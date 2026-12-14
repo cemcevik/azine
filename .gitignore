@@ -1,0 +1,12 @@
+# Worktrees created for background agents.
+.claude/worktrees/
+
+node_modules/
+dist/
+.turbo/
+
+# Test run folders: report.json, transcripts, normalised output.
+e2e-artifacts/
+
+# Maintainer secrets kept on the Docker volume (survive a container rebuild); never committed or published.
+.secrets/

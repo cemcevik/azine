@@ -1,0 +1,10 @@
+// Web-platform APIs only, as the engine: the CLI and the
+// telemetry Worker both import this schema, so no Bun or Node types.
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": []
+  },
+  "include": ["src"]
+}

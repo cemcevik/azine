@@ -1,0 +1,31 @@
+name: azine deploy
+description: Installs azine's released binary on a Linux X64 or ARM64 runner of github.com (through HTTPS_PROXY, trusting NODE_EXTRA_CA_CERTS too), checked against its release's SHA256SUMS and its attestation, and hands azine the CI identity it signs in as.
+inputs:
+  version:
+    description: azine's version, exactly (as 0.10.0); `ci init` writes the one it was run with.
+    required: true
+  client-id:
+    description: The client ID of the CI identity this job signs in as (`azine ci init` writes it).
+    required: true
+  tenant-id:
+    description: The Microsoft Entra tenant of that identity.
+    required: true
+  github-token:
+    description: "The token azine writes the pull request comment with, and the action reads a public version's release and attestation with; the run's own, which needs pull-requests: write."
+    required: false
+    default: ${{ github.token }}
+  releases-token:
+    description: A token that can read cemcevik/azine-dev's releases, for a dev release (before 0.1.0, or with a prerelease part) alone; a public version needs none.
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Install azine
+      shell: bash
+      env:
+        AZINE_ACTION_VERSION: ${{ inputs.version }}
+        AZINE_ACTION_CLIENT_ID: ${{ inputs.client-id }}
+        AZINE_ACTION_TENANT_ID: ${{ inputs.tenant-id }}
+        AZINE_ACTION_RELEASES_TOKEN: ${{ inputs.releases-token }}
+        AZINE_ACTION_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: '"$GITHUB_ACTION_PATH/install.sh"'

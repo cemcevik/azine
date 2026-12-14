@@ -1,0 +1,40 @@
+// The telemetry Worker's Wrangler configuration, deployed from GitHub
+// Actions. The production Worker is on the prod
+// account, beside the azine.dev zone, and answers at t.azine.dev, its Custom
+// Domain, and at its workers.dev address; `--env dev`
+// deploys the dev Worker, azine-telemetry-dev, on the test account, from the
+// dev container. Each has its own D1 database (the dev one made
+// 2026-12-07, the production one on the prod account); .github/workflows/telemetry-worker.yml applies the
+// migrations, then deploys.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "azine-telemetry",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-27",
+  "workers_dev": true,
+  // Wrangler makes the DNS record and the certificate; a Custom Domain needs the zone on the Worker's account (workers/configuration/routing/custom-domains.mdx).
+  "routes": [{ "pattern": "t.azine.dev", "custom_domain": true }],
+  // No Workers Logs, no Logpush: nothing about a request (its IP among it) is kept by Cloudflare's logging for this Worker.
+  "observability": { "enabled": false },
+  // The daily roll-up and retention (src/events.ts), ten minutes into the UTC day. Free plan: 5 Cron Triggers per account (workers/platform/limits.mdx).
+  "triggers": { "crons": ["10 0 * * *"] },
+  // One day; a longer window waits for the launch's privacy review.
+  "vars": { "SALT_WINDOW_SECONDS": "86400" },
+  "d1_databases": [{ "binding": "DB", "database_name": "azine-telemetry", "database_id": "53e37941-c156-4108-aa78-67286867b5ea", "migrations_dir": "migrations" }],
+  "durable_objects": { "bindings": [{ "name": "DAILY_USERS", "class_name": "DailyUsers" }] },
+  // The free plan only runs SQLite-backed Durable Objects (durable-objects/platform/pricing.mdx).
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DailyUsers"] }],
+  "env": {
+    "dev": {
+      "name": "azine-telemetry-dev",
+      // routes is inherited (wrangler 4.169.1, cli.js normalizeAndValidateEnvironment): the dev Worker takes no hostname; the test account doesn't hold the zone.
+      // triggers and observability are inherited too; vars, d1_databases and durable_objects are not, so they are repeated here.
+      "routes": [],
+      // Inherited already; written again so the dev Worker's privacy (no Workers Logs, no Logpush) never hangs on a top-level key.
+      "observability": { "enabled": false },
+      "vars": { "SALT_WINDOW_SECONDS": "86400" },
+      "d1_databases": [{ "binding": "DB", "database_name": "azine-telemetry-dev", "database_id": "05c7b6e6-ab48-4257-905a-b09cdea5fdfa", "migrations_dir": "migrations" }],
+      "durable_objects": { "bindings": [{ "name": "DAILY_USERS", "class_name": "DailyUsers" }] }
+    }
+  }
+}

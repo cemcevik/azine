@@ -1,0 +1,10 @@
+// The Worker runs in workerd: Web-platform APIs only, as the shared event
+// schema it imports (packages/telemetry-event); no Bun or Node types.
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": []
+  },
+  "include": ["src"]
+}

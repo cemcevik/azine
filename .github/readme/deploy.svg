@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 813 562" width="813" height="562" role="img" aria-label="A first azine deploy: what azine detected, the Plan, then the app's URL">
+<!-- Drawn by scripts/readme-terminal.ts from packages/cli/test/golden/landing/first-deploy.txt; don't edit by hand. -->
+<rect x="0.5" y="0.5" width="812" height="561" rx="10" fill="#0d1117" stroke="#30363d"/>
+<path d="M0.5 34 H812.5" stroke="#30363d"/>
+<circle cx="20" cy="17" r="6" fill="#30363d"/><circle cx="38" cy="17" r="6" fill="#30363d"/><circle cx="56" cy="17" r="6" fill="#30363d"/>
+<text x="406.5" y="21" fill="#8b949e" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">~/acme-portal</text>
+<g font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" xml:space="preserve">
+<text x="20.0" y="62" fill="#8b949e">$</text><text x="35.6" y="62" fill="#e6edf3">azine deploy</text>
+
+<text x="35.6" y="100" fill="#e6edf3" font-weight="700">Detected</text><text x="113.6" y="100" fill="#8b949e">in ./</text>
+<text x="35.6" y="119" fill="#3fb950">✓</text><text x="51.2" y="119" fill="#8b949e">App</text><text x="137.0" y="119" fill="#e6edf3">acme-portal</text><text x="238.4" y="119" fill="#8b949e">/ · Next.js</text>
+<text x="35.6" y="138" fill="#3fb950">✓</text><text x="51.2" y="138" fill="#8b949e">Build</text><text x="137.0" y="138" fill="#e6edf3">Railpack · no Dockerfile, none needed</text>
+<text x="35.6" y="157" fill="#3fb950">✓</text><text x="51.2" y="157" fill="#8b949e">Runs</text><text x="137.0" y="157" fill="#e6edf3">port 8080 · azine sets PORT for the app to listen on</text>
+<text x="35.6" y="176" fill="#3fb950">✓</text><text x="51.2" y="176" fill="#8b949e">Docker</text><text x="137.0" y="176" fill="#e6edf3">27.5.1 with BuildKit</text>
+<text x="35.6" y="195" fill="#58a6ff">→</text><text x="51.2" y="195" fill="#8b949e">Hosted on</text><text x="137.0" y="195" fill="#e6edf3">Azure Container Apps · Next.js server</text>
+
+<text x="35.6" y="233" fill="#e6edf3" font-weight="700">Plan</text><text x="82.4" y="233" fill="#8b949e">first deploy of acme-portal → production</text><text x="410.0" y="233" fill="#8b949e">· Contoso Platform · West Europe</text>
+<text x="35.6" y="252" fill="#3fb950">+</text><text x="51.2" y="252" fill="#8b949e">Resource group</text><text x="207.2" y="252" fill="#e6edf3">rg-acme-portal</text>
+<text x="35.6" y="271" fill="#3fb950">+</text><text x="51.2" y="271" fill="#8b949e">Resource group</text><text x="207.2" y="271" fill="#e6edf3">rg-acme-portal-preview</text><text x="402.2" y="271" fill="#8b949e">for every Preview</text>
+<text x="35.6" y="290" fill="#3fb950">+</text><text x="51.2" y="290" fill="#8b949e">Log Analytics</text><text x="207.2" y="290" fill="#e6edf3">cae-acme-logs</text>
+<text x="35.6" y="309" fill="#3fb950">+</text><text x="51.2" y="309" fill="#8b949e">Container apps env</text><text x="207.2" y="309" fill="#e6edf3">cae-acme</text>
+<text x="35.6" y="328" fill="#3fb950">+</text><text x="51.2" y="328" fill="#8b949e">Env holder</text><text x="207.2" y="328" fill="#e6edf3">azine-env-3c1e9d2a</text><text x="402.2" y="328" fill="#8b949e">Container Apps job, never run · holds Preview and…</text>
+<text x="35.6" y="347" fill="#3fb950">+</text><text x="51.2" y="347" fill="#8b949e">Container registry</text><text x="207.2" y="347" fill="#e6edf3">acmeportal (Basic)</text>
+<text x="35.6" y="366" fill="#3fb950">+</text><text x="51.2" y="366" fill="#8b949e">Managed identity</text><text x="207.2" y="366" fill="#e6edf3">id-acme-portal-7f3a9c2e</text>
+<text x="35.6" y="385" fill="#3fb950">+</text><text x="51.2" y="385" fill="#8b949e">Container app</text><text x="207.2" y="385" fill="#e6edf3">acme-portal · port 8080</text>
+<text x="207.2" y="404" fill="#e6edf3">env · 3 keys from .env.production</text>
+
+<text x="35.6" y="442" fill="#e6edf3">The image builds while the Environment is created. Later deploys skip the Environment.</text>
+
+<text x="35.6" y="480" fill="#3fb950">✓</text><text x="51.2" y="480" fill="#e6edf3">Deploy to production? yes</text>
+
+<text x="35.6" y="518" fill="#3fb950">✓</text><text x="51.2" y="518" fill="#e6edf3">Deployed to production in 4m 12s</text>
+<text x="51.2" y="537" fill="#58a6ff">https://acme-portal.cae-acme.westeurope.azurecontainerapps.io</text>
+</g>
+</svg>

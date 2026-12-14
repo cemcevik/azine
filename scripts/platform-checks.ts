@@ -1,0 +1,152 @@
+// What Platform tests (.github/workflows/platform-tests.yml) run and check,
+// shared by scripts/platform-tests.ts, which plans a run and runs the
+// checks, and by the repository's tests, which pin azine.json's golden on
+// Linux and test the plan.
+
+/** The runners' targets, as the release names them (packages/cli/targets.ts) and the workflow's matrix lists them. */
+export const platformTargets = ["win32-x64", "darwin-arm64", "win32-arm64", "darwin-x64"] as const;
+
+export type PlatformTarget = (typeof platformTargets)[number];
+
+/**
+ * Each target's runner, the standard ones GitHub offers a private repository
+ * (docs.github.com, "GitHub-hosted runners", read 2026-12-06), and whether
+ * the `tests` job runs there too: the unit, screen and tape tests run on one
+ * Windows and one macOS.
+ */
+export const platformRunners: Record<PlatformTarget, { runner: string; binary: string; tests: boolean }> = {
+  "win32-x64": { runner: "windows-2025", binary: "azine-win32-x64.exe", tests: true },
+  "darwin-arm64": { runner: "macos-15", binary: "azine-darwin-arm64", tests: true },
+  "win32-arm64": { runner: "windows-11-arm", binary: "azine-win32-arm64.exe", tests: false },
+  "darwin-x64": { runner: "macos-15-intel", binary: "azine-darwin-x64", tests: false },
+};
+
+/** scripts/platform-tests.ts's checks, in the order it runs them. */
+export const platformChecks = ["checksum", "help", "config-dir", "azine-json", "railpack-home", "railpack-dir"] as const;
+
+export type PlatformCheck = (typeof platformChecks)[number];
+
+/**
+ * The commands the azine-json check runs, each with `--json`, on a copy of
+ * scripts/platform-tests/project: the binary under test on Windows and macOS, this
+ * checkout's azine on Linux, both compared with scripts/platform-tests/azine.json.
+ */
+export const platformCommands = [
+  ["app", "add", "--path", "web", "--name", "platform-copy"],
+  ["job", "add", "nightly", "--from", "platform-web", "--command", "node index.js --once", "--schedule", "0 2 * * *", "--cpu", "0.5", "--memory", "1Gi"],
+];
+
+/** The label that runs Platform tests on a pull request to `main`; only people with write access can add one. */
+export const platformLabel = "run-platform-tests";
+
+/**
+ * What the binaries and the tests are built from: a pull request that
+ * changes none of these runs no Windows or macOS job (as Vercel CLI's
+ * validate-binary.yml filters its paths, read 2026-12-06). A folder ends
+ * in `/`; anything else is one file.
+ */
+export const binarySources = [
+  "packages/",
+  "content/",
+  "skills/",
+  "scripts/platform-tests/",
+  "scripts/platform-tests.ts",
+  "scripts/platform-checks.ts",
+  "scripts/platform-plan.ts",
+  "scripts/platform-docker.ts",
+  "package.json",
+  "bun.lock",
+  "tsconfig.base.json",
+  ".gitattributes",
+  ".github/workflows/platform-tests.yml",
+];
+
+/** Whether a changed file is one the binaries or the tests are built from. */
+export function buildsTheBinary(path: string): boolean {
+  return binarySources.some((source) => (source.endsWith("/") ? path.startsWith(source) : path === source));
+}
+
+/** What started the run, as the plan job reads it from the event. */
+export type PlanInput =
+  /** A pull request to `main`: whether it has the label, and the files it changes. */
+  | { event: "pull_request"; labelled: boolean; changed: string[] }
+  /**
+   * `gh workflow run platform-tests.yml`: the targets (`all`, `none` for the
+   * Linux jobs alone, or a comma list), whether the tests job runs, and a
+   * draft release's tag, whose own files the binary job checks instead of
+   * a build of the commit.
+   */
+  | { event: "workflow_dispatch"; targets: string; tests: boolean; release: string };
+
+/** One runner of the binary or tests job, as the matrix's include lists it. */
+export type PlatformRunner = { target: PlatformTarget; runner: string; binary: string };
+
+/**
+ * What the run does: the Linux job that hands the binaries over (`build`
+ * from the commit, `draft` from a release's draft, `none`), each job's
+ * runners, and, when the gate fails before anything runs, why.
+ */
+export type Plan = { source: "build" | "draft" | "none"; release: string; binary: PlatformRunner[]; tests: PlatformRunner[]; refused: string | null; summary: string };
+
+/**
+ * The run's plan, or an error naming the input it can't read. Without
+ * `treeHasTests` (the clean public repository holds no tests), no tests
+ * job is planned: the run is the binary checks alone.
+ */
+export function planRun(input: PlanInput, treeHasTests = true): Plan {
+  const plan = planFor(input);
+
+  return treeHasTests ? plan : { ...plan, tests: [] };
+}
+
+function planFor(input: PlanInput): Plan {
+  if (input.event === "pull_request") {
+    const touched = input.changed.filter(buildsTheBinary);
+
+    if (touched.length === 0) return none(`nothing the binaries are built from changed (${input.changed.length} files), so no Windows or macOS job runs`);
+
+    if (!input.labelled) return { ...none(""), refused: `this pull request changes what the binaries are built from (${touched.slice(0, 3).join(", ")}${touched.length > 3 ? ", …" : ""}); add the label ${platformLabel} to run Platform tests on Windows and macOS` };
+
+    return planned("build", "", [...platformTargets], true, `the label ${platformLabel}: ${touched.length} of ${input.changed.length} changed files are built into the binaries`);
+  }
+
+  const targets = readTargets(input.targets);
+  const release = input.release.trim();
+
+  // `none` still builds: the Linux jobs alone, for a change to the workflow itself.
+  if (release === "") return planned("build", "", targets, input.tests, `dispatched: ${describe(targets)}${input.tests ? "" : ", no tests"}`);
+
+  if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?$/.test(release)) throw new Error(`the release input is ${release}; give a release tag, v<major>.<minor>.<patch> or v<major>.<minor>.<patch>-dev.<n>, as v0.0.15-dev.1`);
+
+  return planned("draft", release, targets, false, `the draft ${release}: ${describe(targets)}`);
+}
+
+function none(summary: string): Plan {
+  return { source: "none", release: "", binary: [], tests: [], refused: null, summary };
+}
+
+function planned(source: "build" | "draft", release: string, targets: PlatformTarget[], tests: boolean, summary: string): Plan {
+  const runners = targets.map((target) => ({ target, runner: platformRunners[target].runner, binary: platformRunners[target].binary }));
+
+  return { source, release, binary: runners, tests: tests ? runners.filter((each) => platformRunners[each.target].tests) : [], refused: null, summary };
+}
+
+function describe(targets: PlatformTarget[]): string {
+  return targets.length === 0 ? "the Linux jobs alone" : targets.join(", ");
+}
+
+/** The targets input: `all`, `none`, or a comma list of platformTargets. */
+function readTargets(text: string): PlatformTarget[] {
+  const trimmed = text.trim();
+
+  if (trimmed === "" || trimmed === "all") return [...platformTargets];
+
+  if (trimmed === "none") return [];
+
+  const named = trimmed.split(",").map((each) => each.trim());
+  const unknown = named.filter((each) => !platformTargets.some((target) => target === each));
+
+  if (unknown.length > 0) throw new Error(`no target ${unknown.join(", ")}; the targets input is all, none, or a comma list of ${platformTargets.join(", ")}`);
+
+  return platformTargets.filter((target) => named.includes(target));
+}

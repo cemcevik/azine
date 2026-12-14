@@ -1,0 +1,7 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx"
+  },
+  "include": ["src", "test", "docs", "skill", "build.ts", "release.ts", "release-rules.ts", "targets.ts", "npm-packages.ts", "telemetry-lists.ts"]
+}

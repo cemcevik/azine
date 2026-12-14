@@ -1,0 +1,52 @@
+{
+  "name": "azine-monorepo",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "e2e"
+  ],
+  "packageManager": "bun@1.4.3",
+  "trustedDependencies": [],
+  "scripts": {
+    "azine": "bun packages/cli/src/main.ts",
+    "build": "TURBO_TELEMETRY_DISABLED=1 turbo run build",
+    "lint": "bun --bun oxlint --deny-warnings",
+    "typecheck": "TURBO_TELEMETRY_DISABLED=1 turbo run typecheck",
+    "typecheck:test": "TURBO_TELEMETRY_DISABLED=1 turbo run typecheck:test && tsc --noEmit -p tools/oxlint && tsc --noEmit -p scripts",
+    "check": "bun run lint && scripts/check-lint-plugin.sh && bun run typecheck && bun run typecheck:test && bun run schema --check && bun run telemetry-lists --check && bun run readme-terminal --check && bun run docs --check && bun run test && bun run e2e:coverage && bun run site --if-changed",
+    "test": "bun e2e/unit.ts",
+    "e2e": "bun e2e/watch.ts",
+    "sim": "bun e2e/sim.ts",
+    "e2e:coverage": "bun e2e/check-coverage.ts",
+    "e2e:azure": "bun e2e/azure.ts",
+    "e2e:report": "bun e2e/report.ts",
+    "schema": "bun scripts/json-schema.ts",
+    "telemetry-lists": "bun packages/cli/telemetry-lists.ts",
+    "telemetry-report": "bun packages/telemetry-worker/report.ts",
+    "docs": "bun scripts/docs.ts",
+    "readme-terminal": "bun scripts/readme-terminal.ts",
+    "site": "bun scripts/site.ts",
+    "release": "bun packages/cli/release.ts",
+    "publish-public": "bun scripts/publish-public.ts",
+    "agent-config-changes": "scripts/agent-config-changes.sh"
+  },
+  "dependencies": {
+    "@azine/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@oxlint/plugins": "1.88.0",
+    "@types/bun": "1.4.3",
+    "oxlint": "1.88.0",
+    "turbo": "2.11.8",
+    "typescript": "7.0.2"
+  },
+  "overrides": {
+    "@types/node": "26.6.5",
+    "undici-types": "8.9.0",
+    "ansi-regex": "6.4.0",
+    "es-toolkit": "1.52.0",
+    "slice-ansi": "9.0.1",
+    "cli-truncate": "6.1.1"
+  }
+}

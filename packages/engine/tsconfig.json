@@ -1,0 +1,10 @@
+// Web-platform APIs only: no Bun or Node types, so `Bun`,
+// `process` and `node:*` don't typecheck here. oxlint bans them too.
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": []
+  },
+  "include": ["src"]
+}

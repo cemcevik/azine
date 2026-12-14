@@ -1,0 +1,217 @@
+# The release workflow: azine's public releases, 0.1.0 and later.
+#
+# A push of a public version's tag to cemcevik/azine runs it, and nothing
+# else does: dev releases (v<version>-dev.<n>, unsigned) go out from the dev
+# container with `bun run release --dev <n>`, on the private repository.
+# GitHub attests the binaries, and npm adds provenance to the packages, only
+# from a workflow on a GitHub-hosted runner in a public repository.
+#
+# The jobs, each one step of packages/cli/release.ts (`--workflow <step>`):
+#   build           the eight binaries, the two .gz, SHA256SUMS and the nine
+#                   npm tarballs; the two x64 Linux builds run --help; then
+#                   one SLSA build provenance attestation of the eight
+#                   binaries SHA256SUMS lists (actions/attest,
+#                   subject-checksums), which azine-action checks for a
+#                   public version with `gh attestation verify --repo
+#                   cemcevik/azine --signer-workflow
+#                   cemcevik/azine/.github/workflows/release.yml --source-ref
+#                   refs/tags/v<version>`;
+#   linux-arm64     the two arm64 Linux builds run --help on their own runner;
+#   draft           the GitHub release as a draft, which nobody can download;
+#   platform-tests  Platform tests' binary job on the draft's own Windows and
+#                   macOS files (platform-tests.yml through workflow_call);
+#   publish         the draft published, only once all of the above passed;
+#   npm             the nine packages staged with `npm stage publish`, platform
+#                   packages first and the launcher last, through trusted
+#                   publishing (no npm token; provenance made by npm), in the
+#                   environment `npm`, which only `v*` tags may deploy to. A
+#                   maintainer approves them on npmjs.com with two-factor
+#                   authentication.
+# A failed job is re-run from the run's page ("Re-run failed jobs"); a step
+# that already went through refuses to go twice (the tag's release exists, a
+# staged version can't be staged again).
+#
+# Sources: GitHub Docs, "Using artifact attestations to establish provenance
+# for builds", and actions/attest's README at v4.2.2 (its permissions,
+# subject-checksums); npm Docs, "Trusted publishing" (npm 11.5.1+, Node
+# 22.14.0+, GitHub-hosted runners only, `repository.url` matching exactly)
+# and "Staged publishing" (npm 11.15.0+); "Filter pattern cheat sheet" for
+# the tags; all read 2026-12-13. Node 24.24.0 bundles npm 11.21.3
+# (nodejs.org/dist/index.json, read 2026-12-13). Actions are pinned by
+# commit; the comment names the release.
+name: Release
+
+on:
+  push:
+    # 0.1.0 or later and no prerelease, the rule release.ts and azine-action
+    # read as isPublicVersion; release.ts checks the tag again.
+    tags:
+      - "v0.[1-9]*"
+      - "v[1-9]*"
+      - "!v*-*"
+
+# One release of a tag at a time, never cancelled halfway.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TURBO_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  build:
+    # The private copy of this repository (cemcevik/azine-dev) never releases from here.
+    if: github.repository == 'cemcevik/azine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Build the release
+        run: bun run release --workflow build --out "$RUNNER_TEMP/release"
+
+      - name: Attest the eight binaries
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/release/SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-arm64:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - run: bun install --frozen-lockfile --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Run the arm64 Linux builds
+        run: bun run release --workflow linux-help --out "$RUNNER_TEMP/release"
+
+  draft:
+    needs: [build, linux-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - run: bun install --frozen-lockfile --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun run release --workflow draft --out "$RUNNER_TEMP/release"
+
+  platform-tests:
+    needs: draft
+    # Its plan reads nothing but the event and the inputs; its draft job reads the draft, which needs a token that can push.
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/platform-tests.yml
+    with:
+      release: ${{ github.ref_name }}
+      targets: all
+      tests: false
+
+  publish:
+    needs: platform-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun run release --workflow publish --out "$RUNNER_TEMP/release"
+
+  npm:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The nine trusted publishers name this environment; it deploys from v* tags alone.
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      # Trusted publishing and `npm stage publish` need npm 11.15.0 or later, which Node 24.24.0 bundles (11.21.3).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+
+      - run: bun install --frozen-lockfile --ignore-scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      - name: Stage the nine npm packages
+        run: bun run release --workflow npm --out "$RUNNER_TEMP/release"

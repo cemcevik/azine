@@ -1,0 +1,8 @@
+{
+  "$schema": "./node_modules/turbo/schema.json",
+  "tasks": {
+    "build": { "outputs": ["dist/**"] },
+    "typecheck": { "cache": false },
+    "typecheck:test": { "cache": false }
+  }
+}

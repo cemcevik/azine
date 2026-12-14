@@ -1,0 +1,318 @@
+# Platform tests: azine on the
+# OSes the dev container can't run, Windows x64, Windows on ARM, macOS on
+# Apple silicon and Intel macOS, with no Azure credentials and no secret but
+# the run's own token.
+#
+# It runs only when someone with write access says so, since Windows and
+# macOS minutes cost money and anyone can open a pull request to a public
+# repo:
+#   - the label run-platform-tests on a pull request to main (only people
+#     with write access can add a label); while the label stays on, each
+#     push to the pull request runs it again;
+#   - gh workflow run platform-tests.yml --ref <branch> [-f targets=win32-x64]
+#     [-f tests=false], on any branch, for work on Windows or macOS before a
+#     release's pull request (targets=none runs the Linux jobs alone);
+#   - bun run release, with -f release=<tag>: the binary job on a dev
+#     release draft's own files, which it publishes only if this passes;
+#   - the release workflow (release.yml), through workflow_call with
+#     release: <tag>: the same on a public release's draft.
+# In the clean public repository, which holds no tests, the plan runs no
+# tests job (scripts/platform-plan.ts).
+# A pull request that changes nothing the binaries are built from
+# (scripts/platform-checks.ts binarySources) runs no Windows or macOS job;
+# one that does, without the label, fails `platform-tests` saying to add it.
+# (docs.github.com, "Events that trigger workflows": pull_request's
+# `labeled` and `synchronize` activity types, workflow_dispatch's inputs and
+# its ref; "Using conditions to control job execution": a job skipped by
+# its `if` reports success, so `platform-tests` runs always and fails on
+# its own; read 2026-12-07.)
+#
+# The jobs:
+#   plan            reads the event and plans the run (scripts/platform-plan.ts);
+#   build           the release script's build of the eight binaries from the
+#                   commit (bun run release --build-only), the four Windows and
+#                   macOS ones and SHA256SUMS handed on as a workflow artifact;
+#   draft           for a release: the draft's own four binaries and SHA256SUMS,
+#                   handed on the same way (the one job that may read drafts);
+#   binary          on each of the four runners: the checksum, --help, the config
+#                   folder, azine.json's bytes, the Railpack download and prepare
+#                   (scripts/platform-tests.ts binary);
+#   tests           the unit, screen and tape tests on Windows x64 and macOS on
+#                   Apple silicon;
+#   platform-tests  every job's result as the one status a merge waits on (as
+#                   Vercel CLI's `Summary` job does, vercel/vercel
+#                   .github/workflows/test.yml, read 2026-12-06).
+#
+# The runners are the standard ones GitHub offers a private repository
+# (docs.github.com, "GitHub-hosted runners", read 2026-12-06). Actions are
+# pinned by commit; the comment names the release.
+name: Platform tests
+
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('Platform tests: #{0} {1}', github.event.pull_request.number, github.event.pull_request.title)
+  || inputs.release != '' && format('Platform tests: draft {0}', inputs.release)
+  || format('Platform tests: {0} on {1}', inputs.targets, github.ref_name) }}
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "all, none (the Linux jobs alone), or a comma list of win32-x64, darwin-arm64, win32-arm64, darwin-x64"
+        default: all
+        type: string
+      tests:
+        description: "Run the unit, screen and tape tests too (on win32-x64 and darwin-arm64)"
+        default: true
+        type: boolean
+      release:
+        description: "A release draft's tag, as v0.0.15-dev.1: the binary job checks its own files (bun run release sets it)"
+        default: ""
+        type: string
+  # The release workflow's platform-tests job, on its draft:
+  # the same inputs; the event stays the caller's (a tag push), so the plan
+  # job tells the plan it was called (PLATFORM_CALLED).
+  workflow_call:
+    inputs:
+      targets:
+        default: all
+        type: string
+      tests:
+        default: false
+        type: boolean
+      release:
+        default: ""
+        type: string
+      called:
+        default: true
+        type: boolean
+
+# A new push or label on the same pull request, or the same dispatch again,
+# replaces the run in progress.
+concurrency:
+  group: platform-tests-${{ github.event.pull_request.number || github.ref }}-${{ inputs.release }}-${{ inputs.targets }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TURBO_TELEMETRY_DISABLED: "1"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      source: ${{ steps.plan.outputs.source }}
+      release: ${{ steps.plan.outputs.release }}
+      binary: ${{ steps.plan.outputs.binary }}
+      run-binary: ${{ steps.plan.outputs.run-binary }}
+      tests: ${{ steps.plan.outputs.tests }}
+      run-tests: ${{ steps.plan.outputs.run-tests }}
+      refused: ${{ steps.plan.outputs.refused }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'run-platform-tests') }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_TESTS: ${{ inputs.tests }}
+          INPUT_RELEASE: ${{ inputs.release }}
+          # workflow_call's own input: empty on a pull request or a dispatch, which have no such input.
+          PLATFORM_CALLED: ${{ inputs.called }}
+        run: bun scripts/platform-plan.ts
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.source == 'build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - run: bun install --frozen-lockfile
+
+      - name: Build the eight binaries
+        run: bun run release --build-only --out "$RUNNER_TEMP/binaries"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: |
+            ${{ runner.temp }}/binaries/azine-darwin-*
+            ${{ runner.temp }}/binaries/azine-win32-*
+            ${{ runner.temp }}/binaries/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  draft:
+    needs: plan
+    if: needs.plan.outputs.source == 'draft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Only a token that can push lists a release's draft (docs.github.com,
+    # REST "Releases": "Only users with push access will receive listings
+    # for draft releases", read 2026-12-07). This job runs no code from the
+    # checkout.
+    permissions:
+      contents: write
+    steps:
+      - name: Download the draft's files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+        run: |
+          gh release view "$RELEASE" --repo "$REPO" --json isDraft,assets --jq '"\(.assets | length) files, draft: \(.isDraft)"'
+          gh release download "$RELEASE" --repo "$REPO" --dir "$RUNNER_TEMP/binaries" --pattern 'azine-darwin-*' --pattern 'azine-win32-*' --pattern SHA256SUMS
+          ls -l "$RUNNER_TEMP/binaries"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: |
+            ${{ runner.temp }}/binaries/azine-darwin-*
+            ${{ runner.temp }}/binaries/azine-win32-*
+            ${{ runner.temp }}/binaries/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  binary:
+    needs: [plan, build, draft]
+    if: always() && needs.plan.outputs.run-binary == 'true' && (needs.build.result == 'success' || needs.draft.result == 'success')
+    name: binary ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.binary) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # azine.json is compared byte for byte with its golden: Windows
+      # runners turn LF into CRLF on checkout otherwise.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - run: bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/binaries
+
+      - name: Check ${{ matrix.binary }}
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: bun scripts/platform-tests.ts binary --binary "$RUNNER_TEMP/binaries/$BINARY" --sums "$RUNNER_TEMP/binaries/SHA256SUMS"
+
+  tests:
+    needs: plan
+    if: needs.plan.outputs.run-tests == 'true'
+    name: tests ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.tests) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The goldens are compared byte for byte: no CRLF on checkout.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.3
+
+      - run: bun install --frozen-lockfile
+
+      # azine's pinned Railpack for this runner, as ci.yml installs it on
+      # Linux: the deploy tape tests read its plan.
+      - name: Install Railpack
+        run: bun scripts/platform-tests.ts railpack "$RUNNER_TEMP/railpack" >> "$GITHUB_PATH"
+
+      # The tape tests find docker on PATH and never run it; macOS runners
+      # have none, so a stand-in answering the probes goes there instead.
+      - name: Stand-in Docker
+        run: bun scripts/platform-tests.ts docker "$RUNNER_TEMP/docker" >> "$GITHUB_PATH"
+
+      # The product's tests (packages/), as `bun run test` runs them; the
+      # repository's other tests need Linux alone (flock, Docker, Linux
+      # process groups; observed 2026-12-06).
+      # Each test gets bun run test's limit, testTimeoutMs in
+      # the tests' own limits file (30 s), which the script reads,
+      # on every OS, not bun's 5 s: a tape
+      # test's deploy runs Railpack's prepare twice, each a few seconds on a
+      # loaded windows-2025 runner (three runs, a different test past 5 s in
+      # each).
+      - name: Unit, screen and tape tests
+        run: bun scripts/platform-tests.ts tests
+
+  platform-tests:
+    needs: [plan, build, draft, binary, tests]
+    if: always()
+    name: platform-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job's result
+        env:
+          PLAN: ${{ needs.plan.result }}
+          REFUSED: ${{ needs.plan.outputs.refused }}
+          BUILD: ${{ needs.build.result }}
+          DRAFT: ${{ needs.draft.result }}
+          BINARY: ${{ needs.binary.result }}
+          TESTS: ${{ needs.tests.result }}
+          RUN_BINARY: ${{ needs.plan.outputs.run-binary }}
+          RUN_TESTS: ${{ needs.plan.outputs.run-tests }}
+        run: |
+          echo "plan $PLAN, build $BUILD, draft $DRAFT, binary $BINARY, tests $TESTS"
+          if [ "$PLAN" != success ]; then echo "::error::the plan job ended $PLAN"; exit 1; fi
+          if [ -n "$REFUSED" ]; then echo "::error::$REFUSED"; exit 1; fi
+          failed=""
+          for pair in "build:$BUILD" "draft:$DRAFT" "binary:$BINARY" "tests:$TESTS"; do
+            job=${pair%%:*}
+            result=${pair#*:}
+            case "$result" in success|skipped) ;; *) failed="$failed $job ($result)" ;; esac
+          done
+          # A job the plan asked for that never ran (the build failed before it) fails the gate too.
+          if [ "$RUN_BINARY" = true ] && [ "$BINARY" = skipped ]; then failed="$failed binary (never ran)"; fi
+          if [ "$RUN_TESTS" = true ] && [ "$TESTS" = skipped ]; then failed="$failed tests (never ran)"; fi
+          if [ -n "$failed" ]; then echo "::error::Platform tests failed:$failed"; exit 1; fi
+          echo "Platform tests passed"

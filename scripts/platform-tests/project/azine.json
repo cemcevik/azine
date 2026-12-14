@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "projectId": "5e4d3c2b-1a09-4f87-a6b5-c4d3e2f1a0b9",
+  "name": "platform",
+  "apps": [
+    {
+      "name": "platform-web",
+      "path": "web"
+    }
+  ],
+  "stages": {
+    "production": {
+      "subscription": "00000000-0000-0000-0000-000000000000",
+      "resourceGroup": "platform",
+      "environment": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/platform/providers/Microsoft.App/managedEnvironments/platform-env",
+      "region": "swedencentral",
+      "registry": "platformacr0000"
+    }
+  }
+}
