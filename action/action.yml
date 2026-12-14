@@ -29,3 +29,6 @@ runs:
         AZINE_ACTION_RELEASES_TOKEN: ${{ inputs.releases-token }}
         AZINE_ACTION_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: '"$GITHUB_ACTION_PATH/install.sh"'
+branding:
+  icon: upload-cloud
+  color: blue

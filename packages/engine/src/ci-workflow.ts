@@ -53,7 +53,7 @@ export const defaultRunner = "ubuntu-latest";
  */
 export const workflowActions = {
   checkout: { uses: "actions/checkout", sha: "3d3c42e5aac5ba805825da76410c181273ba90b1", tag: "v7.0.1" },
-  azine: { uses: "cemcevik/azine-action", sha: "300282f4b03e5aba485f8765dad3f4ba310ab071", tag: "v1.0.0" },
+  azine: { uses: "cemcevik/azine-action", sha: "06ab89fee1aeed1089e116e411d802314edeb6ae", tag: "v1.0.1" },
 } as const;
 
 /** What the workflow is written from. */
