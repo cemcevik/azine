@@ -73,12 +73,37 @@ export function platformManifest(target: ReleaseTarget, version: string) {
   };
 }
 
+/** The words npm search and agents match the launcher on: what it deploys, where, and how. */
+const launcherKeywords = [
+  "azure",
+  "deploy",
+  "deployment",
+  "cli",
+  "azure-container-apps",
+  "container-apps",
+  "azure-functions",
+  "serverless",
+  "nextjs",
+  "hono",
+  "nodejs",
+  "docker",
+  "railpack",
+  "github-actions",
+  "ci-cd",
+  "preview-environments",
+  "devops",
+  "paas",
+  "vercel-alternative",
+  "ai-agents",
+];
+
 /** The launcher's package.json: its one script as `azine`, and every platform package at exactly its own version. */
 export function launcherManifest(version: string) {
   return {
     name: "azine",
     version,
     ...metadata("Deploy apps to Azure with no Dockerfile, from a terminal, an agent or CI"),
+    keywords: launcherKeywords,
     bin: { azine: "bin/azine.js" },
     files: ["bin/azine.js", "README.md"],
     engines: { node: ">=18" },
