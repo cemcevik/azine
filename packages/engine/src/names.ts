@@ -88,6 +88,11 @@ export function registryIdParts(value: string): IdParts | null {
   return idPartsOf(registryIdPattern, value);
 }
 
+/** A region name as ARM writes it in a resource (`westeurope`), from either it or its display name (`West Europe`). */
+export function regionKey(name: string): string {
+  return name.toLowerCase().replaceAll(" ", "");
+}
+
 /** An Environment's full resource ID, as `--environment` may give it to share another group's Environment. */
 const environmentIdPattern = new RegExp(String.raw`^/subscriptions/(?<subscription>${uuidSource})/resourceGroups/(?<resourceGroup>${groupSource})/providers/Microsoft\.App/managedEnvironments/(?<name>[a-z](?!.*--)[a-z0-9-]{0,58}[a-z0-9])$`, "iu");
 

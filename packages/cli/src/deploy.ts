@@ -311,7 +311,7 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
     if (moved === "kept") {
       const savedTarget = chosenApp.linked?.target ?? defaultTarget;
       const commands = !targetNamed(savedTarget).runsImage ? {} : commandsFor(givenCommands(values, given), chosenApp.linked, routed.rewrite);
-      const kept: SettledRoute = { ...routed, route: routeTo(routed.route, savedTarget), commands };
+      const kept: SettledRoute = { ...routed, route: routeTo(routed.route, savedTarget, !routed.rewrite && chosenApp.linked?.framework !== undefined), commands };
 
       refuseOnTarget(kept.route);
       routedApps.push({ ...chosenApp, routed: kept, how: buildMethodOf(kept.route, kept.commands, inWorkspace), inWorkspace });

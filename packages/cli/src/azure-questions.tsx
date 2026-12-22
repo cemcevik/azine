@@ -43,7 +43,7 @@ import { visibleSubscriptions } from "./login/project.ts";
 import { Dim } from "./tui/look.tsx";
 import { environmentIdOf, environmentIdParts, plural, previewGroup, nameOf } from "@azine/engine";
 import { AnswerLine } from "./tui/questions.tsx";
-import { sources, someContainerApp, regionNames } from "./deploy-screens.tsx";
+import { sources, someContainerApp, someFunctionApp, regionNames } from "./deploy-screens.tsx";
 
 import type { Invocation } from "./cli.ts";
 import type { NameCheck, NamePrompt, PickRow, Prompt, Question, Settled } from "./tui/questions.tsx";
@@ -425,9 +425,11 @@ async function environmentRegion(answers: FirstDeployAnswers): Promise<string | 
 export function regionQuestion(invocation: Invocation, start: FirstDeployStart): Question<FirstDeployAnswers> {
   return {
     id: "region",
-    reading: "Reading where Container Apps runs…",
+    // A Function App goes where Flex Consumption and Container Apps both run: its env holder's Environment, or a Container App added later, shares its region.
+    readingFor: (answers) => (someFunctionApp(start, answers) ? "Reading where Azure Functions runs…" : "Reading where Container Apps runs…"),
     async ask(answers) {
       const subscription = answers.choices.subscription ?? "";
+      const withFunctions = someFunctionApp(start, answers);
       const regionOf = (name: string) => answers.regionNames.get(name) ?? name;
       const line = (name: string, note?: string) => <AnswerLine label="Region" value={regionOf(name)} note={note} />;
 
@@ -445,7 +447,7 @@ export function regionQuestion(invocation: Invocation, start: FirstDeployStart):
       // --region stays the flag's answer: the Plan reports it as one.
       if (start.regionFlag !== undefined) return { auto: { answers, line: line(start.regionFlag, fromFlag("region")) } };
 
-      const { regions, restricted } = await regionOptions(answers.arm, subscription);
+      const { regions, restricted } = await regionOptions(answers.arm, subscription, withFunctions);
       const last = (await lastUsed(invocation.io.configFolder, answers.login.account)).region;
       const near = start.timeZone.region;
       const top = [last, near].filter((name, index, all): name is string => name !== undefined && all.indexOf(name) === index && regions.some((region) => region.name === name));
@@ -466,7 +468,8 @@ export function regionQuestion(invocation: Invocation, start: FirstDeployStart):
         };
       });
 
-      const count = restricted ? `${plural(regions.length, "region")} allowed by your subscription's policy that run Container Apps` : `${plural(regions.length, "region")} where Container Apps runs`;
+      const services = withFunctions ? "Azure Functions (Flex Consumption) and Container Apps" : "Container Apps";
+      const count = restricted ? `${plural(regions.length, "region")} allowed by your subscription's policy that run ${services}` : `${plural(regions.length, "region")} where ${services} ${withFunctions ? "run" : "runs"}`;
 
       return { pick: { title: "Region", subtitle: count, rows } };
     },

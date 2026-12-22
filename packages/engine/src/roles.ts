@@ -54,6 +54,9 @@ export function repositoryAction(action: string): string {
 /** The data action listing a registry's repositories, the Catalog Lister's only one (az role definition list, 2026-11-29). */
 export const catalogListAction = "Microsoft.ContainerRegistry/registries/catalog/read";
 
+/** The data action that pushes to a repository in ABAC mode: `registries/push/write` gives nothing there. */
+export const repositoryWriteDataAction = repositoryAction("content/write");
+
 /** The data action that deletes a repository's images in ABAC mode: `registries/artifacts/delete` gives nothing there. */
 export const repositoryDeleteDataAction = repositoryAction("content/delete");
 

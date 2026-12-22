@@ -29,5 +29,7 @@ export const apiVersions = {
   job: microsoftAppApiVersion,
   // A Function App's plan and site, and its storage account (real Azure, 2026-11-18).
   web: "2024-11-01",
+  // The regions a Flex Consumption plan can go to, as `az functionapp list-flexconsumption-locations` reads them (Learn, "List Geo Regions", 2025-05-01).
+  geoRegions: "2025-05-01",
   storage: "2024-01-01",
 } as const;

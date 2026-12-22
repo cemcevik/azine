@@ -171,6 +171,8 @@ export type Target = {
   readonly movedSuffix: string;
   /** How an App here is built, as `? Host <app> on` details it after the recommendation. */
   readonly buildDetail: string;
+  /** Why pick it where it isn't the App's recommended Target, as `? Host <app> on` adds it after the build; absent when there's nothing to add. */
+  readonly alternativePitch?: string;
   /** How `status` shows the App's health in its own words: the Target's short name in the cell, and each state's word and mark. Absent: the App's state and revision, as a Container App's are shown. */
   readonly stateWords?: { short: string; states: Record<AppHealth["state"], StateWord> };
   /** The kinds only this Target makes, with how ARM reaches each: the Plan's write check (rights.ts) and destroy's deletes (infrastructure.ts) read them here. */

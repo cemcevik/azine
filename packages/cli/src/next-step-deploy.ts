@@ -15,6 +15,11 @@ const insteadOfWaiting = {
   subnet: "run azine deploy again with --subnet set to a subnet in another group, or without --subnet for a VNet azine makes",
 } as const;
 
+/** The first ten regions a hint names, then "…" when there are more. */
+function firstRegions(regions: string[]): string {
+  return `${regions.slice(0, 10).join(", ")}${regions.length > 10 ? ", …" : ""}`;
+}
+
 /** A deploy's `next` as the hint azine prints. */
 export function wordDeployNext(next: DeployNextStep): string {
   switch (next.kind) {
@@ -79,7 +84,11 @@ export function wordDeployNext(next: DeployNextStep): string {
     case "group-region-not-allowed":
       return "run azine deploy again with --resource-group set to a group in an allowed region, or a new one";
     case "region-unsupported":
-      return `run azine deploy again with --region set to one of ${next.regions.slice(0, 10).join(", ")}${next.regions.length > 10 ? ", …" : ""}`;
+      return `run azine deploy again with --region set to one of ${firstRegions(next.regions)}`;
+    case "functions-region-fixed":
+      return next.fixedBy === "project"
+        ? `deploy it as a new Project, in a resource group in one of ${firstRegions(next.regions)}, as a Project's region can't change`
+        : `deploy into a resource group in one of ${firstRegions(next.regions)}: a new one with --resource-group and --region, as a resource group's region can't change`;
     case "region-not-allowed":
       return `run azine deploy again with --region set to one of ${next.regions.join(", ")}`;
     case "linked-region-not-allowed":
@@ -98,6 +107,9 @@ export function wordDeployNext(next: DeployNextStep): string {
       return `recreate the ${next.what === "Environment" ? next.what : next.what.toLowerCase()} ${next.name} yourself, or name another one in azine.json's stages.production.${next.field} and take "${next.field}" out of stages.production.existing if azine should make it, then run azine deploy again`;
     case "environment-failed":
       return `see why ${next.environment} failed on its Overview page in the Azure portal, fix that, then run azine deploy again`;
+    // The deploy wrote azine.json before Azure refused the Environment, so --environment can't change the name any more.
+    case "environment-group-taken":
+      return `give the Environment another name at the end of its ID in azine.json's stages.production.environment, or delete the resource group ${next.group} first if nothing uses it, then run azine deploy again`;
     case "dns-zone-not-found":
       return "run azine deploy again with --dns-zone set to an existing privatelink.azurecr.io zone's ID, or without --dns-zone for a zone azine makes";
     case "dns-zone-unused":

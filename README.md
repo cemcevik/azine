@@ -2,7 +2,7 @@
   <a href="https://azine.dev">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/readme/banner-dark.svg">
-      <img alt="azine: Deploy your app to Azure with one command." src=".github/readme/banner-light.svg" width="100%">
+      <img alt="azine: Deploy to Azure with one command" src=".github/readme/banner-light.svg" width="100%">
     </picture>
   </a>
 </p>

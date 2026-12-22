@@ -305,7 +305,7 @@ export async function settleApps(invocation: Invocation, link: Link, root: strin
     const envFiles = await Promise.all(selection.apps.map(async (app) => listEnvFiles(await findEnvFiles(join(root, app.path))).map((entry) => `${shownPath(app.path)}${entry.file}`)));
     const workspaceBuilds = await Promise.all(selection.apps.map((app) => workspaceBuildOf(root, app.path)));
     // A workspace's package on Functions is built by azine's command from its workspace's root.
-    const functionsBuilds = await Promise.all(selection.apps.map((app, index) => ((app.found.saved ?? app.found.detected).framework.targets.some((target) => !targetNamed(target).runsImage) ? (workspaceBuilds[index]?.functionsCommand ?? functionsBuildIn(join(root, app.path))) : null)));
+    const functionsBuilds = await Promise.all(selection.apps.map((app, index) => ((app.found.saved ?? app.found.detected).framework.targets.some((target) => !targetNamed(target).runsImage) ? (workspaceBuilds[index]?.functionsCommand ?? functionsBuildIn(join(root, app.path), (app.found.saved ?? app.found.detected).framework.functionsEntry ?? null)) : null)));
 
     const answer = await askLaterApps(
       invocation,

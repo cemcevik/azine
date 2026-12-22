@@ -8,7 +8,7 @@ import { isEnvFileName, linkTarget } from "./pack.ts";
 import { runCommand } from "./run.ts";
 
 import type { BuildMethod } from "./detect.ts";
-import type { HonoEntry } from "@azine/engine";
+import type { FunctionsEntry, HonoEntry } from "@azine/engine";
 
 /**
  * The image's source hash, which names it so the same code built the same
@@ -32,11 +32,11 @@ export async function imageSourceHash(folder: string, how: BuildMethod, link: st
  * here too.
  */
 function buildText(how: BuildMethod): string {
-  const entry = (hono: HonoEntry | null) => (hono === null ? null : [hono.module, hono.serves]);
+  const entry = (hono: HonoEntry | null) => (hono === null ? null : [hono.module, hono.serves, hono.compile ?? null]);
 
   if (how.method === "dockerfile") return JSON.stringify(["dockerfile", how.root ?? null]);
 
-  if (how.method === "azure") return JSON.stringify(["azure", entry(how.honoEntry), how.prebuilt === undefined ? null : [how.prebuilt.root, how.prebuilt.buildCommand, how.prebuilt.manager]]);
+  if (how.method === "azure") return JSON.stringify(["azure", functionsEntryText(how.functionsEntry), how.prebuilt === undefined ? null : [how.prebuilt.root, how.prebuilt.buildCommand, how.prebuilt.manager]]);
 
   const settings = Object.entries(how.settings).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
@@ -130,4 +130,11 @@ export async function contextHash(folder: string, left: string | null, platform:
 /** Whether a path in the folder is an env file (`.env`, `.env.production`, `.env.example`…), which the build leaves out of its context. */
 function isEnvFile(path: string): boolean {
   return isEnvFileName(path.split("/").at(-1) ?? "");
+}
+
+/** What azine's entry for Functions imports, each field in a set place: its kind first. */
+function functionsEntryText(entry: FunctionsEntry | null): unknown[] | null {
+  if (entry === null) return null;
+
+  return entry.kind === "hono" ? ["hono", entry.module, entry.serves, entry.compile ?? null, entry.built ?? null] : ["express", entry.module, entry.compile ?? null];
 }

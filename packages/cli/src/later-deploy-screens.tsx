@@ -18,7 +18,7 @@ import type { ChangeRow, CommandsGiven } from "./change-app.tsx";
 import type { Invocation } from "./cli.ts";
 import type { Finish } from "./tui/look.tsx";
 import type { NamePrompt } from "./tui/questions.tsx";
-import type { TargetName } from "@azine/engine";
+import type { Framework, TargetName } from "@azine/engine";
 
 // A later deploy's questions at the root of a Project of several Apps:
 // which Apps to deploy, every one ticked
@@ -247,7 +247,7 @@ export async function askPackageCommands(invocation: Invocation, app: string, mi
 }
 
 /** A Target change as its question asks it: the App, the Target it is on and the one asked for, the name suggested, and what a typed name may not be. */
-export type TargetChange = { app: string; from: TargetName; to: TargetName; suggested: string; problem: (name: string) => string | null };
+export type TargetChange = { app: string; framework: Framework; from: TargetName; to: TargetName; suggested: string; problem: (name: string) => string | null };
 
 /**
  * `? api is on Azure Functions. Move it to Azure Container Apps?`: Yes

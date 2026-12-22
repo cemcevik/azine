@@ -183,7 +183,19 @@ export { azureRegions } from "./regions.ts";
 
 export { honoFunctionFiles, honoNodeServerVersion, honoServerConfig, honoServerFile } from "./hono-entry.ts";
 
-export type { AddedFile, HonoEntry } from "./hono-entry.ts";
+export { expressFunctionFiles } from "./express-entry.ts";
+
+export { startsTheApp } from "./entry-files.ts";
+
+export { functionsEntryFiles } from "./functions-entry.ts";
+
+export type { FunctionsEntry } from "./functions-entry.ts";
+
+export type { AddedFile } from "./entry-files.ts";
+
+export type { HonoEntry } from "./hono-entry.ts";
+
+export type { ExpressDetection, ExpressEntry } from "./express-entry.ts";
 
 export { buildOrderOf, functionAppFolder, functionAppFolderCommand, isPackageOf, packageNameOf, packageSelector, rootBuildOf, usesTurbo, workspaceAt, workspaceCommands, writesCommandsFor, yarnInstall, yarnLineOf } from "./workspace.ts";
 
@@ -295,7 +307,7 @@ export { plural } from "./plural.ts";
 
 export { appName, appNameProblem, appNameRule, checkEnvironmentSubscription, checkName, choiceNames, environmentIdOf, environmentIdParts, isGuid, maxAppName, nameRules, projectHash, projectRegistryName, registryIdParts, registryName, takenAppName } from "./names.ts";
 
-export { approvalAction, checkRights, grantWaitEvent, importAction, joinAction, missingRights, vnetJoinAction, zoneJoinAction } from "./rights.ts";
+export { approvalAction, checkRights, grantWaitEvent, rightsCheckedEvent, importAction, joinAction, missingRights, vnetJoinAction, zoneJoinAction } from "./rights.ts";
 
 export type { DeployScopes, GrantWaitEvent, Join, RightNeeded } from "./rights.ts";
 

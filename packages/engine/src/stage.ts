@@ -120,6 +120,15 @@ export function previewRepositories(projectId: string): string {
 }
 
 /**
+ * The repositories a Stage pushes to, which a push role there needs to
+ * reach and nothing wider: a Preview's `azine/<projectId>/preview/`,
+ * production's the Project's whole prefix.
+ */
+export function pushRepositories(projectId: string, stage: Stage): string {
+  return stage.kind === "production" ? projectRepositories(projectId) : previewRepositories(projectId);
+}
+
+/**
  * The repository an App's image is pushed to in a Stage: production's
  * `azine/<projectId>/<app>`, a Preview's `azine/<projectId>/preview/<name>/<app>`,
  * so a Preview's images go by their prefix when it is removed and

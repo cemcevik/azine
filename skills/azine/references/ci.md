@@ -86,7 +86,7 @@ The workflow runs one command for each event. Before it, the job checks out your
 `azine-action` installs azine on a Linux x64 or arm64 runner and checks the binary against its release's checksums and its attestation:
 
 ```yaml
-      - uses: cemcevik/azine-action@06ab89fee1aeed1089e116e411d802314edeb6ae # v1.0.1
+      - uses: cemcevik/azine-action@8d85001ae5311d7c2d611e36094d87697bddb5cb # v1.0.2
         with:
           version: "0.10.0"
           client-id: <uuid>

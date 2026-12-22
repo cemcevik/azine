@@ -6,7 +6,7 @@ import { AzineError, whenRefused } from "./errors.ts";
 import { isPrivateRegistry } from "./import.ts";
 import { isLoginGrant } from "./plan.ts";
 import { conditionCovers, isAbacRegistry } from "./registry-access.ts";
-import { builtInRole, catalogListAction, repositoryDeleteDataAction, roleGuid } from "./roles.ts";
+import { builtInRole, catalogListAction, repositoryDeleteDataAction, repositoryWriteDataAction, roleGuid } from "./roles.ts";
 import { remoteBuildActions, remoteBuildForbidden } from "./remote-build.ts";
 import { assignmentScope } from "./role-refusal.ts";
 
@@ -204,8 +204,15 @@ export type RightNeeded = {
   whenMissing?: "request-approval";
   /** `remote-build`: one of a build in Azure's Tasks actions, refused as REMOTE_BUILD_FORBIDDEN rather than PERMISSION_DENIED. */
   refusal?: "remote-build";
-  /** A role assignment: the role, who it is given to (an identity's resource ID; null for the login itself), where (the resource, or its group while the resource isn't made), and what it is for, as `needed[]` lists them. */
-  assigns?: { role: BuiltInRole; principal: string | null; scope: string; reason: string };
+  /** `action` is a data action (a repository's, in a registry in ABAC mode), which a role's `dataActions` hold and its `actions` never do. */
+  data?: true;
+  /**
+   * A role assignment: the role, who it is given to (an identity's resource
+   * ID; null for the login itself), where (the resource, or its group while
+   * the resource isn't made), and what it is for, as `needed[]` lists them;
+   * `repositories`: the prefix a repository role's condition narrows it to.
+   */
+  assigns?: { role: BuiltInRole; principal: string | null; scope: string; reason: string; repositories?: string };
 };
 
 /**
@@ -246,11 +253,18 @@ export class RightsCheck {
     };
 
     const read = new Map(await Promise.all(scopes.map(async (scope) => [scope, await readOnce(scope)] as const)));
+    const { logger } = this.#arm.reach.deps;
+    // The login the checks are for, named in each so a reader of the log knows whose rights it found (a token no object ID can be read from names none).
+    const login = (await this.#arm.login().catch(() => null))?.objectId;
 
     return needs.filter((need) => {
       const granted = read.get(need.readAt.toLowerCase()) ?? null;
+      const held = granted === null || holds(granted, need);
 
-      return granted !== null && !allows(granted, need.action);
+      // Only a check whose rights could be read is logged: one that couldn't counts as granted unread.
+      if (granted !== null) logRightsChecked(logger, { event: "rights.checked", action: need.action, scope: need.scope, readAt: need.readAt, held, ...(login !== undefined && { login }), ...(need.data === true && { data: true }) });
+
+      return !held;
     });
   }
 
@@ -360,7 +374,7 @@ export class RightsCheck {
     const covering = async (need: RightNeeded, objectId: string): Promise<PendingGrant | null> => {
       const own = (await assignmentsAt(need.readAt)).filter(({ properties }) => properties.principalId.toLowerCase() === objectId && atOrAbove(properties.scope, need.scope));
       const roles = await Promise.all(own.map((assignment) => permissionsOf(assignment.properties.roleDefinitionId, need.readAt)));
-      const found = own.find((_, index) => allows(roles[index] ?? [], need.action));
+      const found = own.find((_, index) => holds(roles[index] ?? [], need));
 
       return found === undefined ? null : { id: found.id, scope: found.properties.scope };
     };
@@ -422,6 +436,11 @@ type PendingGrant = { id: string; scope: string };
 /** A pending grant with the refused needs it covers, which a wait for it watches (`#waitForGrant`). */
 type CoveringGrant = PendingGrant & { covered: Set<RightNeeded> };
 
+/** Whether a permissions list holds a need: its data action among the data actions, any other among the actions. */
+function holds(entries: Granted, need: { action: string; data?: boolean }): boolean {
+  return need.data === true ? allowsData(entries, need.action) : allows(entries, need.action);
+}
+
 /** The missing needs that refuse: those with no `whenMissing`. */
 function refusedOf(lacking: readonly RightNeeded[]): RightNeeded[] {
   return lacking.filter((need) => need.whenMissing === undefined);
@@ -456,6 +475,23 @@ export const grantWaitEvent = z.discriminatedUnion("event", [
   z.object({ event: z.literal("rights.waiting"), scope: z.string(), group: z.string(), roleAssignmentId: z.string(), until: z.string() }),
   z.object({ event: z.literal("rights.applied"), roleAssignmentId: z.string() }),
 ]);
+
+/**
+ * The log entry of one rights check whose rights azine could read: the
+ * action, where it is needed (`scope`) and where its rights were read
+ * (`readAt`), the object ID of the login it is for (`login`), whether the
+ * login holds it, and whether it is a data action.
+ * Logged for every check, held or not, so a deploy's log says which rights
+ * it relied on and which it was refused.
+ */
+export const rightsCheckedEvent = z.object({ event: z.literal("rights.checked"), action: z.string(), scope: z.string(), readAt: z.string(), held: z.boolean(), login: z.string().optional(), data: z.literal(true).optional() });
+
+/** A `rights.checked` log entry (`rightsCheckedEvent`). */
+export type RightsCheckedEvent = z.infer<typeof rightsCheckedEvent>;
+
+function logRightsChecked(logger: Logger, { event, data, login, ...fields }: RightsCheckedEvent): void {
+  logger.log("info", event, { ...fields, ...(login !== undefined && { login }), ...(data !== undefined && { data }) });
+}
 
 /** A log entry of a wait for a grant (`grantWaitEvent`). */
 export type GrantWaitEvent = z.infer<typeof grantWaitEvent>;
@@ -545,8 +581,14 @@ export type DeployScopes = {
   subscription: string;
   /** The Project's resource group's ID; `exists`: it does, so rights are read there rather than at the subscription. */
   group: { id: string; exists: boolean };
-  /** The private registry the Plan imports into, when it has one. */
-  privateRegistry?: { id: string; exists: boolean; staging: { id: string; exists: boolean } };
+  /** The repositories this Stage pushes to (`pushRepositories`), which a push role it asks for is narrowed to. */
+  pushesTo?: string;
+  /**
+   * The private registry the Plan imports into, when it has one, and its
+   * staging registry the image is pushed to; `abac`: the staging registry
+   * is in ABAC mode, where a push is a repository data action.
+   */
+  privateRegistry?: { id: string; exists: boolean; staging: { id: string; exists: boolean; abac: boolean } };
   /**
    * What someone else made that the Plan joins: a subnet it puts something
    * into (`subnets/join/action`), a zone in another group an endpoint's
@@ -572,9 +614,9 @@ export type Join = { action: string; id: string; exists: boolean; why: string };
  * new resource group, a write for each resource it creates or updates (at
  * that resource's group; a subnet's at its VNet), each join into what
  * someone else made (a subnet, a zone, a VNet), the role assignments it
- * makes, and on a private registry: AcrPush on its
- * staging registry, `importImage`, and endpoint approval when the Plan
- * creates an endpoint.
+ * makes, and on a private registry: the push to its staging registry
+ * (by that registry's mode, `stagingPush`), `importImage`, and endpoint
+ * approval when the Plan creates an endpoint.
  */
 export function deployRights(items: readonly PlanItem[], at: DeployScopes, hints: { newGroup: NextStep; roleAssignment: string }, targetWrite: (kind: ResourceKind) => string | undefined): RightNeeded[] {
   // A scope that doesn't exist yet is asked about where it will be: the Project's new group's at the subscription.
@@ -637,7 +679,13 @@ export function deployRights(items: readonly PlanItem[], at: DeployScopes, hints
         readAt,
         why,
         hint: hints.roleAssignment,
-        assigns: { role: push ? builtInRole.repositoryContributor : builtInRole.catalogLister, principal: null, scope: exists ? target : groupOf(target), reason: push ? assignReasons.push : assignReasons.list },
+        assigns: {
+          role: push ? builtInRole.repositoryContributor : builtInRole.catalogLister,
+          principal: null,
+          scope: exists ? target : groupOf(target),
+          reason: push ? assignReasons.push : assignReasons.list,
+          ...(push && at.pushesTo !== undefined && { repositories: at.pushesTo }),
+        },
       });
     }
   }
@@ -647,7 +695,7 @@ export function deployRights(items: readonly PlanItem[], at: DeployScopes, hints
   if (privateRegistry !== undefined) {
     const name = nameOf(privateRegistry.id);
 
-    needs.push({ action: pushAction, scope: privateRegistry.staging.id, readAt: readAtResource(privateRegistry.staging), why: `push the image to the staging registry ${nameOf(privateRegistry.staging.id)}, which it is imported from` });
+    needs.push(...stagingPush(items, { ...privateRegistry.staging, pushesTo: at.pushesTo }, readAtResource(privateRegistry.staging)));
     needs.push({ action: importAction, scope: privateRegistry.id, readAt: readAtResource(privateRegistry), why: `import the image into the private registry ${name}` });
 
     if (items.some((item) => item.kind === "private-endpoint" && item.action === "create")) {
@@ -673,6 +721,30 @@ export function deployRights(items: readonly PlanItem[], at: DeployScopes, hints
   }
 
   return needs;
+}
+
+/**
+ * The push to a private registry's staging registry, by its mode. Classic:
+ * `push/write`, as AcrPush grants it. ABAC: `push/write` gives nothing
+ * there (Learn, "Azure attribute-based access control (Azure ABAC)
+ * repository permissions in Azure Container Registry", read 2026-12-20:
+ * AcrPush is "not honored" in a registry in that mode), nor
+ * does Owner, which holds no data action; the push is the repository write
+ * data action, which a repository role gives, narrowed by a condition the
+ * permissions read never shows. So the Plan's push grant there answers it:
+ * one the login holds, on the staging registry or above it, whose condition
+ * reaches the image is kept (nothing to ask), one the Plan makes asks for the right to make it (above, with
+ * the other role assignments). With no push grant in the Plan (a token
+ * naming no object ID), the data action itself, its condition unseen.
+ */
+function stagingPush(items: readonly PlanItem[], staging: { id: string; abac: boolean; pushesTo: string | undefined }, readAt: string): RightNeeded[] {
+  const why = `push the image to the staging registry ${nameOf(staging.id)}, which it is imported from`;
+
+  if (!staging.abac) return [{ action: pushAction, scope: staging.id, readAt, why }];
+
+  if (items.some((item) => item.kind === "push-grant" && atOrAbove(assignmentScope(item.id), staging.id))) return [];
+
+  return [{ action: repositoryWriteDataAction, scope: staging.id, readAt, why, data: true, assigns: { role: builtInRole.repositoryContributor, principal: null, scope: staging.id, reason: assignReasons.push, ...(staging.pushesTo !== undefined && { repositories: staging.pushesTo }) } }];
 }
 
 /** A build in Azure's Tasks actions on the registry it runs in (`registryId`), asked at `readAt`: each missing one is refused as REMOTE_BUILD_FORBIDDEN. */
@@ -745,7 +817,7 @@ export async function checkPreviewRemover(arm: ArmClient, registryId: string): P
     : [{ action: "Microsoft.ContainerRegistry/registries/artifacts/delete", role: builtInRole.acrDelete, reason: assignReasons.previewImagesDeleted, data: false }];
 
   const all = [...removes, read];
-  const held = (need: (typeof all)[number]) => (need.data ? allowsData(granted, need.action) : allows(granted, need.action));
+  const held = (need: (typeof all)[number]) => holds(granted, need);
 
   if (all.every(held)) return;
 
@@ -755,22 +827,23 @@ export async function checkPreviewRemover(arm: ArmClient, registryId: string): P
   if (first !== undefined) throw permissionDenied(first, needs);
 }
 
-/** One entry of PERMISSION_DENIED's `details.needed[]`. */
-export type Needed = { role: string; roleDefinitionId: string; principal: string | null; scope: string; why: string } | { action: string; scope: string; why: string };
+/** One entry of PERMISSION_DENIED's `details.needed[]`; `repositories`: the prefix a repository role's condition narrows it to, none for a role on the whole resource. */
+export type Needed = { role: string; roleDefinitionId: string; principal: string | null; scope: string; repositories?: string; why: string } | { action: string; scope: string; why: string };
 
 /** A missing need as `needed[]` lists it: the role assignment it would make, else the action. */
 function neededEntry(need: RightNeeded): Needed {
   if (need.assigns === undefined) return { action: need.action, scope: need.scope, why: need.why };
 
-  const { role, principal, scope, reason } = need.assigns;
+  const { role, principal, scope, reason, repositories } = need.assigns;
 
-  return { role: role.name, roleDefinitionId: role.id, principal, scope, why: reason };
+  return { role: role.name, roleDefinitionId: role.id, principal, scope, ...(repositories !== undefined && { repositories }), why: reason };
 }
 
 /**
  * PERMISSION_DENIED's message, the one place its words live: with a role
  * assignment among what is missing, a line asking whoever owns the group to make them first, then
- * one line per entry, `<role> on <scope> for <identity>: <why>`; with
+ * one line per entry, `<role> on <scope> for <identity>: <why>` (`on <scope> under <prefix>` for a
+ * repository role narrowed to one); with
  * actions alone, today's single line naming the first.
  */
 function deniedMessage(first: Pick<RightNeeded, "action" | "scope" | "why">, needed: readonly Needed[]): string {
@@ -779,7 +852,7 @@ function deniedMessage(first: Pick<RightNeeded, "action" | "scope" | "why">, nee
   if (roleEntry === undefined) return `This login can't do ${first.action} on ${first.scope}, which azine needs to ${first.why}; nothing was changed`;
 
   const lines = needed.map((entry) =>
-    "role" in entry ? `  ${entry.role} on ${nameOf(entry.scope)} for ${entry.principal === null ? "your login" : nameOf(entry.principal)}: ${entry.why}` : `  ${entry.action} on ${nameOf(entry.scope)}: ${entry.why}`,
+    "role" in entry ? `  ${entry.role} on ${nameOf(entry.scope)}${entry.repositories === undefined ? "" : ` under ${entry.repositories}`} for ${entry.principal === null ? "your login" : nameOf(entry.principal)}: ${entry.why}` : `  ${entry.action} on ${nameOf(entry.scope)}: ${entry.why}`,
   );
 
   return [`This login can't make the role assignments azine needs, so nothing was changed. Ask whoever owns ${nameOf(groupOf(roleEntry.scope))} to make them first, or to let your login make them:`, ...lines].join("\n");

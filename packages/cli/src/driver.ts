@@ -1,11 +1,12 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import { ArmClient, AzineError, accessValues, rebuilt, appObject, apply, applyDestroy, applyFunctionApp, appPlan, appSteps, destroyPlanSchema, isCiRow, functionSteps, honoFunctionFiles, infrastructureChoicesSchema, isAppResource, jobPlanSchema, mergeRedirectNotices, needsConfirmation, needsLogin, planInfrastructure, portalLink, planSchema, unchangedApps, isJob } from "@azine/engine";
+import { ArmClient, AzineError, accessValues, rebuilt, appObject, apply, applyDestroy, applyFunctionApp, appPlan, appSteps, destroyPlanSchema, isCiRow, functionSteps, functionsEntryFiles, infrastructureChoicesSchema, isAppResource, jobPlanSchema, mergeRedirectNotices, needsConfirmation, needsLogin, planInfrastructure, portalLink, planSchema, unchangedApps, isJob } from "@azine/engine";
 import { z } from "zod";
 
 import { imageStep } from "./build/build.ts";
 import { remoteBuildPlan } from "./build/build-tools.ts";
+import { bundledEntry } from "./build/bundle-entry.ts";
 import { buildFolderOf, detectBuild, functionsRailpackConfig } from "./build/detect.ts";
 import { dockerToBuildOn } from "./build/docker.ts";
 import { buildFunctionFolder } from "./build/function-folder.ts";
@@ -38,7 +39,7 @@ import type { CommandDefinition } from "./command-definition.ts";
 import type { AppResult, DeployDrift, DeployNotice, DeployResult, DestroyResult, DriverState } from "./deploy-state.ts";
 import type { Login } from "./login/logins.ts";
 import type { HandedServicePrincipal } from "./login/service-principal.ts";
-import type { AddedFile, Applied, AppliedFunctionApp, ArmDeps, DeployProgress, EnvWriter, Formats, FunctionPackage, HolderWrites, HonoEntry, ImagesWipe, ImageStep, ImageTarget, Plan, Portal, ProgressStore, PushedImage, RegistrationItem, TargetName, TokenCredential, Unstage } from "@azine/engine";
+import type { AddedFile, Applied, AppliedFunctionApp, ArmDeps, DeployProgress, EnvWriter, Formats, FunctionPackage, FunctionsEntry, HolderWrites, ImagesWipe, ImageStep, ImageTarget, Plan, Portal, ProgressStore, PushedImage, RegistrationItem, TargetName, TokenCredential, Unstage } from "@azine/engine";
 
 // A deploy's background driver: the same binary, started detached through
 // a hidden command,
@@ -73,7 +74,10 @@ const handedLogin = z.object({
 export type HandedLogin = z.infer<typeof handedLogin>;
 
 /** Where a Hono App exports its app, and whether it serves it itself (`HonoEntry`). */
-const honoEntrySchema = z.object({ module: z.string(), serves: z.boolean() });
+const honoEntrySchema = z.object({ module: z.string(), serves: z.boolean(), compile: z.string().exactOptional(), built: z.string().exactOptional() });
+
+/** What the entry file azine adds to a Function App imports (`FunctionsEntry`): a Hono App's exported app, or the file that starts an Express App. */
+const functionsEntrySchema = z.discriminatedUnion("kind", [honoEntrySchema.extend({ kind: z.literal("hono") }), z.object({ kind: z.literal("express"), module: z.string(), compile: z.string().exactOptional() })]);
 
 /** One App as the deploy hands it over. */
 const handedApp = z.object({
@@ -116,9 +120,9 @@ const handedApp = z.object({
     how: z.discriminatedUnion("method", [
       // A workspace's package's Dockerfile: built with the workspace's root as the context.
       z.object({ method: z.literal("dockerfile"), root: z.string().exactOptional() }),
-      // A Function App, built on Azure; a Hono App's names where it exports its app.
+      // A Function App, built on Azure; a Hono or Express App's names what azine's entry file imports.
       // A workspace's package, built here from its workspace's root into a flat folder that goes up prebuilt.
-      z.object({ method: z.literal("azure"), honoEntry: honoEntrySchema.nullable(), prebuilt: z.object({ root: z.string(), buildCommand: z.string(), manager: z.string() }).exactOptional() }),
+      z.object({ method: z.literal("azure"), functionsEntry: functionsEntrySchema.nullable(), prebuilt: z.object({ root: z.string(), buildCommand: z.string(), manager: z.string() }).exactOptional() }),
       z.object({
         method: z.literal("railpack"),
         commands: z.object({ buildCommand: z.string().exactOptional(), startCommand: z.string().exactOptional() }),
@@ -855,6 +859,8 @@ async function deployFunctionApp(session: Session, handover: Handover, run: AppR
 
     const deps: ArmDeps = { ...armDeps(invocation, login.credential), logger: log.logger };
     const built: FolderHolder = {};
+    // From the App's own folder, before anything of this App is written: the bundle a TypeScript App's entry imports.
+    const bundle = await bundledEntry(folder, recipe.functionsEntry);
     const { prebuilt } = recipe;
     const scratch = scratchOf(io.configFolder, handover.deployId);
 
@@ -903,11 +909,11 @@ async function deployFunctionApp(session: Session, handover: Handover, run: AppR
 
     // The flat folder with its dependencies, prebuilt; else the App's folder with what azine adds, built on Azure.
     const pack = async (): Promise<FunctionPackage> => {
-      if (prebuilt === null) return { bytes: await zipFolder(folder, await functionFilesOf(folder, recipe.honoEntry), "source", modeHostOf(io.env)), remoteBuild: true };
+      if (prebuilt === null) return { bytes: await zipFolder(folder, await functionFilesOf(folder, recipe.functionsEntry, bundle), "source", modeHostOf(io.env)), remoteBuild: true };
 
       if (built.folder === undefined) throw new AzineError("INTERNAL_ERROR", `${app.name}'s folder wasn't built before its upload`);
 
-      return { bytes: await zipFolder(built.folder, await functionFilesOf(built.folder, recipe.honoEntry), "prebuilt", modeHostOf(io.env)), remoteBuild: false };
+      return { bytes: await zipFolder(built.folder, await functionFilesOf(built.folder, recipe.functionsEntry, bundle), "prebuilt", modeHostOf(io.env)), remoteBuild: false };
     };
 
     const holder = await holderWrites(handover, run.plan, () => loginWriter(invocation.cloud, login.credential));
@@ -920,6 +926,7 @@ async function deployFunctionApp(session: Session, handover: Handover, run: AppR
           cloud: invocation.cloud,
           deployId: handover.deployId,
           pack,
+          answersRoot: recipe.functionsEntry !== null,
           node: recipe.node,
           signal: stop.signal,
           ...(prebuilt !== null && { prebuild }),
@@ -943,9 +950,11 @@ async function deployFunctionApp(session: Session, handover: Handover, run: AppR
   }
 }
 
-/** The files azine adds to a Function App's upload: a Hono App's entry file, host.json and package.json; none for a native project. */
-async function functionFilesOf(folder: string, honoEntry: HonoEntry | null): Promise<AddedFile[]> {
-  return honoEntry === null ? [] : honoFunctionFiles(await Bun.file(join(folder, "package.json")).text(), honoEntry);
+/** The files azine adds to a Function App's upload: a Hono or an Express App's entry file, host.json and package.json, and the bundle of its TypeScript when azine made one; none for a native project. */
+async function functionFilesOf(folder: string, entry: FunctionsEntry | null, bundle: AddedFile | null): Promise<AddedFile[]> {
+  if (entry === null) return [];
+
+  return [...functionsEntryFiles(await Bun.file(join(folder, "package.json")).text(), entry), ...(bundle === null ? [] : [bundle])];
 }
 
 /** How long a driver waits for builds still tidying up: a run's cancel takes at most 8 s (build/remote.ts). */

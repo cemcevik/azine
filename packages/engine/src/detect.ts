@@ -5,6 +5,7 @@
 // FastAPI, Flask, Django and plain Python too); a folder
 // Railpack's generic path builds; else nothing, which is DETECT_NONE.
 
+import { detectExpress } from "./express-entry.ts";
 import { findHonoEntry } from "./hono-entry.ts";
 import { z } from "zod";
 
@@ -13,6 +14,7 @@ import { frameworks } from "./vercel/data.ts";
 import { detectFrameworks } from "./vercel/matcher.ts";
 import { isLibrary, isPackageOf, looksLikeWebServer, workspaceAt } from "./workspace.ts";
 
+import type { ExpressDetection } from "./express-entry.ts";
 import type { HonoEntry } from "./hono-entry.ts";
 import type { NextOutput } from "./next-config.ts";
 import type { DetectorFiles } from "./vercel/matcher.ts";
@@ -35,7 +37,7 @@ export type NamedFramework = { slug: string; name: string };
  * carries where it exports its app, null when azine finds no export
  * Functions can call.
  */
-export type Detection = { build: "dockerfile" } | { build: "railpack"; framework: NamedFramework | null; next?: NextOutput; hono?: HonoEntry | null };
+export type Detection = { build: "dockerfile" } | { build: "railpack"; framework: NamedFramework | null; next?: NextOutput; hono?: HonoEntry | null; express?: ExpressDetection };
 
 /**
  * Files Railpack 0.42's providers build a folder from, each found to make
@@ -127,6 +129,9 @@ export async function detect(files: FolderFiles): Promise<Detection | null> {
 
   // Hono, by the copied data or by its package alone, with where it exports its app.
   if (named?.slug === hono.slug || (named === undefined && (await honoAlone(files)))) return { build: "railpack", framework: hono, hono: await findHonoEntry(files) };
+
+  // Express, with the file that starts it and its websocket package, for Functions.
+  if (named?.slug === "express") return { build: "railpack", framework: { slug: named.slug, name: named.name }, express: await detectExpress(files) };
 
   if (named !== undefined) return { build: "railpack", framework: { slug: named.slug, name: named.name } };
 

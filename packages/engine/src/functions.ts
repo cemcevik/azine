@@ -271,6 +271,8 @@ export type FunctionsApplyRun = {
   deployId: string;
   /** Makes the zip that goes up; called once the Function App exists. */
   pack: () => Promise<FunctionPackage>;
+  /** Whether the App's own code answers `/`, as azine's entry for Hono and Express does. A Functions project may have nothing there, and then keeps Azure's placeholder page. */
+  answersRoot: boolean;
   /**
    * A workspace package's flat folder built, its own step: on this machine
    * (`registry` null) before anything is sent to Azure; in Azure (the Plan's
@@ -494,7 +496,7 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
   const httpStatus = await run(steps.start, async () => {
     await waitForFunctions(arm, deps, app, { deployment, servedBefore, cloud: applyRun.cloud, name: plan.app });
 
-    const status = await urlAnswers(deps, applyRun.cloud, host);
+    const status = await urlAnswers(deps, applyRun.cloud, host, applyRun.answersRoot ? { notYet: placeholderPage, times: servedBefore ? 1 : firstAnswers } : {});
 
     deps.logger.log("info", "url.answered", { url, status });
 
@@ -967,16 +969,33 @@ function notLoaded(run: { deployment: string | null; servedBefore: boolean; name
   });
 }
 
+/** What a 502 means for an Express App: azine's entry answers it when the App's server never started listening. */
+const expressNotListening = "for an Express App, a 502 means its server never started listening or stopped answering: check that the file its start script runs calls listen(), on any port";
+
+/**
+ * How many answers in a row a first deploy waits for from the App itself. Azure's placeholder page and the App took turns
+ * for about 20 s after Azure listed the functions, the App at most twice in a row before the page's last turn (observed
+ * 2026-12-22).
+ */
+const firstAnswers = 5;
+
+/** Why an answer isn't the App's: it is the page Azure shows, with HTTP 200, where no code answers `/` (its title observed 2026-12-22). Null for any other answer. */
+function placeholderPage(body: string): string | null {
+  return body.includes("<title>Your Azure Function App is up and running.</title>") ? "Azure's placeholder page" : null;
+}
+
 /**
  * The Function App's URL answers below HTTP 500. For about 20 s after a
- * deploy the old and the new version both answer: either counts. Retried while the new host name settles; one that never
+ * deploy the old and the new version both answer: either counts. With
+ * `until`, Azure's placeholder page doesn't (`waitForUrl`). Retried while the new host name settles; one that never
  * answers is URL_UNREACHABLE.
  */
-function urlAnswers(deps: Pick<EngineDeps, "clock" | "fetch" | "logger">, cloud: CloudProfile, host: string): Promise<number> {
+function urlAnswers(deps: Pick<EngineDeps, "clock" | "fetch" | "logger">, cloud: CloudProfile, host: string, until: Parameters<typeof waitForUrl>[5] = {}): Promise<number> {
   return waitForUrl(deps, cloud, host, pollMs, (last) => new AzineError("URL_UNREACHABLE", `https://${host} didn't answer within ${Math.round(cloud.urlTimeoutMs / 1_000)} s (${last}); Azure lists its functions`, {
     next: { kind: "url-settling", previous: false },
+    ...(last === "HTTP 502" && { hint: expressNotListening }),
     details: { url: `https://${host}` },
-  }));
+  }), until);
 }
 
 /** The Function App as Azure has it (a resource read: the Functions read returns nulls on Flex), or null when it doesn't exist. */
@@ -1237,6 +1256,7 @@ export const functionsTarget: Target = {
   keyScopes: envScopes,
   movedSuffix: "-fn",
   buildDetail: "built on Azure, no Docker",
+  alternativePitch: "scales to zero, no registry, a zip upload · cold starts of about 2 s",
   // Flex Consumption's own: the site's `functionAppConfig.scaleAndConcurrency`.
   settingFields: ["maxInstances", "instanceMemory"],
   // No revision: the change goes into the site in place.

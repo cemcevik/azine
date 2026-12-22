@@ -56,7 +56,7 @@ export async function settleMove(invocation: Invocation, app: ChosenApp, routed:
   const suggested = newName ?? movedName(saved.name, to);
 
   if (invocation.interactive && invocation.values.yes !== true) {
-    const name = await askTargetChange(invocation, { app: saved.name, from, to, suggested, problem });
+    const name = await askTargetChange(invocation, { app: saved.name, framework: routed.route.framework, from, to, suggested, problem });
 
     return name === null ? "kept" : { ...app, name, linked: undefined, movedFrom: saved };
   }
@@ -154,9 +154,15 @@ export async function settleRoute(invocation: Invocation, app: string, found: Fo
   return { ...chosen, commands: commandsFor(given, saved, fresh) };
 }
 
-/** The lockfile the lockfile question asks about for a new App at a terminal without --yes, going to Functions only as recommended, which could go to Container Apps; null when it isn't asked. */
+/**
+ * The lockfile the lockfile question asks about for a new App at a terminal
+ * without --yes, going to Functions as recommended, which could go to
+ * Container Apps; null when it isn't asked. An App on Functions only
+ * because a person picked it there (an Express App's `--target
+ * functions`) isn't asked: its Build line names the lockfile as not used.
+ */
 export async function lockfileToAsk(invocation: Invocation, app: ChosenApp, folder: string, route: AppRoute): Promise<string | null> {
-  const asks = invocation.interactive && invocation.values.yes !== true && app.linked === undefined && !targetNamed(route.target).runsImage && route.alternatives.some((other) => targetNamed(other).runsImage);
+  const asks = invocation.interactive && invocation.values.yes !== true && app.linked === undefined && !targetNamed(route.target).runsImage && route.framework.targets[0] === route.target && route.alternatives.some((other) => targetNamed(other).runsImage);
 
   return asks ? otherLockfileIn(folder) : null;
 }
@@ -177,7 +183,7 @@ export async function askedLockfileTarget(invocation: Invocation, app: ChosenApp
   if (lockfile === null) return { routed, shown: false };
 
   if (alone) {
-    const recipe = await functionsRecipe(folder, route.framework.honoEntry ?? null);
+    const recipe = await functionsRecipe(folder, route.framework.functionsEntry ?? null);
 
     printDetected(invocation, { app: app.name, docker: await invocation.io.findDocker(), location: "remote", recipe, route, ...(app.path !== "." && { path: app.path }) });
   }

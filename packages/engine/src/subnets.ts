@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { freeSubnetRange, prefixLength } from "./address-allocation.ts";
 import { nameOf, networkApiVersion, sameId, subnet as subnetSchema, virtualNetwork, vnetOfSubnet } from "./arm/resources.ts";
-import { idSources } from "./names.ts";
+import { idSources, regionKey } from "./names.ts";
 import { AzineError, whenRefused } from "./errors.ts";
 import { allows, rightsAt, subnetWriteAction } from "./rights.ts";
 
@@ -128,7 +128,7 @@ export function checkBroughtSubnet(brought: BroughtSubnet, at: { environments: M
 
   if (inside.length > 0) throw subnetInvalid(id, `already holds ${inside.map((entry) => nameOf(entry.id)).join(", ")}; an Environment needs a subnet of its own`);
 
-  if (vnet !== null && vnet.location.toLowerCase().replaceAll(" ", "") !== at.region) throw subnetInvalid(id, `is in ${vnet.location}, and the Environment goes to ${at.region}: both must be in one region`);
+  if (vnet !== null && regionKey(vnet.location) !== at.region) throw subnetInvalid(id, `is in ${vnet.location}, and the Environment goes to ${at.region}: both must be in one region`);
 
   const dnsServers = vnet?.properties?.dhcpOptions?.dnsServers ?? [];
 
@@ -260,7 +260,7 @@ export async function planFunctionsSubnet(arm: ArmClient, at: FunctionsSubnetCho
   if (at.vnet === null) throw refuse(`is in the VNet ${vnetName}, which this login can't read, so azine can't make the Function Apps' subnet there`);
 
   // A VNet in another region than the app: 400 BadRequest, ExtendedCode 55910, on the site PUT (observed).
-  if (at.vnet.location.toLowerCase().replaceAll(" ", "") !== at.region) throw refuse(`is in the VNet ${vnetName}, in ${at.vnet.location}, and the Function Apps go to ${at.region}: both must be in one region`);
+  if (regionKey(at.vnet.location) !== at.region) throw refuse(`is in the VNet ${vnetName}, in ${at.vnet.location}, and the Function Apps go to ${at.region}: both must be in one region`);
 
   const granted = await rightsAt(arm, at.vnetId);
 
@@ -321,7 +321,7 @@ async function namedFunctionsSubnet(arm: ArmClient, at: FunctionsSubnetChoices, 
   const vnet = sameId(vnetOfSubnet(named), at.vnetId) ? at.vnet : null;
 
   // A VNet in another region than the app: 400 BadRequest, ExtendedCode 55910, on the site PUT (observed).
-  if (vnet !== null && vnet.location.toLowerCase().replaceAll(" ", "") !== at.region) throw refuse(`is in ${vnet.location}, and the Function Apps go to ${at.region}: both must be in one region`);
+  if (vnet !== null && regionKey(vnet.location) !== at.region) throw refuse(`is in ${vnet.location}, and the Function Apps go to ${at.region}: both must be in one region`);
 
   return { id: found.id, row: { input: { kind: "subnet", id: found.id, name: found.name, wanted: true, existing: { tags: {} } }, patch: delegationsOf(found).length === 0 ? { action: "update", symbol: "~", reason: delegateReason } : {} } };
 }
