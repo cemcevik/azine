@@ -2,14 +2,15 @@ import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 
-import { AzineError, defaultNodeVersion, defaultPort, functionAppFolder, honoServerConfig } from "@azine/engine";
+import { AzineError, defaultNodeVersion, defaultPort, functionAppFolder, honoServerConfig, startsTheApp } from "@azine/engine";
 import { z } from "zod";
 
+import { bundledEntry } from "./bundle-entry.ts";
 import { platformOf } from "./host-platform.ts";
 import { railpackBinary } from "./railpack-tool.ts";
 import { firstLine, runCommand } from "./run.ts";
 
-import type { FolderFiles, HonoEntry } from "@azine/engine";
+import type { FolderFiles, FunctionsEntry, HonoEntry } from "@azine/engine";
 import type { RailpackHost } from "./railpack-tool.ts";
 
 /** What detection runs Railpack with: the environment it gets, and how azine fetches its own Railpack. */
@@ -36,13 +37,14 @@ export type BuildRecipe =
  * lockfile or none; another package manager's lockfile with no npm one,
  * which npm doesn't use (left out of the upload, versions from
  * package.json); whether `package.json`
- * has a `build` script (`npm run build` runs only then), and the Node
+ * has a `build` script Azure runs (`npm run build` runs only then; never
+ * for an App azine bundles, whose upload leaves the script out), and the Node
  * version Flex runs it on. `port` is the default one, which nothing reads:
- * the Functions host serves it. A Hono App names where it exports its app,
- * which the entry file azine adds to its upload imports; null
- * for a native project.
+ * the Functions host serves it. A Hono or Express App names what the entry
+ * file azine adds to its upload imports (`FunctionsEntry`); null for a
+ * native project.
  */
-export type FunctionsRecipe = { method: "azure"; lockfile: "package-lock.json" | null; otherLockfile: string | null; buildScript: boolean; node: string; port: number; honoEntry: HonoEntry | null; prebuilt: PrebuiltRecipe | null };
+export type FunctionsRecipe = { method: "azure"; lockfile: "package-lock.json" | null; otherLockfile: string | null; buildScript: boolean; node: string; port: number; functionsEntry: FunctionsEntry | null; prebuilt: PrebuiltRecipe | null };
 
 /**
  * A workspace package's build into a flat folder: Railpack at the
@@ -85,7 +87,7 @@ export type BuildMethod =
       /** The folder Railpack builds, from the App's: its JS workspace's root (`../..`) for a workspace's package; absent for the App's own. */
       root?: string;
     }
-  | { method: "azure"; honoEntry: HonoEntry | null; prebuilt?: PrebuiltBuild };
+  | { method: "azure"; functionsEntry: FunctionsEntry | null; prebuilt?: PrebuiltBuild };
 
 /** The folder the App's image is built from (Railpack's folder and the build's context): the App's own, or the root its build method names. */
 export function buildFolderOf(folder: string, how: BuildMethod): string {
@@ -119,7 +121,7 @@ const functionsPackage = z.object({ scripts: z.object({ build: z.string().option
  * Node version is the one `engines.node` names when Flex runs it (`20`,
  * `>=24`, `^26.1`: its first major), else Flex's default.
  */
-export async function functionsRecipe(folder: string, honoEntry: HonoEntry | null = null): Promise<FunctionsRecipe> {
+export async function functionsRecipe(folder: string, functionsEntry: FunctionsEntry | null = null): Promise<FunctionsRecipe> {
   const files = folderFiles(folder);
   const manifest = await functionsManifest(folder);
   const named = manifest.engines?.node === undefined ? undefined : /(\d+)/.exec(manifest.engines.node)?.[1];
@@ -128,10 +130,10 @@ export async function functionsRecipe(folder: string, honoEntry: HonoEntry | nul
     method: "azure",
     lockfile: (await files.isFile("package-lock.json")) ? "package-lock.json" : null,
     otherLockfile: await otherLockfileIn(folder),
-    buildScript: manifest.scripts?.build !== undefined,
+    buildScript: runsBuildScript(manifest, functionsEntry),
     node: named !== undefined && flexNodeVersions.includes(named) ? named : defaultNodeVersion,
     port: defaultPort,
-    honoEntry,
+    functionsEntry,
     prebuilt: null,
   };
 }
@@ -142,6 +144,13 @@ function functionsManifest(folder: string): Promise<z.infer<typeof functionsPack
     .readFile("package.json")
     .then((text) => functionsPackage.parse(JSON.parse(text)))
     .catch(() => functionsPackage.parse({}));
+}
+
+/** Whether Azure's build runs the App's `build` script: it has one, and it isn't a script that starts an App azine bundles, which the upload leaves out. */
+function runsBuildScript(manifest: z.infer<typeof functionsPackage>, functionsEntry: FunctionsEntry | null): boolean {
+  const build = manifest.scripts?.build;
+
+  return build !== undefined && !(functionsEntry?.compile !== undefined && startsTheApp(build));
 }
 
 /** The command the Change screen's read-only Build command row names for a Function App: `npm run build` with a build script, else `npm install`. */
@@ -155,8 +164,8 @@ export function functionsBuildOf(recipe: BuildRecipe): string | null {
 }
 
 /** `functionsBuildCommand` for a folder not yet detected (a later deploy's Change screen), its build script read as `functionsRecipe` reads it. */
-export async function functionsBuildIn(folder: string): Promise<string> {
-  return functionsBuildCommand((await functionsManifest(folder)).scripts?.build !== undefined);
+export async function functionsBuildIn(folder: string, functionsEntry: FunctionsEntry | null): Promise<string> {
+  return functionsBuildCommand(runsBuildScript(await functionsManifest(folder), functionsEntry));
 }
 
 /** `railpack prepare`'s `--env` for each of the Route's settings: Railpack reads them from `--env`, not its own environment (`RAILPACK_SPA_OUTPUT_DIR`, Railpack 0.42.0, 2026-11-17). */
@@ -309,7 +318,9 @@ export async function detectBuild(folder: string, host: BuildHost, location: "lo
   // A workspace's package is prepared at the workspace's root.
   const context = buildFolderOf(folder, how);
   // A Hono App's server entry: azine's Railpack config, made from the folder's own railpack.json.
-  const serverConfig = how.serverEntry === null ? null : honoServerConfig(how.serverEntry, await Bun.file(join(folder, "railpack.json")).text().catch(() => null), commands.buildCommand);
+  // A TypeScript App azine bundles: the bundle goes into the image beside its source, for the entry to import.
+  const bundle = how.serverEntry === null ? null : await bundledEntry(folder, { kind: "hono", ...how.serverEntry });
+  const serverConfig = how.serverEntry === null ? null : honoServerConfig(how.serverEntry, await Bun.file(join(folder, "railpack.json")).text().catch(() => null), commands.buildCommand, bundle);
 
   if (location !== "local") return { recipe: { method: "railpack", planFile: null, port, commands, settings, serverConfig }, dispose: () => Promise.resolve() };
 
@@ -382,7 +393,10 @@ const deployPlan = z.looseObject({ deploy: z.looseObject({ inputs: z.array(z.unk
  * 103 MB exported, the folder 2.9 MB).
  */
 async function functionsBuild(folder: string, host: BuildHost, location: "local" | "remote" | null, how: Extract<BuildMethod, { method: "azure" }>): Promise<Detected> {
-  const recipe = await functionsRecipe(folder, how.honoEntry);
+  const recipe = await functionsRecipe(folder, how.functionsEntry);
+
+  // A TypeScript source azine bundles is bundled once here, so one that can't be fails the deploy before anything is written.
+  await bundledEntry(folder, how.functionsEntry);
   const noPlan = () => Promise.resolve();
 
   if (how.prebuilt === undefined) return { recipe, dispose: noPlan };

@@ -1,7 +1,7 @@
 import { AzineError } from "./errors.ts";
 import { planInfrastructure } from "./infrastructure.ts";
 import { registryBuildKinds } from "./plan.ts";
-import { isAppKind, isAppResource, sharesKind, targetOfKind } from "./target.ts";
+import { isAppKind, isAppResource, sharesKind, targetOf, targetOfKind } from "./target.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { InfrastructureChoices, PlanOptions } from "./infrastructure.ts";
@@ -42,6 +42,8 @@ function ownedByApp(plan: Plan, item: PlanItem): boolean {
  */
 export async function planProject(arm: ArmClient, project: ProjectIdentity, apps: AppToPlan[], choices: InfrastructureChoices, options: PlanOptions = {}): Promise<Plan> {
   const plans: Plan[] = [];
+  // A Function App among them: every App's Plan picks from the regions where Flex Consumption runs too, so they agree on one.
+  const withFunctions = choices.withFunctions === true || apps.some(({ target, job }) => !sharesKind(targetOf({ target, job }), "environment"));
 
   for (const { app, target, containerApp, imageTag, job, settings, port, registryBuild } of apps) {
     const { target: _target, containerApp: _linked, imageTag: _tag, job: _job, settings: _settings, port: _port, ...shared } = choices;
@@ -49,7 +51,7 @@ export async function planProject(arm: ArmClient, project: ProjectIdentity, apps
     const appOptions: PlanOptions = registryBuild === true ? { ...options, registryBuild: true } : options;
 
     plans.push(
-      await planInfrastructure(arm, { ...project, app }, { ...shared, ...(target !== undefined && { target }), ...(containerApp !== undefined && { containerApp }), ...(imageTag !== undefined && { imageTag }), ...(job !== undefined && { job }), ...(settings !== undefined && { settings }), ...(port !== undefined && { port }) }, appOptions),
+      await planInfrastructure(arm, { ...project, app }, { ...shared, ...(withFunctions && { withFunctions: true as const }), ...(target !== undefined && { target }), ...(containerApp !== undefined && { containerApp }), ...(imageTag !== undefined && { imageTag }), ...(job !== undefined && { job }), ...(settings !== undefined && { settings }), ...(port !== undefined && { port }) }, appOptions),
     );
   }
 

@@ -15,7 +15,7 @@ import type { AppEntry, AppWorkspace, Detection, Framework, OuterWorkspace, Pack
  */
 export type AppRoute = { target: TargetName; framework: Framework; alternatives: TargetName[]; saved: boolean };
 
-/** `route` in `deploy --json`. */
+/** `route` in `deploy --json`: the Target, the Framework, why, the other Targets and whether `azine.json` saved it. */
 export type RouteSummary = { target: TargetName; framework: string; reason: string; alternatives: TargetName[]; saved: boolean };
 
 /** The Route to `target` of what detection found: its Framework, and the Framework's other Targets as the alternatives. */
@@ -25,11 +25,14 @@ function routeOf(detection: Detection, target: TargetName, saved: boolean): AppR
   return { target, framework: frameworkOn(framework, target), alternatives: framework.targets.filter((other) => other !== target), saved };
 }
 
-/** The Route sent to another of its Framework's Targets (a person's answer to the lockfile question), the Framework as it runs there. */
-export function routeTo(app: AppRoute, target: TargetName): AppRoute {
+/**
+ * The Route sent to another of its Framework's Targets (`--target`, the Hosted on row, the lockfile question), the Framework as it
+ * runs there. It is no Route `azine.json` saved (`saved` false), unless the caller sends it back to the one saved (`saved`).
+ */
+export function routeTo(app: AppRoute, target: TargetName, saved = false): AppRoute {
   const framework = frameworkOn(app.framework, target);
 
-  return { ...app, target, framework, alternatives: framework.targets.filter((other) => other !== target) };
+  return { ...app, target, framework, alternatives: framework.targets.filter((other) => other !== target), saved };
 }
 
 /**
@@ -146,13 +149,13 @@ export function buildMethodOf(app: AppRoute, commands: RailpackCommands, inWorks
   // An App at the workspace's root is built in its own folder, as before, with azine's build command alone.
   const workspace = atWorkspaceRoot(inWorkspace) ? null : inWorkspace;
 
-  // A Function App is built on Azure by Flex's own build, a Hono App's with the entry file azine adds;
+  // A Function App is built on Azure by Flex's own build, a Hono or Express App's with the entry file azine adds;
   // a workspace's package is built by Railpack from the workspace's root into a flat folder that goes up prebuilt.
   if (!targetNamed(app.target).runsImage) {
-    const honoEntry = app.framework.honoEntry ?? null;
+    const functionsEntry = app.framework.functionsEntry ?? null;
     const buildCommand = inWorkspace?.functionsCommand ?? null;
 
-    return inWorkspace === null || buildCommand === null ? { method: "azure", honoEntry } : { method: "azure", honoEntry, prebuilt: { root: inWorkspace.root, buildCommand, manager: inWorkspace.workspace.manager } };
+    return inWorkspace === null || buildCommand === null ? { method: "azure", functionsEntry } : { method: "azure", functionsEntry, prebuilt: { root: inWorkspace.root, buildCommand, manager: inWorkspace.workspace.manager } };
   }
 
   // A package's Dockerfile is built with its workspace's root as the context, as Turborepo's and pnpm's Docker guides do.
@@ -256,44 +259,62 @@ export function movedName(app: string, target: TargetName): string {
   return `${app.slice(0, 32 - suffix.length).replace(/-+$/, "")}${suffix}`;
 }
 
-/** What `? Host <app> on` offers: each Target the App can run on, the recommended first, with what it means there. */
+/** What `? Host <app> on` offers: each Target the App can run on, the recommended first, with what it means there; one that isn't recommended with why to pick it, where its Target says. */
 export function hostOptions(app: AppRoute): { value: TargetName; label: string; detail: string }[] {
   const [recommended] = app.framework.targets;
   const name = app.framework.name ?? "this App";
 
   return app.framework.targets.map((target) => {
     const first = target === recommended ? `recommended for ${name} · ` : "";
+    const { alternativePitch } = targetNamed(target);
+    const pitch = target !== recommended && alternativePitch !== undefined ? ` · ${alternativePitch}` : "";
 
-    return { value: target, label: targetNamed(target).label, detail: `${first}${targetNamed(target).buildDetail}` };
+    return { value: target, label: targetNamed(target).label, detail: `${first}${targetNamed(target).buildDetail}${pitch}` };
   });
 }
 
 /**
  * TARGET_UNSUPPORTED for a Route to a Target its Framework
  * can't run on, asked for or saved, before anything is written, or null.
- * A Hono App whose app export azine can't find, with Functions asked for
- * or saved, is `details.reason: "hono-entry-not-found"`; any
- * other Framework is `"framework"`, its hint naming what the App is. The App by its name and its folder from
- * the Project's root.
+ * With Functions asked for or saved, an App its Framework refuses there
+ * gives the Framework's reason (`functionsRefusal`): a Hono App whose
+ * app export azine can't find is `details.reason: "hono-entry-not-found"`,
+ * an Express App that uses websockets `"websockets"`, one whose start
+ * azine can't read `"express-entry-not-found"`; any other is
+ * `"framework"`, its hint naming what the App is. The App by its name and
+ * its folder from the Project's root.
  */
 export function targetRefusal(app: { name: string; path: string }, route: AppRoute): AzineError | null {
   const { targets } = route.framework;
 
   if (targets.includes(route.target)) return null;
 
-  if (route.framework.slug === "hono") {
-    const folder = app.path === "." ? "./" : `${app.path}/`;
+  const folder = app.path === "." ? "./" : `${app.path}/`;
+  const details = { app: app.name, target: route.target, supported: [...targets] };
 
-    return new AzineError("TARGET_UNSUPPORTED", `Couldn't find the Hono app in ${folder}`, {
-      hint: "azine looks for a default export of a Hono app from package.json's main or exports, or in the usual entry files (index, server, app, src/index; .ts or .js). Export it there, or pass --target container-apps",
-      details: { app: app.name, target: route.target, supported: [...targets], reason: "hono-entry-not-found" },
-    });
+  // Why it can't go to Functions, when Functions is the Target asked for or saved.
+  switch (targetNamed(route.target).runsImage ? undefined : route.framework.functionsRefusal) {
+    case "hono-entry-not-found":
+      return new AzineError("TARGET_UNSUPPORTED", `Couldn't find the Hono app in ${folder}`, {
+        hint: "azine looks for a default export of a Hono app from package.json's main or exports, or in the usual entry files (index, server, app, then the same in src/; JavaScript or TypeScript). Export it there, or pass --target container-apps",
+        details: { ...details, reason: "hono-entry-not-found" },
+      });
+    case "websockets":
+      return new AzineError("TARGET_UNSUPPORTED", `${app.name} uses websockets, which Azure Functions doesn't serve`, {
+        hint: "the Functions host's HTTP proxy carries no websockets, so an App that depends on ws, socket.io or express-ws runs on Azure Container Apps. Leave out --target, or pass --target container-apps",
+        details: { ...details, reason: "websockets" },
+      });
+    case "express-entry-not-found":
+      return new AzineError("TARGET_UNSUPPORTED", `Couldn't find the file that starts the Express App in ${folder}`, {
+        hint: "on Azure Functions azine imports the file the start script runs, a plain node, tsx or ts-node <file>, else package.json's main, else index, as Railpack starts it; with none of these, the first of app, index or server (then in src/) that imports express and calls listen. Make the start script node <file>, or pass --target container-apps",
+        details: { ...details, reason: "express-entry-not-found" },
+      });
+    case undefined:
+      return new AzineError("TARGET_UNSUPPORTED", `${app.name} can't run on ${targetNamed(route.target).label}`, {
+        hint: `${app.name} is ${appPhrase(route)}; it runs on ${targets.map((name) => targetNamed(name).label).join(" or ")}. Leave out --target, or pass ${targets.map((name) => `--target ${name}`).join(" or ")}`,
+        details: { ...details, reason: "framework" },
+      });
   }
-
-  return new AzineError("TARGET_UNSUPPORTED", `${app.name} can't run on ${targetNamed(route.target).label}`, {
-    hint: `${app.name} is ${appPhrase(route)}; it runs on ${targets.map((name) => targetNamed(name).label).join(" or ")}. Leave out --target, or pass ${targets.map((name) => `--target ${name}`).join(" or ")}`,
-    details: { app: app.name, target: route.target, supported: [...targets], reason: "framework" },
-  });
 }
 
 /** DETECT_NONE for a folder nothing builds. */
@@ -311,8 +332,26 @@ export function appShortLabel(app: AppRoute): string {
   return app.framework.adapter ? app.framework.reason : (app.framework.name ?? "Railpack");
 }
 
+/**
+ * The Route as `--json` reports it. A saved Route's reason says why the App
+ * is on its Target, from what `azine.json` saved (`Express, built by
+ * Railpack · saved in azine.json on Azure Container Apps`), rather than
+ * why detection wouldn't send it elsewhere: a saved Route may have no folder
+ * to read (an App moved to another Target).
+ */
 export function routeSummary(app: AppRoute): RouteSummary {
-  return { target: app.target, framework: app.framework.slug, reason: app.framework.reason, alternatives: app.alternatives, saved: app.saved };
+  const reason = app.saved ? `${savedReason(app)} · saved in azine.json on ${targetNamed(app.target).label}` : app.framework.reason;
+
+  return { target: app.target, framework: app.framework.slug, reason, alternatives: app.alternatives, saved: app.saved };
+}
+
+/** What a saved Route's App is, as its reason starts: an adapter's reason (`Next.js server`, `Dockerfile`, `Express` on Functions), else `<framework>, built by Railpack`. */
+function savedReason(app: AppRoute): string {
+  const { name, adapter, reason } = app.framework;
+
+  if (adapter) return reason;
+
+  return name === null ? "built by Railpack" : `${name}, built by Railpack`;
 }
 
 /** The App line's framework part: `Next.js`, `Dockerfile`, `Express · built by Railpack`, or `built by Railpack` for Railpack's generic path. */

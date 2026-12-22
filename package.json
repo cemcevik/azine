@@ -19,6 +19,7 @@
     "e2e": "bun e2e/watch.ts",
     "sim": "bun e2e/sim.ts",
     "e2e:coverage": "bun e2e/check-coverage.ts",
+    "e2e:matrix": "bun e2e/matrix.ts",
     "e2e:azure": "bun e2e/azure.ts",
     "e2e:report": "bun e2e/report.ts",
     "schema": "bun scripts/json-schema.ts",

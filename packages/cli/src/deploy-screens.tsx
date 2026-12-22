@@ -7,6 +7,7 @@ import {
   containerApp,
   madeForProject,
   defaultTarget,
+  sharesKind,
   targetNamed,
   targetOfKind,
   functionsSubnetName,
@@ -245,6 +246,13 @@ export function someContainerApp(start: FirstDeployStart, answers: FirstDeployAn
   return start.routes.some((app) => (answers.ticked === undefined || answers.ticked.includes(app.path)) && targetNamed(answeredTarget(answers, app.path) ?? app.route.target).runsImage);
 }
 
+/** Whether an App the deploy takes goes to Azure Functions by the answers so far (every App found until the Apps question ticks some): its regions are then those Flex Consumption runs in too. */
+export function someFunctionApp(start: FirstDeployStart, answers: FirstDeployAnswers): boolean {
+  if (start.routes === undefined) return start.functionsOnly === true;
+
+  return start.routes.some((app) => (answers.ticked === undefined || answers.ticked.includes(app.path)) && !sharesKind(targetNamed(answeredTarget(answers, app.path) ?? app.route.target), "environment"));
+}
+
 /**
  * A question only a Container App needs (the Environment, registry,
  * network and build location): asked when an App goes to
@@ -293,9 +301,11 @@ function buildLines(detected: DetectedBuild) {
   const { recipe, docker } = detected;
 
   // A Function App: built on Azure, run by Flex on its Node version; no Docker line, as none is used.
-  // A Hono App's Runs line says azine adds its entry file.
+  // A Hono or Express App's Runs line says azine adds its entry file.
   if (recipe.method === "azure") {
-    const runs = detectedRow("Runs", `Node ${recipe.node}`, recipe.honoEntry === null ? "Flex Consumption" : "Flex Consumption · azine adds a small entry file for Functions");
+    const entry = recipe.functionsEntry;
+    const added = entry?.compile === undefined ? "azine adds a small entry file for Functions" : `azine bundles ${entry.compile} and adds a small entry file for Functions`;
+    const runs = detectedRow("Runs", `Node ${recipe.node}`, entry === null ? "Flex Consumption" : `Flex Consumption · ${added}`);
 
     // A workspace's package: built by Railpack with its workspace for linux/amd64 on this machine's Docker, and uploaded prebuilt.
     if (recipe.prebuilt !== null) return [detectedRow("Build", "Railpack", `built with its ${recipe.prebuilt.manager} workspace, prebuilt with its dependencies`), runs, dockerLine(docker, detected.location)];
@@ -390,7 +400,7 @@ export function printDetected(invocation: Invocation, detected: DetectedBuild): 
         <Dim>{"Hosted on".padEnd(11)}</Dim>
         {`${targetNamed(detected.route.target).label} `}
         <Dim>{`· ${detected.route.framework.reason}`}</Dim>
-        {/* The Target it could go to instead (`or --target container-apps`). */}
+        {/* The Target it could go to instead (`or --target container-apps`, `or --target functions`). */}
         {detected.route.alternatives.length === 0 ? null : <Dim>{`   or ${detected.route.alternatives.map((target) => `--target ${target}`).join(" or ")}`}</Dim>}
       </Line>
       {notice === null ? null : (
@@ -717,6 +727,14 @@ async function groupNameCheck(start: FirstDeployStart, answers: FirstDeployAnswe
   };
 }
 
+/** The waiting line while the group's Container Apps are read, for a typed name to be checked against. */
+const groupAppsReading = "Reading the group's Container Apps…";
+
+/** Whether the App name question reads the group's Container Apps: an App going to Container Apps, into a group that exists. A Function App's site name adds a hash to the App's, so no Container App's name can take it. */
+function readsGroupApps(start: FirstDeployStart, answers: FirstDeployAnswers): boolean {
+  return answers.groupExists === true && someContainerApp(start, answers);
+}
+
 /**
  * The App's name, starting from the one detected (package.json's name or
  * the folder's): the Container App's name, and the start of its URL. A
@@ -726,14 +744,13 @@ async function groupNameCheck(start: FirstDeployStart, answers: FirstDeployAnswe
 function appQuestion(start: FirstDeployStart): Question<FirstDeployAnswers> {
   return {
     id: "app",
-    reading: "Reading the group's Container Apps…",
+    readingFor: (answers) => (someContainerApp(start, answers) ? groupAppsReading : ""),
     async ask(answers) {
       const settle = (name: string, note: string): Settled<FirstDeployAnswers> => ({ answers: { ...answers, app: name }, line: <AnswerLine label="App" value={name} note={note} /> });
 
       if (start.app.flag !== undefined) return { auto: settle(start.app.flag, fromFlag("app")) };
 
-      // A Function App's site name adds a hash to the App's, so no Container App's name can take it.
-      const checkName = await groupNameCheck(start, answers, answers.groupExists === true && someContainerApp(start, answers));
+      const checkName = await groupNameCheck(start, answers, readsGroupApps(start, answers));
 
       return {
         name: {
@@ -788,7 +805,8 @@ function appsQuestion(start: FirstDeployStart, rows: AppRow[], shown: ShownIn): 
 
   return {
     id: "apps",
-    reading: "Reading the group's Container Apps…",
+    // Any App can be sent to Container Apps from here, so an existing group's Container Apps are read.
+    readingFor: (answers) => (someContainerApp(start, answers) || answers.groupExists === true ? groupAppsReading : ""),
     async ask(answers) {
       const pathWidth = Math.max(...rows.map((row) => shownPath(row.path).length)) + 2;
       const checkName = await groupNameCheck(start, answers, answers.groupExists === true);

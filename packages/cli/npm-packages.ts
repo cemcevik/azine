@@ -35,12 +35,15 @@ const readmeSource = join(import.meta.dir, "..", "..", "README.md");
 /** azine's repository on GitHub. */
 const repositoryUrl = "https://github.com/cemcevik/azine";
 
+/** azine's website, npmjs.com's homepage link. */
+const websiteUrl = "https://azine.dev";
+
 /** What every package's package.json says about azine, for npmjs.com's page. */
 function metadata(description: string) {
   return {
     description,
     license: "Apache-2.0",
-    homepage: `${repositoryUrl}#readme`,
+    homepage: websiteUrl,
     repository: { type: "git", url: `git+${repositoryUrl}.git` },
     bugs: { url: `${repositoryUrl}/issues` },
   };

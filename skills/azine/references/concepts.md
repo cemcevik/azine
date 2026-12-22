@@ -33,7 +33,7 @@ azine recommends Functions for two kinds of app:
 - A folder with its own `host.json` and `package.json`, written for Azure Functions. It runs only on Functions.
 - A Hono app that exports its app. It can also run on Container Apps.
 
-An app of any other kind runs only on Container Apps, so azine recommends Container Apps for it. To choose a Hono app's target yourself, run one of these:
+azine recommends Container Apps for an Express app, which can also run on Functions. An app of any other kind runs only on Container Apps, so azine recommends Container Apps for it. To choose a Hono or Express app's target yourself, run one of these:
 
 ```sh
 azine deploy --target container-apps

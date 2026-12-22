@@ -5,6 +5,7 @@ import { AzineError } from "@azine/engine";
 import { withUpdateHint } from "./ci-version.ts";
 import { cloudProfile } from "./cloud.ts";
 import { commands, globalFlags, isCommandName, sendsEvent } from "./commands.ts";
+import { forgetUnstartedLogs, keepRefusedLogs } from "./deploy-log.ts";
 import { driverCommand } from "./deploy-state.ts";
 import { drive } from "./driver.ts";
 import { describeEnvelope, envelopeFor, exitCodeFor, offTerminal, toAzineError } from "./envelope.ts";
@@ -218,10 +219,13 @@ export async function run(argv: string[], host: Host): Promise<number> {
 
     const exitCode = await handlers[command.name](invocation);
 
+    forgetUnstartedLogs();
+
     return await end(exitCode ?? 0, null);
   } catch (cause) {
     // ctrl+c on a question, which only a command past the config folder check asks: the person left, which is no failure to report.
     if (cause instanceof Cancelled && !(folder instanceof AzineError)) {
+      forgetUnstartedLogs();
       printCancelled({ ...host, configFolder: folder }, cause);
 
       return 130;
@@ -229,6 +233,11 @@ export async function run(argv: string[], host: Host): Promise<number> {
 
     // A newer azine's store names the azine CI deploys with and how to update this one.
     const error = await withUpdateHint(toAzineError(cause, host.env), host.cwd, host.env);
+
+    // A command refused for want of rights keeps its log: which rights the login held and which it lacked.
+    if (error.code === "PERMISSION_DENIED" || error.code === "REMOTE_BUILD_FORBIDDEN") keepRefusedLogs();
+    else forgetUnstartedLogs();
+
     const given = envelopeFor(error, command);
     // Off a terminal an agent reads the envelope; a person at one reads it as before.
     const envelope = host.tty && !json ? given : offTerminal(given);

@@ -105,11 +105,18 @@ export type Prompt<T> = { auto: Settled<T> } | { pick: PickPrompt<T> } | { name:
 
 export type Question<T> = {
   id: string;
-  /** What the screen says while the question's choices are read from Azure. */
-  reading: ReactNode;
   /** Reads Azure and puts the question. Going back to it with the same answers puts it again as it was, without calling this. */
   ask: (answers: T) => Promise<Prompt<T>>;
-};
+} & (
+  | {
+      /** What the screen says while the question's choices are read from Azure. */
+      reading: ReactNode;
+    }
+  | {
+      /** The same by the answers so far, when what is read depends on them (the Apps' Targets). */
+      readingFor: (answers: T) => ReactNode;
+    }
+);
 
 const shownRows = 7;
 
@@ -573,7 +580,7 @@ function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; que
         <Box key={entry.id}>{entry.settled.line}</Box>
       ))}
       {question === undefined || left ? null : current === null ? (
-        <Waiting>{question.reading}</Waiting>
+        <Waiting>{"readingFor" in question ? question.readingFor(answers) : question.reading}</Waiting>
       ) : "pick" in current ? (
         <SearchPick key={`${question.id}-${at}`} prompt={current.pick} remembered={remembered?.key} rememberedName={remembered?.name ?? ""} back={back} onSettle={settle} />
       ) : "name" in current ? (

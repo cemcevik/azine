@@ -276,8 +276,8 @@ jobs:
       # repository's other tests need Linux alone (flock, Docker, Linux
       # process groups; observed 2026-12-06).
       # Each test gets bun run test's limit, testTimeoutMs in
-      # the tests' own limits file (30 s), which the script reads,
-      # on every OS, not bun's 5 s: a tape
+      # the tests' own limits file (30 s, 90 s on Windows), which the
+      # script reads, not bun's 5 s: a tape
       # test's deploy runs Railpack's prepare twice, each a few seconds on a
       # loaded windows-2025 runner (three runs, a different test past 5 s in
       # each).

@@ -25,6 +25,7 @@ import { importBuildTools } from "./build-tools.ts";
 import { importImage, importModeFor, registryBody, stagingBody } from "./import.ts";
 import { pinnedDigest, pinnedReference } from "./image-sources.ts";
 import { applyNetwork, environmentSubnetName } from "./network.ts";
+import { inGroupTakenWords, infrastructureGroup } from "./environment-group.ts";
 import { sendThroughUnseenSubnet } from "./environment-wait.ts";
 import { failedReason, itemBody, madeIdentityWrite, packedTagOnly, requiredItem } from "./plan.ts";
 import { stageSettings } from "./stage.ts";
@@ -247,7 +248,7 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
 
   const environment = requiredItem(plan, "environment");
   // Read before the Environment's step starts, so its PUT is the next request sent.
-  const environmentBody = sentWhole(environment) ? await newEnvironmentBody(arm, environment, logs, vnet) : null;
+  const environmentBody = sentWhole(environment) ? await newEnvironmentBody(arm, environment, environmentRegion(plan, environment), logs, vnet) : null;
 
   // Sent now, waited for last. Its failure ends the deploy at once: nothing more starts, and what is running gives way to it.
   const halt = new AbortController();
@@ -576,6 +577,11 @@ async function unstaged(applyRun: ApplyRun, staging: { id: string; name: string;
   });
 }
 
+/** The region the Environment is made in. */
+function environmentRegion(plan: Plan, environment: PlanItem): string {
+  return environment.location ?? plan.region.value;
+}
+
 /** Whether an item is sent as a whole resource, as when it is created: a new one, or an Owned one left Failed. */
 function sentWhole(entry: PlanItem): boolean {
   return entry.action === "create" || entry.reason === failedReason;
@@ -597,7 +603,10 @@ async function changeEnvironment(
 ): Promise<void> {
   const { subscription } = plan;
 
-  const send = () => sendThroughUnseenSubnet(sent.deps, sent.run, environment, sent.vnetJustMade, () => arm.put(environment.id, apiVersions.environment, whole, managedEnvironment).then(() => undefined));
+  const send = () =>
+    sendThroughUnseenSubnet(sent.deps, sent.run, environment, sent.vnetJustMade, () => arm.put(environment.id, apiVersions.environment, whole, managedEnvironment).then(() => undefined)).catch(async (error: Error) => {
+      throw await inGroupTakenWords(environment, environmentRegion(plan, environment), error);
+    });
 
   if (environment.reason !== failedReason) {
     await send();
@@ -636,9 +645,10 @@ async function changeEnvironment(
  * A new Environment's body: standard (workload profiles), which Azure makes
  * Express unless asked, sending its logs to the Project's Log Analytics
  * workspace; with a VNet, in its Environment subnet, its ingress
- * external.
+ * external, and the resource group of its own parts named where Azure
+ * would cut the name (`infrastructureGroup`).
  */
-async function newEnvironmentBody(arm: ArmClient, environment: PlanItem, logs: PlanItem | undefined, vnet: PlanItem | undefined): Promise<Json> {
+async function newEnvironmentBody(arm: ArmClient, environment: PlanItem, region: string, logs: PlanItem | undefined, vnet: PlanItem | undefined): Promise<Json> {
   if (logs === undefined) throw new AzineError("INTERNAL_ERROR", `The Plan creates ${environment.name} without a Log Analytics workspace`);
 
   const found = await arm.get(logs.id, apiVersions.workspace, workspace);
@@ -647,6 +657,7 @@ async function newEnvironmentBody(arm: ArmClient, environment: PlanItem, logs: P
   if (customerId === undefined) throw new AzineError("AZURE_OPERATION_FAILED", `Log Analytics workspace ${logs.name} has no workspace ID yet`, { retryable: true });
 
   const keys = await arm.post(`${logs.id}/sharedKeys`, apiVersions.sharedKeys, null, sharedKeys);
+  const group = vnet === undefined ? null : await infrastructureGroup(environment.id, region);
 
   return itemBody(environment, {
     properties: {
@@ -655,6 +666,7 @@ async function newEnvironmentBody(arm: ArmClient, environment: PlanItem, logs: P
       workloadProfiles: [{ name: "Consumption", workloadProfileType: "Consumption" }],
       // In the subnet someone else made (`--subnet`), else in the VNet azine made's Environment subnet.
       ...(vnet !== undefined && { vnetConfiguration: { infrastructureSubnetId: environment.subnet ?? `${vnet.id}/subnets/${environmentSubnetName}`, internal: false } }),
+      ...(group?.custom === true && { infrastructureResourceGroup: group.name }),
     },
   });
 }

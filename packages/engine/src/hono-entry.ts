@@ -8,15 +8,23 @@
 
 import { z } from "zod";
 
+import { bundleOf, compilesWith, functionFiles, httpFunctionSource, layoutOf, optionalString, outputOf, parsedJson, plainPath, readJson, scriptExtension, sourcesOf, startsTheApp, toCookieSource, typeScriptExtension, withExtensions } from "./entry-files.ts";
 import { withoutComments } from "./next-config.ts";
 import { defaultPort } from "./target.ts";
 import { staysInFolder } from "./workspace.ts";
 
+import type { AddedFile, Layout } from "./entry-files.ts";
 import type { DetectorFiles } from "./vercel/matcher.ts";
 
 /**
  * Where the Hono app is exported from: the module the entry file imports
- * (the build output, never `src/*.ts`), by path from the App's folder; and
+ * (the build output, or the file azine bundles a TypeScript source into,
+ * never `src/*.ts`), by path from the App's folder; the TypeScript source
+ * azine bundles into it (`compile`), for an App whose build azine doesn't
+ * use, and then, when the App has a build script all the same (one that
+ * doesn't start the App, `startsTheApp`), the build output that script
+ * writes (`built`), which the server entry on Container Apps imports,
+ * Railpack running the script there; and
  * whether the App serves itself on Container Apps, so azine adds no server
  * entry there: the source
  * that exports the app imports `@hono/node-server` or calls `serve(`, the
@@ -24,23 +32,16 @@ import type { DetectorFiles } from "./vercel/matcher.ts";
  * PORT itself), or its own `railpack.json` sets a start command or can't
  * be read.
  */
-export type HonoEntry = { module: string; serves: boolean };
+export type HonoEntry = { module: string; serves: boolean; compile?: string; built?: string };
 
-/** The usual entry files, in order: index, server, app, src/index; .ts or .js. */
+/** The usual entry files of an App with a compiler build script, in order: index, server, app, src/index; .ts or .js. */
 const usualEntries = ["index", "server", "app", "src/index"].flatMap((name) => [`${name}.ts`, `${name}.js`]);
 
-const scriptExtension = /\.(m|c)?js$/;
-const typeScriptExtension = /\.(m|c)?tsx?$/;
+/** The entry files of an App azine bundles, in order: index, server, app, then the same under src/; JavaScript, then TypeScript. */
+const bundledEntries = withExtensions(["index", "server", "app", "src/index", "src/server", "src/app"]);
 
 /** A default export, ESM's or CommonJS's: `export default app`, `export { app as default }`, `module.exports = app`. */
 const defaultExport = /\bexport\s+default\b|\bexport\s*\{[^}]*\bas\s+default\b[^}]*\}|\bmodule\.exports\s*=/;
-
-/** A path as `package.json` and `tsconfig.json` write it, without a leading `./` or a trailing `/`. */
-function plainPath(path: string): string {
-  return path.replace(/^\.\//, "").replace(/\/+$/, "");
-}
-
-const optionalString = z.string().optional().catch(undefined);
 
 /** An `exports` entry's conditions azine reads, as the paths they name in the order it tries them. */
 const conditionsSchema = z
@@ -60,71 +61,22 @@ const exportsSchema = z
 /** What `package.json` says of where the App starts and whether it builds; anything unreadable reads as unsaid. */
 const manifestSchema = z.looseObject({ main: optionalString, exports: exportsSchema, scripts: z.looseObject({ build: optionalString }).optional().catch(undefined) });
 
-/** What `tsconfig.json` says of where its build writes. */
-const tsconfigSchema = z.looseObject({ compilerOptions: z.looseObject({ outDir: optionalString, rootDir: optionalString }).optional().catch(undefined) });
-
-/** The JSON in a file, comments and trailing commas allowed (tsconfig.json is JSONC), read with the schema; null when the file is missing or isn't that JSON. */
-async function readJson<T>(files: DetectorFiles, path: string, schema: z.ZodType<T>): Promise<T | null> {
-  if (!(await files.isFile(path))) return null;
-
-  return parsedJson(await files.readFile(path), schema);
-}
-
-/** A JSON file's text as `readJson` reads it (comments and trailing commas allowed); null when it isn't such JSON or `schema` rejects it. */
-function parsedJson<T>(text: string, schema: z.ZodType<T>): T | null {
-  try {
-    return schema.parse(JSON.parse(withoutComments(text).replaceAll(/,(\s*[}\]])/g, "$1")));
-  } catch {
-    return null;
-  }
-}
-
-/**
- * How TypeScript maps a source file to its build output: `outDir` (none
- * writes beside the source) and `rootDir`, which TypeScript otherwise
- * takes as the sources' common folder, `src` for an App whose entry is
- * there.
- */
-type Layout = { outDir: string | null; rootDir: string | null };
-
-function outputOf(source: string, layout: Layout): string {
-  const rootDir = layout.rootDir ?? (source.startsWith("src/") ? "src" : "");
-  const inside = rootDir !== "" && source.startsWith(`${rootDir}/`) ? source.slice(rootDir.length + 1) : source;
-  const placed = layout.outDir === null ? source : layout.outDir === "" ? inside : `${layout.outDir}/${inside}`;
-
-  return placed.replace(typeScriptExtension, (extension) => (extension.startsWith(".m") ? ".mjs" : extension.startsWith(".c") ? ".cjs" : ".js"));
-}
-
-/** The TypeScript sources that build to `output` (a `main` naming `dist/index.js` before its build), most likely first. */
-function sourcesOf(output: string, layout: Layout): string[] {
-  const outDir = layout.outDir ?? "dist";
-  const rootDir = layout.rootDir ?? "src";
-
-  if (!output.startsWith(`${outDir}/`)) return [];
-
-  const inside = output.slice(outDir.length + 1);
-  const base = `${rootDir === "" ? "" : `${rootDir}/`}${inside}`;
-  const stem = base.replace(scriptExtension, "");
-  const flavour = /\.(m|c)js$/.exec(base)?.[1] ?? "";
-
-  return flavour === "" ? [`${stem}.ts`, `${stem}.tsx`] : [`${stem}.${flavour}ts`];
-}
-
 /**
  * Where the App exports its Hono app: from `package.json`'s
- * `exports` or `main`, then the usual entry files, the first whose source
- * has a default export. A `.js` path is imported as it is; a TypeScript
- * source only through its build output, so only when `package.json` has a
- * build script; a `.js` path the folder doesn't hold yet (`dist/index.js`)
- * is the build output of the TypeScript source checked in its place. Null
- * when none is found: an App that only calls `serve()` (Hono's Node
- * template) exports nothing Functions can call.
+ * `exports` or `main`, then the usual entry files (`bundledEntries`
+ * when the App has no compiler build script), the first whose source has a
+ * default export. A `.js` path is imported as it is; a `.js` path the
+ * folder doesn't hold yet (`dist/index.js`) stands for the TypeScript
+ * source checked in its place. A TypeScript source is imported through its
+ * build output when `package.json`'s build script calls a compiler, else
+ * through the file azine bundles it into. Null when none is found: an App
+ * that only calls `serve()` (Hono's Node template) exports nothing
+ * Functions can call.
  */
 export async function findHonoEntry(files: DetectorFiles): Promise<HonoEntry | null> {
   const manifest = await readJson(files, "package.json", manifestSchema);
-  const builds = manifest?.scripts?.build !== undefined;
-  const options = (await readJson(files, "tsconfig.json", tsconfigSchema))?.compilerOptions;
-  const layout: Layout = { outDir: options?.outDir === undefined ? null : plainPath(options.outDir), rootDir: options?.rootDir === undefined ? null : plainPath(options.rootDir) };
+  const builds = compilesWith(manifest?.scripts?.build);
+  const layout: Layout = await layoutOf(files);
 
   // A path out of the folder (`/…`, `../…`) is no entry azine uploads.
   const named = [...(manifest?.exports ?? []), ...(manifest?.main === undefined ? [] : [manifest.main])].flatMap((written) => {
@@ -135,8 +87,12 @@ export async function findHonoEntry(files: DetectorFiles): Promise<HonoEntry | n
 
   const exportsApp = async (source: string) => (await files.isFile(source)) && defaultExport.test(withoutComments(await files.readFile(source)));
   const found = async (module: string, source: string): Promise<HonoEntry> => ({ module, serves: await servesItself(files, source) });
+  // A TypeScript source: its build output when the App compiles it, else the bundle azine makes of it. A build script that starts the
+  // App writes no output, so Container Apps imports the bundle too.
+  const anyBuild = manifest?.scripts?.build !== undefined && !startsTheApp(manifest.scripts.build);
+  const fromSource = async (output: string, source: string): Promise<HonoEntry> => (builds ? found(output, source) : { ...(await found(bundleOf(source), source)), compile: source, ...(anyBuild && { built: output }) });
 
-  for (const path of [...named, ...usualEntries]) {
+  for (const path of [...named, ...(builds ? usualEntries : bundledEntries)]) {
     if (scriptExtension.test(path)) {
       if (await files.isFile(path)) {
         if (await exportsApp(path)) return found(path, path);
@@ -144,13 +100,11 @@ export async function findHonoEntry(files: DetectorFiles): Promise<HonoEntry | n
         continue;
       }
 
-      if (!builds) continue;
-
       for (const source of sourcesOf(path, layout)) {
-        if (await exportsApp(source)) return found(path, source);
+        if (await exportsApp(source)) return fromSource(path, source);
       }
-    } else if (typeScriptExtension.test(path) && builds && (await exportsApp(path))) {
-      return found(outputOf(path, layout), path);
+    } else if (typeScriptExtension.test(path) && (await exportsApp(path))) {
+      return fromSource(outputOf(path, layout), path);
     }
   }
 
@@ -191,18 +145,12 @@ async function servesItself(files: DetectorFiles, source: string): Promise<boole
   return own === null || own.deploy?.startCommand !== undefined;
 }
 
-/** The `@azure/functions` version azine adds when the project lacks it: v4, the version observed running on Flex (OSV.dev checked, 2026-11-19). */
-const azureFunctionsVersion = "4.17.1";
-
-/** The entry file azine adds, at the root of what it uploads. */
-const honoEntryFile = "azine-entry.mjs";
-
 /**
  * The entry file: `@azure/functions` by its default
  * import (it is CommonJS: a named ESM import of `HttpResponse` fails),
  * streaming on, one anonymous HTTP function on `{*path}` for every method,
  * each request handed to the app's `fetch`, and every `Set-Cookie` passed
- * as `cookies` (in `headers` only the last survived). The app is the
+ * as `cookies` (in `headers` only the last survived, observed 2026-11-18). The app is the
  * module's default export, or its `default` when a CommonJS build wraps
  * it; an entry that finds no `fetch` throws, so Azure lists no function.
  */
@@ -216,65 +164,16 @@ const hono = [exported.default, exported.default?.default, exported].find((candi
 
 if (hono === undefined) throw new Error("azine: ${module} has no default export with a fetch method, so there is no Hono app to serve");
 
-/** A Set-Cookie header as @azure/functions takes it. */
-function toCookie(header) {
-  const [pair, ...attributes] = header.split(";");
-  const equals = pair.indexOf("=");
-  const cookie = { name: pair.slice(0, equals).trim(), value: pair.slice(equals + 1).trim() };
+${toCookieSource}
 
-  for (const attribute of attributes) {
-    const at = attribute.indexOf("=");
-    const key = (at === -1 ? attribute : attribute.slice(0, at)).trim().toLowerCase();
-    const value = at === -1 ? "" : attribute.slice(at + 1).trim();
-
-    if (key === "domain") cookie.domain = value;
-    else if (key === "path") cookie.path = value;
-    else if (key === "expires") cookie.expires = new Date(value);
-    else if (key === "max-age") cookie.maxAge = Number(value);
-    else if (key === "secure") cookie.secure = true;
-    else if (key === "httponly") cookie.httpOnly = true;
-    else if (key === "samesite") cookie.sameSite = value.charAt(0).toUpperCase() + value.slice(1).toLowerCase();
-  }
-
-  return cookie;
-}
-
-app.setup({ enableHttpStream: true });
-
-app.http("all", {
-  route: "{*path}",
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
-  authLevel: "anonymous",
-  handler: async (request) => {
-    const bodyless = request.method === "GET" || request.method === "HEAD";
+${httpFunctionSource(`    const bodyless = request.method === "GET" || request.method === "HEAD";
     const response = await hono.fetch(new Request(request.url, { method: request.method, headers: request.headers, body: bodyless ? undefined : request.body, duplex: "half" }));
     const headers = new Headers(response.headers);
 
     headers.delete("set-cookie");
 
-    return new HttpResponse({ status: response.status, headers, cookies: response.headers.getSetCookie().map(toCookie), body: response.body });
-  },
-});
-`;
+    return new HttpResponse({ status: response.status, headers, cookies: response.headers.getSetCookie().map(toCookie), body: response.body });`)}`;
 }
-
-/** `host.json` with no `/api` prefix, so the App answers on its own paths. */
-const hostJson = `${JSON.stringify({ version: "2.0", extensions: { http: { routePrefix: "" } } }, null, 2)}\n`;
-
-/** A package's dependency lists, by package name; every other field of its `package.json` kept as it is. */
-const dependenciesSchema = z.looseObject({ dependencies: z.record(z.string(), z.string()).optional().catch(undefined), devDependencies: z.record(z.string(), z.string()).optional().catch(undefined) });
-
-/** The App's `package.json` as azine rewrites it; one that isn't JSON is read as empty. */
-function packageOf(text: string): z.infer<typeof dependenciesSchema> {
-  try {
-    return dependenciesSchema.parse(JSON.parse(text));
-  } catch {
-    return {};
-  }
-}
-
-/** A file azine adds to what it uploads: its path from the App's folder and its text. */
-export type AddedFile = { path: string; text: string };
 
 /**
  * The files azine adds to a Hono App's upload for Functions: the entry
@@ -284,15 +183,7 @@ export type AddedFile = { path: string; text: string };
  * it. The App's `package.json` text in, never written back to its folder.
  */
 export function honoFunctionFiles(packageJson: string, entry: HonoEntry): AddedFile[] {
-  const manifest = packageOf(packageJson);
-  const lacks = manifest.dependencies?.["@azure/functions"] === undefined && manifest.devDependencies?.["@azure/functions"] === undefined;
-  const written = { ...manifest, main: honoEntryFile, ...(lacks && { dependencies: { ...manifest.dependencies, "@azure/functions": azureFunctionsVersion } }) };
-
-  return [
-    { path: honoEntryFile, text: entrySource(entry.module) },
-    { path: "host.json", text: hostJson },
-    { path: "package.json", text: `${JSON.stringify(written, null, 2)}\n` },
-  ];
+  return functionFiles(packageJson, entrySource(entry.module), entry.compile !== undefined);
 }
 
 /** The `@hono/node-server` version the server entry runs on (checked 2026-11-21: published 2026-11-12 by Hono's author, no dependencies or install scripts, peer `hono` ^4 || ^5, Node >= 20; OSV.dev clean that day). */
@@ -303,6 +194,9 @@ export const honoServerFile = ".azine/server.mjs";
 
 /** The name of the Railpack asset the entry is written from. */
 const serverAsset = "azine-hono-server";
+
+/** The name of the Railpack asset the bundle of a TypeScript App's source is written from. */
+const bundleAsset = "azine-hono-bundle";
 
 /**
  * The server entry: the app found as the Functions entry finds
@@ -335,27 +229,37 @@ const serverInstall = `npm install --prefix .azine --no-save --no-package-lock -
  * The Railpack config a Hono App on Container Apps is prepared with when
  * azine adds its server entry, passed to
  * `railpack prepare --config-file`: the App's own `railpack.json` (`own`,
- * null for none) with two commands after Railpack's build step (`...`, or
+ * null for none) with its commands after Railpack's build step (`...`, or
  * the App's own build commands, or the build command set, since a config's
- * commands win over `--build-cmd`): one writes the entry, the other
- * installs its package; and the entry as the start command. Nothing is
+ * commands win over `--build-cmd`; none for an App azine bundles, whose
+ * `build` script, if it has one, starts it and would never finish, as on
+ * Functions): for a TypeScript App azine bundles,
+ * one writes the bundle beside its source (`bundle`); one writes the entry;
+ * the last installs its package; and the entry as the start command. Nothing is
  * written to the App's folder. Null when `own` can't be read as detection
  * reads it (`railpackConfigSchema`): the App then serves itself through
  * its own config, as detection says of such a folder, rather than its
  * config being dropped (only a file changed between detection and the
  * build gets here).
  */
-export function honoServerConfig(entry: HonoEntry, own: string | null, buildCommand: string | undefined): string | null {
+export function honoServerConfig(entry: HonoEntry, own: string | null, buildCommand: string | undefined, bundle: AddedFile | null = null): string | null {
   const parsed = own === null ? {} : parsedJson(own, railpackConfigSchema);
 
   if (parsed === null) return null;
 
   const build = parsed.steps?.build ?? {};
-  const commands = build.commands ?? (buildCommand === undefined ? ["..."] : [buildCommand]);
+  const commands = build.commands ?? (buildCommand === undefined ? (bundle === null ? ["..."] : []) : [buildCommand]);
 
   const config = {
     ...parsed,
-    steps: { ...parsed.steps, build: { ...build, assets: { ...build.assets, [serverAsset]: serverSource(entry.module) }, commands: [...commands, { path: honoServerFile, name: serverAsset }, serverInstall] } },
+    steps: {
+      ...parsed.steps,
+      build: {
+        ...build,
+        assets: { ...build.assets, [serverAsset]: serverSource(entry.module), ...(bundle !== null && { [bundleAsset]: bundle.text }) },
+        commands: [...commands, ...(bundle === null ? [] : [{ path: bundle.path, name: bundleAsset }]), { path: honoServerFile, name: serverAsset }, serverInstall],
+      },
+    },
     deploy: { ...parsed.deploy, startCommand: `node ${honoServerFile}` },
   };
 

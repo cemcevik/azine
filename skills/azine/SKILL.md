@@ -2,18 +2,18 @@
 name: azine
 description: Deploy an app to Azure with the azine CLI, and run it there afterwards (Previews, env, status, destroy). Use when asked to deploy, ship or host an app on Azure, or when a folder holds an azine.json.
 metadata:
-  azine-version: "0.1.1"
+  azine-version: "0.1.2"
 ---
 
 # azine
 
-azine deploys the code in a folder to Azure Container Apps. You run the commands; the person decides what costs money or carries a name, and says yes to what changes in Azure. This skill was written for azine 0.1.1.
+azine deploys the code in a folder to Azure Container Apps. You run the commands; the person decides what costs money or carries a name, and says yes to what changes in Azure. This skill was written for azine 0.1.2.
 
 ## 1. Check the version
 
 Run `azine --version --json`. When the shell answers that `azine` isn't found, azine isn't installed: from then on run every azine command through npx, the same words after it (`npx azine --version --json`), and tell the person once that `npm i -g azine` installs it for good.
 
-When its `version` is newer than 0.1.1, install the skill that matches it, then read this skill again from the top:
+When its `version` is newer than 0.1.2, install the skill that matches it, then read this skill again from the top:
 
 ```sh
 azine skill install --json

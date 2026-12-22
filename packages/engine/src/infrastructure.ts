@@ -6,6 +6,7 @@ import {
   containerApp,
   containerAppJob,
   expressReason,
+  geoRegion,
   groupIdOf,
   groupNameOf,
   groupOf,
@@ -32,8 +33,8 @@ import { isAppResource, kindAccessOf, sharesKind, targetOf } from "./target.ts";
 import { approvalNotices, planEndpoint, registryZoneName } from "./endpoints.ts";
 import { isPrivateRegistry, ownStagingRegistryName, stagedFor, stagingRegistryName } from "./import.ts";
 import { borrowedFunctionsVnetId, noVnet, planFunctionsNetwork, planNetwork, projectVnetId, readBorrowedVnet, readsEveryNetwork } from "./network.ts";
-import { environmentIdOf, environmentIdParts, projectHash, registryIdParts, shortHash, stableGuid } from "./names.ts";
-import { imageRepository, previewIdentityName, previewResourceName, productionStage, projectRepositories, stageSettings } from "./stage.ts";
+import { environmentIdOf, environmentIdParts, projectHash, regionKey, registryIdParts, shortHash, stableGuid } from "./names.ts";
+import { imageRepository, previewIdentityName, previewResourceName, productionStage, projectRepositories, pushRepositories, stageSettings } from "./stage.ts";
 import { conditionPrefixes, conditionText, grantCondition, grantId, grantRowName, isAbacRegistry, listGrant, registryByIdNotFound, pullGrant, pushGrant } from "./registry-access.ts";
 import { builtInRole } from "./roles.ts";
 import { envHolderId, holderEnvironmentId, holderRead, previewValues, readHolder } from "./env-holder.ts";
@@ -254,6 +255,8 @@ export const infrastructureChoicesSchema = z.object({
   }),
   /** The Target the App runs on, as `azine.json` or its Route says; the default when absent. */
   target: z.enum(targetNames).exactOptional(),
+  /** Some App of the deploy runs on Azure Functions: its regions are those where Flex Consumption runs too, whichever App is planned. Absent: Container Apps' regions. */
+  withFunctions: z.literal(true).exactOptional(),
   /** A job's schedule or trigger and its command: the App is a Container Apps Job, on the Container Apps Target. Absent for an App that serves. */
   job: jobPlanSchema.exactOptional(),
   /** The sizing azine.json holds for the App, which the Plan compares with what Azure has on every deploy. Absent: none held. */
@@ -407,20 +410,27 @@ export async function pushInput(arm: ArmClient, project: AppIdentity, at: { regi
   ];
 }
 
-/** Where the login pushes through a private registry's staging registry: made by the Plan (ABAC) or there in its mode. */
+/**
+ * Where the login pushes through a private registry's staging registry, and
+ * its mode: ABAC when it is in that mode, and when it isn't there or the
+ * login can't read it (`found` null), since azine makes staging registries
+ * in ABAC mode and a mode it can't read has nothing else to go by.
+ */
 function pushedVia(staging: PlannedStaging) {
   return { registry: staging.input.id, abac: staging.found === null || isAbacRegistry(staging.found), exists: staging.found !== null };
+}
+
+/** A private registry and its staging registry as the Plan's rights check reads them (`deployRights`). */
+function privateScopes(registryId: string, exists: boolean, staging: PlannedStaging) {
+  const via = pushedVia(staging);
+
+  return { privateRegistry: { id: registryId, exists, staging: { id: via.registry, exists: via.exists, abac: via.abac } } };
 }
 
 /** The region when nothing else decides one. */
 export const fallbackRegion = "eastus";
 
 const regionList = z.array(z.string());
-
-/** A region name as ARM writes it in a resource (`westeurope`), from either it or its display name (`West Europe`). */
-function regionKey(name: string): string {
-  return name.toLowerCase().replaceAll(" ", "");
-}
 
 /**
  * The regions the "Allowed locations" policy assignments binding the
@@ -603,7 +613,7 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
 
   const [providers, regions, existingGroup, registries, offer] = await allInOrder([
     allInOrder(namespaces.map(async (namespace) => ({ namespace, found: await arm.get(`${subscription}/providers/${namespace}`, apiVersions.provider, provider) }))),
-    regionsOf(arm, choices.subscription, choices.resourceGroup),
+    regionsOf(arm, choices.subscription, choices.resourceGroup, choices.withFunctions === true),
     readGroup(arm, choices.subscription, choices.resourceGroup),
     arm.list(`${subscription}/providers/Microsoft.ContainerRegistry/registries`, apiVersions.registry, registry),
     // A build in Azure: the offer the subscription is on, which may refuse ACR Tasks. Unreadable, Azure's refusal at scheduleRun says instead.
@@ -849,10 +859,10 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
 
   // Every right the Plan needs on every group it writes in, read before any write:
   // a login with a role on existing groups only is refused the new group's PUT, Contributor the identity's AcrPull, a narrow role on a private registry's group its import.
-  const privateAt = staging === null ? {} : { privateRegistry: { id: ids.registry, exists: existingRegistry !== null, staging: { id: staging.input.id, exists: staging.found !== null } } };
+  const privateAt = staging === null ? {} : privateScopes(ids.registry, existingRegistry !== null, staging);
   const joins = [...subnetJoins(items, vnet), ...doorJoins(items, { projectGroup: group, borrowedVnet })];
 
-  const waived = await rights.check(deployRights(items, { subscription, group: { id: group, exists: existingGroup !== null }, ...privateAt, ...(joins.length > 0 && { joins }), ...remoteBuildAt }, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, targetWrite));
+  const waived = await rights.check(deployRights(items, { subscription, group: { id: group, exists: existingGroup !== null }, pushesTo: pushRepositories(project.projectId, project.stage), ...privateAt, ...(joins.length > 0 && { joins }), ...remoteBuildAt }, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, targetWrite));
 
   const plan: Plan = { version: 1, projectId: project.projectId, stage: project.stage, app: project.app, subscription: choices.subscription, resourceGroup: choices.resourceGroup, region, items };
   const outside = environment === null || environmentSentWhole ? [] : await outsideFunctionsVnet(arm, choices, { environment, projectVnet, groupExists: existingGroup !== null });
@@ -960,7 +970,7 @@ async function planPreviewFunctions(arm: ArmClient, project: AppIdentity & { sta
   // Joining production's subnet asks `subnets/join/action` on it (Learn, "Integrate your app with an Azure virtual network", Permissions, 2026-10-29).
 
   const joins = production.subnet === null || appItem === undefined || appItem.action === "keep" ? [] : [{ action: joinAction, id: production.subnet, exists: true, why: `join the Function App ${appItem.name} to the subnet ${nameOf(production.subnet)}` }];
-  const scopes = { subscription, group: { id: group, exists: existingGroup !== null }, ...(joins.length > 0 && { joins }) };
+  const scopes = { subscription, group: { id: group, exists: existingGroup !== null }, pushesTo: pushRepositories(project.projectId, project.stage), ...(joins.length > 0 && { joins }) };
 
   await checkNeeded(arm, { rights: deployRights(items, scopes, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, targetWrite), roles });
 
@@ -1072,9 +1082,9 @@ async function planPreviewInfrastructure(arm: ArmClient, project: AppIdentity & 
   const rights = new RightsCheck(arm);
   const remoteBuildAt = await addBuildToolsRow(rights, items, options.remoteBuild);
 
-  const privateAt = staging === null ? {} : { privateRegistry: { id: existingRegistry.id, exists: true, staging: { id: staging.input.id, exists: staging.found !== null } } };
+  const privateAt = staging === null ? {} : privateScopes(existingRegistry.id, true, staging);
 
-  await rights.check(deployRights(items, { subscription, group: { id: group, exists: existingGroup !== null }, ...privateAt, ...remoteBuildAt }, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, targetWrite));
+  await rights.check(deployRights(items, { subscription, group: { id: group, exists: existingGroup !== null }, pushesTo: pushRepositories(project.projectId, project.stage), ...privateAt, ...remoteBuildAt }, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, targetWrite));
 
   return { version: 1, projectId: project.projectId, stage: project.stage, app: project.app, subscription: choices.subscription, resourceGroup: choices.resourceGroup, region, items };
 }
@@ -1096,7 +1106,8 @@ async function planFunctionsInfrastructure(arm: ArmClient, project: AppIdentity,
 
   const [providers, regions, existingGroup, registries, offer] = await allInOrder([
     allInOrder(namespaces.map(async (namespace): Promise<{ namespace: string; found: z.infer<typeof provider> | null }> => ({ namespace, found: await arm.get(`${subscription}/providers/${namespace}`, apiVersions.provider, provider) }))),
-    regionsOf(arm, choices.subscription, choices.resourceGroup),
+    // A Function App goes only where Flex Consumption runs.
+    regionsOf(arm, choices.subscription, choices.resourceGroup, true),
     readGroup(arm, choices.subscription, choices.resourceGroup),
     remoteBuild === undefined ? Promise.resolve([]) : arm.list(`${subscription}/providers/Microsoft.ContainerRegistry/registries`, apiVersions.registry, registry),
     remoteBuild === undefined ? Promise.resolve(null) : readSubscriptionOffer(arm, choices.subscription),
@@ -1221,7 +1232,7 @@ async function planFunctionsInfrastructure(arm: ArmClient, project: AppIdentity,
       ? []
       : [{ action: joinAction, id: subnetItem.id, exists: subnetItem.action !== "create", why: `join the Function App ${appItem.name} to the subnet ${subnetItem.name}` }];
 
-  const scopes = { subscription, group: { id: group, exists: existingGroup !== null }, ...(joins.length > 0 && { joins }), ...remoteBuildAt };
+  const scopes = { subscription, group: { id: group, exists: existingGroup !== null }, pushesTo: pushRepositories(project.projectId, project.stage), ...(joins.length > 0 && { joins }), ...remoteBuildAt };
 
   await rights.needed({ rights: deployRights(items, scopes, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, targetWrite), roles });
 
@@ -1996,25 +2007,69 @@ function checkPickedStillExist(choices: InfrastructureChoices, found: { group: o
   if (picked.has("registry") && found.registry === null) throw gone("REGISTRY_NOT_FOUND", "Registry", choices.registry, "registry");
 }
 
-/** Where Container Apps runs (by ARM name), and what the "Allowed locations" policy allows. */
-type Regions = { containerApps: string[]; allowed: Set<string> | null | "unreadable" };
+/**
+ * Where Container Apps runs; where Flex Consumption runs, for a deploy
+ * with a Function App (null for one without, or when the login can't read
+ * it); and what the "Allowed locations" policy allows. All by ARM name.
+ */
+type Regions = { containerApps: string[]; functions: string[] | null; allowed: Set<string> | null | "unreadable" };
 
-/** Where Container Apps runs and what the policy allows, for a deploy into `group` (null before it is known). */
-async function regionsOf(arm: ArmClient, subscription: string, group: string | null): Promise<Regions> {
-  const [app, locations, allowed] = await Promise.all([
+/** What the deploy runs on, as a region refusal names it. */
+const functionsService = "Azure Functions (Flex Consumption)";
+
+/**
+ * Where Container Apps runs, where Flex Consumption runs when `withFunctions`, and what the policy allows, for a deploy into
+ * `group` (null before it is known). A Project with a Function App needs both services: its Function Apps on Flex
+ * Consumption, and the env holder's Environment, or a Container App added later, in the same region.
+ */
+async function regionsOf(arm: ArmClient, subscription: string, group: string | null, withFunctions: boolean): Promise<Regions> {
+  const [app, locations, allowed, flex] = await Promise.all([
     arm.get(`/subscriptions/${subscription}/providers/Microsoft.App`, apiVersions.provider, provider),
     arm.list(`/subscriptions/${subscription}/locations`, apiVersions.location, location),
     allowedRegions(arm, subscription, group),
+    withFunctions ? flexConsumptionRegions(arm, subscription) : Promise.resolve(null),
   ]);
 
-  // ARM lists Container Apps' regions by display name.
+  // ARM lists Container Apps' regions, and Flex Consumption's, by display name.
   const names = new Map(locations.flatMap((entry) => [[regionKey(entry.displayName), entry.name], [regionKey(entry.name), entry.name]]));
+  const armName = (name: string) => names.get(regionKey(name)) ?? regionKey(name);
 
-  const containerApps = (app?.resourceTypes ?? [])
-    .filter((type) => type.resourceType.toLowerCase() === "managedenvironments")
-    .flatMap((type) => type.locations.map((name) => names.get(regionKey(name)) ?? regionKey(name)));
+  const containerApps = (app?.resourceTypes ?? []).filter((type) => type.resourceType.toLowerCase() === "managedenvironments").flatMap((type) => type.locations.map(armName));
+  const functions = flex === null ? null : flex.map((entry) => armName(entry.properties?.displayName ?? entry.name));
 
-  return { containerApps, allowed };
+  return { containerApps, functions, allowed };
+}
+
+/**
+ * The regions a Flex Consumption plan can go to, as the subscription
+ * lists them: what `az functionapp list-flexconsumption-locations` reads
+ * (https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#view-currently-supported-regions).
+ * Null when the login may not read them: the list then isn't narrowed, and
+ * Azure's refusal of the plan's write says so instead.
+ */
+async function flexConsumptionRegions(arm: ArmClient, subscription: string): Promise<z.infer<typeof geoRegion>[] | null> {
+  return arm.list(`/subscriptions/${subscription}/providers/Microsoft.Web/geoRegions?sku=FlexConsumption`, apiVersions.geoRegions, geoRegion).catch((error: Error) => {
+    if (error instanceof AzineError && error.code === "PERMISSION_DENIED") return null;
+
+    throw error;
+  });
+}
+
+/** The regions every App of the deploy runs in, before the policy: Container Apps', and Flex Consumption's too with a Function App. An empty list: unknown. */
+function offeredRegions(regions: Regions): string[] {
+  const { containerApps, functions } = regions;
+
+  if (functions === null || functions.length === 0) return containerApps;
+
+  return containerApps.length === 0 ? functions : containerApps.filter((name) => functions.includes(name));
+}
+
+/** The regions offered that the policy allows: where a new resource group can go. */
+function usableRegions(regions: Regions): string[] {
+  const { allowed } = regions;
+  const restricted = allowed !== null && allowed !== "unreadable";
+
+  return offeredRegions(regions).filter((name) => !restricted || allowed.has(name));
 }
 
 /** A region a new resource group can go to: its ARM name and display name. */
@@ -2022,18 +2077,18 @@ export type RegionOption = { name: string; displayName: string };
 
 /**
  * The regions a new resource group can go to: where Container Apps runs,
- * less what the subscription's "Allowed locations" policy forbids, sorted
- * by display name; `restricted` when a readable policy narrowed the list.
+ * and Flex Consumption too when `withFunctions` (a deploy with a Function
+ * App), less what the subscription's "Allowed locations" policy forbids,
+ * sorted by display name; `restricted` when a readable policy narrowed the
+ * list.
  */
-export async function regionOptions(arm: ArmClient, subscription: string): Promise<{ regions: RegionOption[]; restricted: boolean }> {
-  const [regions, locations] = await Promise.all([regionsOf(arm, subscription, null), arm.list(`/subscriptions/${subscription}/locations`, apiVersions.location, location)]);
+export async function regionOptions(arm: ArmClient, subscription: string, withFunctions = false): Promise<{ regions: RegionOption[]; restricted: boolean }> {
+  const [regions, locations] = await Promise.all([regionsOf(arm, subscription, null, withFunctions), arm.list(`/subscriptions/${subscription}/locations`, apiVersions.location, location)]);
   const { allowed } = regions;
   const restricted = allowed !== null && allowed !== "unreadable";
   const displayNames = new Map(locations.map((entry) => [entry.name, entry.displayName]));
 
-  const options = [...new Set(regions.containerApps)]
-    .flatMap((name) => (restricted && !allowed.has(name) ? [] : [{ name, displayName: displayNames.get(name) ?? name }]))
-    .toSorted((a, b) => a.displayName.localeCompare(b.displayName, "en"));
+  const options = [...new Set(usableRegions(regions))].map((name) => ({ name, displayName: displayNames.get(name) ?? name })).toSorted((a, b) => a.displayName.localeCompare(b.displayName, "en"));
 
   return { regions: options, restricted };
 }
@@ -2041,31 +2096,78 @@ export async function regionOptions(arm: ArmClient, subscription: string): Promi
 /**
  * The region a deploy into this subscription defaults to before its
  * Environment is known: as the Plan would choose it for new ones, so it is
- * one Container Apps runs in and the policy allows (read at `group`, when
- * it is known).
+ * one Container Apps runs in (and Flex Consumption, when `withFunctions`)
+ * and the policy allows (read at `group`, when it is known).
  */
-export async function defaultRegion(arm: ArmClient, subscription: string, candidates: InfrastructureChoices["region"], group: string | null = null): Promise<RegionChoice> {
-  return chooseRegion(candidates, await regionsOf(arm, subscription, group), null, null);
+export async function defaultRegion(arm: ArmClient, subscription: string, candidates: InfrastructureChoices["region"], group: string | null = null, withFunctions = false): Promise<RegionChoice> {
+  return chooseRegion(candidates, await regionsOf(arm, subscription, group, withFunctions), null, null);
+}
+
+/** Where a region nothing in this deploy can change comes from, as a refusal names it. */
+const fixedBy = {
+  link: "The Project's region in azine.json",
+  environment: "The Environment's region",
+  network: "The VNet's region",
+  "resource-group": "The resource group's region",
+} as const;
+
+/**
+ * Refuses, before any write, a region the deploy can't choose (the
+ * Link's, an existing Environment's, VNet's or resource group's) when the
+ * deploy has a Function App and Flex Consumption doesn't run there. The
+ * Link's region is the Project's, which can't move: the way on is a new
+ * Project. Any other is a resource group's, which can't change either:
+ * the way on is another group.
+ */
+function refuseWithoutFunctions(regions: Regions, region: string, source: keyof typeof fixedBy): void {
+  const { functions } = regions;
+
+  if (functions === null || functions.length === 0 || functions.includes(region)) return;
+
+  const usable = usableRegions(regions);
+  const unmoved = source === "link" ? "a Project's region" : "a resource group's region";
+
+  throw new AzineError("INVALID_ARGUMENTS", `${fixedBy[source]} is ${region}, where ${functionsService} doesn't run, and ${unmoved} can't change`, {
+    next: { kind: "functions-region-fixed", regions: usable, fixedBy: source === "link" ? "project" : "resource-group" },
+    details: { region, regions: usable },
+  });
+}
+
+/** A region nothing in the deploy can change, once a Function App can go there. */
+function fixedRegion(regions: Regions, value: string, source: Exclude<keyof typeof fixedBy, "link">): RegionChoice {
+  const key = regionKey(value);
+
+  refuseWithoutFunctions(regions, key, source);
+
+  return { value: key, source };
 }
 
 /**
  * The region new resources go to: `--region` or the Link's as given, else
  * an existing Environment's or resource group's, else the last used or the
- * one nearest the time zone, when Container Apps runs there and the policy
- * allows it, else the first region that fits.
+ * one nearest the time zone, when every App of the deploy runs there (Container Apps, and Flex Consumption with a Function App) and the policy
+ * allows it, else the first region that fits. A region given or fixed where a Function App can't go is refused.
  */
 function chooseRegion(candidates: InfrastructureChoices["region"], regions: Regions, environmentRegion: string | null, groupRegion: string | null, networkRegion: string | null = null): RegionChoice {
-  const { containerApps: containerAppsRegions, allowed } = regions;
+  const { allowed } = regions;
   const restricted = allowed !== null && allowed !== "unreadable";
-  const usable = containerAppsRegions.filter((name) => !restricted || allowed.has(regionKey(name)));
+  const offered = offeredRegions(regions);
+  const usable = usableRegions(regions);
   const { given } = candidates;
 
   if (given !== undefined) {
     const value = regionKey(given.value);
 
-    if (containerAppsRegions.length > 0 && !containerAppsRegions.includes(value)) {
-      throw new AzineError("INVALID_ARGUMENTS", `Container Apps doesn't run in ${given.value}`, {
+    // The Link's region is the Project's: a flag can't move it.
+    if (given.source === "link") refuseWithoutFunctions(regions, value, "link");
+
+    if (offered.length > 0 && !offered.includes(value)) {
+      const containerApps = regions.containerApps.length > 0 && !regions.containerApps.includes(value);
+
+      throw new AzineError("INVALID_ARGUMENTS", `${containerApps ? "Container Apps" : functionsService} doesn't run in ${given.value}`, {
         next: { kind: "region-unsupported", regions: usable },
+        // A Function App's refusal lists the regions it can take, which the hint shortens.
+        ...(!containerApps && { details: { region: value, regions: usable } }),
       });
     }
 
@@ -2079,12 +2181,12 @@ function chooseRegion(candidates: InfrastructureChoices["region"], regions: Regi
     return { value, source: given.source };
   }
 
-  if (environmentRegion !== null) return { value: regionKey(environmentRegion), source: "environment" };
+  if (environmentRegion !== null) return fixedRegion(regions, environmentRegion, "environment");
 
   // A brought subnet's VNet: the Environment must be in its region.
-  if (networkRegion !== null) return { value: regionKey(networkRegion), source: "network" };
+  if (networkRegion !== null) return fixedRegion(regions, networkRegion, "network");
 
-  if (groupRegion !== null) return { value: regionKey(groupRegion), source: "resource-group" };
+  if (groupRegion !== null) return fixedRegion(regions, groupRegion, "resource-group");
 
   const remembered = [
     { value: candidates.lastUsed, source: "last-used" as const },

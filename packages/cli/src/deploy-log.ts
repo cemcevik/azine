@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -93,6 +93,45 @@ class Followers {
   }
 }
 
+/** The logs of this process not yet started: a command azine refuses for want of rights keeps theirs (`keepRefusedLogs`). */
+const unstarted = new Set<DeployLog>();
+
+/** How a refused command's log is named: `refused-<uuid>.jsonl`, no deploy's, so `azine status` and a Project's pruning never read it. */
+const refusedPrefix = "refused-";
+
+/** How many refused commands' logs a machine keeps, the latest. */
+export const refusedLogsKept = 20;
+
+/**
+ * Writes the entries of each log of this process that never started (its
+ * command refused before its deploy began: the Plan's rights check) to a
+ * log file of its own, `refused-<uuid>.jsonl`, so what the login was found
+ * to hold and to lack is kept; then deletes all but the latest
+ * `refusedLogsKept` such logs.
+ */
+export function keepRefusedLogs(): void {
+  const kept = [...unstarted].filter((log) => log.file === null && log.entries > 0);
+
+  unstarted.clear();
+
+  for (const log of kept) log.keepRefused();
+
+  const config = kept[0]?.config;
+
+  if (config === undefined) return;
+
+  const folder = logsFolder(config);
+  const refused = readdirSync(folder).filter((name) => name.startsWith(refusedPrefix) && name.endsWith(logExtension));
+  const newestFirst = refused.map((name) => ({ name, at: statSync(join(folder, name)).mtimeMs })).toSorted((a, b) => b.at - a.at);
+
+  for (const { name } of newestFirst.slice(refusedLogsKept)) rmSync(join(folder, name), { force: true });
+}
+
+/** Forgets this process's logs not yet started: its command ended without a refusal. */
+export function forgetUnstartedLogs(): void {
+  unstarted.clear();
+}
+
 /**
  * A deploy's own log, `~/.azine/logs/<deployId>.jsonl`: one JSON
  * entry per line, appended as it happens, so a deploy cut short still
@@ -116,16 +155,35 @@ export class DeployLog {
     this.#config = invocation.io.configFolder;
     this.#mirror = invocation.values.debug === true ? (line) => invocation.io.stderr(line) : null;
     this.#followers = new Followers(invocation.io.clock);
+    unstarted.add(this);
+  }
+
+  /** How many entries are waiting for the log file to start. */
+  get entries(): number {
+    return this.#pending?.length ?? 0;
   }
 
   /** Starts (or, in the driver, joins) the log file for the deploy; returns its path. */
   start(deployId: string): string {
-    const file = logFileOf(this.#config, deployId);
+    return this.#open(logFileOf(this.#config, deployId));
+  }
 
+  /** Writes what was logged to a refused command's own log file (`keepRefusedLogs`). */
+  keepRefused(): string {
+    return this.#open(join(logsFolder(this.#config), `${refusedPrefix}${crypto.randomUUID()}${logExtension}`));
+  }
+
+  /** The machine's azine folder the log goes in. */
+  get config(): string {
+    return this.#config;
+  }
+
+  #open(file: string): string {
     mkdirSync(logsFolder(this.#config), { recursive: true, mode: 0o700 });
     appendFileSync(file, (this.#pending ?? []).join(""), { mode: 0o600 });
     this.#pending = null;
     this.#file = file;
+    unstarted.delete(this);
 
     return file;
   }

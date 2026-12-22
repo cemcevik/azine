@@ -117,6 +117,7 @@ export type DeployNextStep =
   // Regions.
   | { kind: "group-region-not-allowed" }
   | { kind: "region-unsupported"; regions: string[] }
+  | { kind: "functions-region-fixed"; regions: string[]; fixedBy: "project" | "resource-group" }
   | { kind: "region-not-allowed"; regions: string[] }
   | { kind: "linked-region-not-allowed"; region: string }
   // Resource groups and what they hold.
@@ -127,6 +128,7 @@ export type DeployNextStep =
   | { kind: "failed-not-owned"; name: string }
   | { kind: "picked-gone"; what: string; name: string; field: string }
   | { kind: "environment-failed"; environment: string }
+  | { kind: "environment-group-taken"; group: string }
   // The registry's private DNS zone and endpoints.
   | { kind: "dns-zone-not-found" }
   | { kind: "dns-zone-unused"; zone: string }

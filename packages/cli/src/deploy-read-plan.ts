@@ -194,6 +194,8 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
   const registryBuild = build.choice.location === "remote" && apps.some((app) => app.detected.recipe.method === "azure" && app.detected.recipe.prebuilt !== null);
 
   const functionsOnly = apps.every((app) => !sharesKind(targetNamed(app.detected.route.target), "environment"));
+  // A Function App among them: the regions offered and defaulted to are those where Flex Consumption runs too.
+  const withFunctions = apps.some((app) => !sharesKind(targetNamed(app.detected.route.target), "environment"));
 
   const [first] = apps;
 
@@ -232,8 +234,8 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
     throw new AzineError("CHOICE_REQUIRED", `azine deploy needs ${flags.join(", ")}`, {
       details: {
         missing: [...(await Promise.all(missing.map((choice) => describeMissing(arm, choice, answers, remembered.subscription)))), ...(envChoiceMissing ? [missingEnv] : [])],
-        // With a subscription, the default is checked against where Container Apps runs and what the policy allows.
-        region: answers.subscription === undefined ? regionWithoutAzure(region) : await defaultRegion(arm, answers.subscription, region, answers["resource-group"] ?? null),
+        // With a subscription, the default is checked against where the Apps run (Container Apps, and Flex Consumption with a Function App) and what the policy allows.
+        region: answers.subscription === undefined ? regionWithoutAzure(region) : await defaultRegion(arm, answers.subscription, region, answers["resource-group"] ?? null, withFunctions),
         ...(envChoiceMissing && { env: { files: listedEnvFiles(apps) } }),
         // What azine settled alone, for the agent to put to its user with the choices: each App's name (--app renames a first deploy's one App) and the one subscription the login sees.
         apps: apps.map((app) => ({ name: app.detected.app, path: app.detected.path ?? "." })),
@@ -254,7 +256,7 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
   const functionApps = outsideEnvironment(link?.apps ?? []);
   // A Preview runs in production's Environment, in production's group: named by its full ID, as the Preview group is another.
   const stagedEnvironment = settled.stage.kind === "preview" ? (place?.environment ?? environment) : environment;
-  const choices: InfrastructureChoices = { subscription, resourceGroup, environment: stagedEnvironment, registry, region, ...settled.network, ...askedNetwork(asked), ...(functionApps.length > 0 && { functionApps }), ...driftColumn(settled.stage, io.env) };
+  const choices: InfrastructureChoices = { subscription, resourceGroup, environment: stagedEnvironment, registry, region, ...settled.network, ...askedNetwork(asked), ...(functionApps.length > 0 && { functionApps }), ...(withFunctions && { withFunctions: true as const }), ...driftColumn(settled.stage, io.env) };
   const picked = place?.existing;
 
   if (picked !== undefined) choices.existing = picked;

@@ -137,30 +137,45 @@ export function flociCloud(endpoint: string, registryPort: number, healthTimeout
  * name catches up. Returns the status; one that never answers within the
  * cloud's `urlTimeoutMs` throws what `unreachable` makes of the last
  * failure (an error's message, or `HTTP <status>`).
+ *
+ * `until` asks more of an answer: `notYet` reads its body and says why it
+ * isn't the App's (null when it is), and `times` is how many of the App's
+ * answers must come in a row, a second apart.
  */
-export async function waitForUrl(deps: Pick<EngineDeps, "clock" | "fetch" | "logger">, cloud: CloudProfile, host: string, pollMs: number, unreachable: (last: string) => AzineError): Promise<number> {
+export async function waitForUrl(deps: Pick<EngineDeps, "clock" | "fetch" | "logger">, cloud: CloudProfile, host: string, pollMs: number, unreachable: (last: string) => AzineError, until: { notYet?: (body: string) => string | null; times?: number } = {}): Promise<number> {
   const endpoint = cloud.appEndpoint(host);
   const deadline = deps.clock.now() + cloud.urlTimeoutMs;
   let last = "no answer";
+  let inARow = 0;
 
   for (;;) {
-    const status = await deps
+    const answered = await deps
       .fetch(new Request(new URL("/", endpoint.origin).href, { headers: endpoint.host === undefined ? {} : { host: endpoint.host }, redirect: "manual" }))
-      .then(async (answer) => {
-        // Only the status matters; the body is read so the connection is freed.
-        await answer.arrayBuffer();
-
-        return answer.status;
-      })
+      // The body is read whatever it is, so the connection is freed.
+      .then(async (answer) => ({ status: answer.status, body: await answer.text() }))
       .catch((error: Error) => {
         last = error.message;
 
         return null;
       });
 
-    if (status !== null && status < 500) return status;
+    if (answered !== null) {
+      const notYet = answered.status >= 500 ? `HTTP ${answered.status}` : (until.notYet?.(answered.body) ?? null);
 
-    if (status !== null) last = `HTTP ${status}`;
+      if (notYet === null) {
+        inARow += 1;
+
+        if (inARow >= (until.times ?? 1)) return answered.status;
+
+        await deps.clock.sleep(1_000);
+
+        continue;
+      }
+
+      last = notYet;
+    }
+
+    inARow = 0;
 
     deps.logger.log("info", "url.waiting", { url: `https://${host}`, last });
 

@@ -1,5 +1,5 @@
 name: azine deploy
-description: Installs azine's released binary on a Linux X64 or ARM64 runner of github.com (through HTTPS_PROXY, trusting NODE_EXTRA_CA_CERTS too), checked against its release's SHA256SUMS and its attestation, and hands azine the CI identity it signs in as.
+description: Install azine in a GitHub Actions job to deploy your app to Azure.
 inputs:
   version:
     description: azine's version, exactly (as 0.10.0); `ci init` writes the one it was run with.

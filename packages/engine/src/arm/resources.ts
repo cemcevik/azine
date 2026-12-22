@@ -86,6 +86,12 @@ export const provider = z.object({
 /** A region the subscription can use (`GET /subscriptions/<id>/locations`). */
 export const location = z.object({ name: z.string(), displayName: z.string() });
 
+/**
+ * A region an App Service SKU runs in (`GET /subscriptions/<id>/providers/Microsoft.Web/geoRegions?sku=<sku>`): its
+ * resource name, and its display name when given; Learn, "List Geo Regions" (api-version 2025-05-01) marks neither required.
+ */
+export const geoRegion = z.object({ name: z.string(), properties: z.object({ displayName: z.string().nullish() }).nullish() });
+
 /** A policy assignment; only the definition it assigns and its parameters are read. */
 export const policyAssignment = z.object({
   id: z.string(),
