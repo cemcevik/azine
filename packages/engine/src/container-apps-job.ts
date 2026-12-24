@@ -325,7 +325,7 @@ export const containerAppsJobTarget: Target = {
   env: {
     store: "secrets",
     read: readJobEnv,
-    write: writeJob,
+    write: (arm, _deps, app, body) => writeJob(arm, app.id, body),
     restart: noRestart,
   },
 };

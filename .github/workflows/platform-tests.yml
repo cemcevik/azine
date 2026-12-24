@@ -21,6 +21,10 @@
 # A pull request that changes nothing the binaries are built from
 # (scripts/platform-checks.ts binarySources) runs no Windows or macOS job;
 # one that does, without the label, fails `platform-tests` saying to add it.
+# A release's own pull request takes the label platform-tests-on-draft
+# instead: it runs none here, and passes, since the release workflow runs
+# them on the release's draft before it publishes anything. With both
+# labels on, they run here too.
 # (docs.github.com, "Events that trigger workflows": pull_request's
 # `labeled` and `synchronize` activity types, workflow_dispatch's inputs and
 # its ref; "Using conditions to control job execution": a job skipped by
@@ -131,6 +135,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'run-platform-tests') }}
+          PR_ON_DRAFT: ${{ contains(github.event.pull_request.labels.*.name, 'platform-tests-on-draft') }}
           INPUT_TARGETS: ${{ inputs.targets }}
           INPUT_TESTS: ${{ inputs.tests }}
           INPUT_RELEASE: ${{ inputs.release }}

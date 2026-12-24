@@ -60,6 +60,33 @@ function fromTable<Row, Made>(table: ReadonlyMap<string, Row>, host: HostPlatfor
 }
 
 /**
+ * What `railpack prepare` printed when it failed because a download did,
+ * or null for any other failure: the line that names it. Railpack 0.42.0
+ * fetches mise on a machine that has none, then runs it to read each
+ * tool's versions. With the network cut it printed `ERRO failed to ensure
+ * mise is installed: … temporary failure fetching <url>…`; with mise
+ * there, a `✖` line naming the package, then mise's own lines, among them
+ * `mise ERROR error sending request` (observed 2026-12-23). A server that
+ * refuses mise for now is the same failure: GitHub limits requests without a
+ * login by address, with a 403 or a 429 (GitHub Docs, "Rate limits for the
+ * REST API"). mise 2026.10.8 holds the words `HTTP status client error (403
+ * Forbidden) for url (…)` for one (read in its binary, not seen in a run).
+ * A 404 isn't:
+ * the version asked for may not exist. mise's WARN for the same request
+ * stands for one it recovered from.
+ */
+export function fetchFailure(output: string): string | null {
+  const lines = output.split("\n").map((line) => line.trim());
+  const unfetched = lines.find((line) => /^ERRO\b.*\btemporary failure fetching /.test(line));
+
+  if (unfetched !== undefined) return unfetched.replace(/^ERRO\s+/, "");
+
+  if (!lines.some((line) => /^mise ERROR .*(?:\berror sending request\b|\bHTTP status (?:client error \((?:403|429)\b|server error \())/.test(line))) return null;
+
+  return lines.find((line) => line.startsWith("✖ "))?.slice("✖ ".length) ?? "mise couldn't download what it needs";
+}
+
+/**
  * The mise Railpack 0.42.0 runs to resolve versions (its
  * `core/mise/version.txt`, read at v0.42.0 on 2026-12-06). Railpack
  * downloads it itself, except on Windows (`miseArchive`).

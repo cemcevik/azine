@@ -73,6 +73,10 @@ function prepareError(steps: BuildSteps, runId: string): AzineError | null {
     return new AzineError("BUILD_FAILED", `The build in Azure couldn't download Railpack ${version} from GitHub: ${failure.line}`, { hint: "try again in a few minutes", retryable: true, details: { runId, file } });
   }
 
+  if (failure.kind === "fetch") {
+    return new AzineError("BUILD_FAILED", `Railpack couldn't download the tools it plans the build with, in Azure: ${failure.line}`, { hint: "try again in a few minutes", retryable: true, details: { runId } });
+  }
+
   return new AzineError("DETECT_NONE", `${nothingToBuild}: ${failure.line}`, { details: { runId } });
 }
 

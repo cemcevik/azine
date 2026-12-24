@@ -30,7 +30,7 @@ import { previewAccessApps, previewAccessFlag, previewAccessLine, previewAccessO
 import { clientIdPrompt } from "./deploy-logins.tsx";
 import { previewRegistrationsStep } from "./ci-preview-registrations.ts";
 
-import type { Access, AppEntry, CiIdentityIds, CiInput, CiProduction, CiPlan, CiPlanItem, CiRead, CiReading, CiSetup, GraphClient, HeldWrite, Link, PreviewAccessApp, PreviewRegistration, SignInRead, Tenant } from "@azine/engine";
+import type { Access, AppEntry, CiIdentityIds, CiInput, CiProduction, CiPlan, CiPlanItem, CiRead, CiReading, CiSetup, GitHubRepository, GraphClient, HeldWrite, Link, PreviewAccessApp, PreviewRegistration, SignInRead, Tenant } from "@azine/engine";
 import type { Option } from "./tui/choose.tsx";
 import type { Prompt, Question } from "./tui/questions.tsx";
 import type { CiSection, WorkflowOutcome } from "./ci-init-screens.tsx";
@@ -482,7 +482,8 @@ export async function ciOffered(root: string, env: Record<string, string | undef
  * Why `ci init` can't be set up from `root` on this machine, as the CI
  * offer's greyed-out Yes names it, or null when it can. Checked in the order a person fixes them: a git
  * repository, its remote, the remote on github.com, a GitHub login (OK'd
- * or not: the OK is asked at a yes). Reads only.
+ * or not: the OK is asked at a yes) unless the repository is public.
+ * Reads only.
  */
 async function ciRefusal(invocation: Invocation, root: string): Promise<string | null> {
   const { env } = invocation.io;
@@ -495,9 +496,37 @@ async function ciRefusal(invocation: Invocation, root: string): Promise<string |
 
   if (!("owner" in remote)) return remote.reason === "no-remote" ? "no git remote" : `${plain(remote.remote)} isn't on github.com`;
 
-  if (!(await githubLoginFound(invocation))) return "no GitHub login (gh auth login or GH_TOKEN)";
+  if (!(await githubLoginFound(invocation)) && (await publicRepository(invocation, root)) === null) return noGithubLogin;
 
   return null;
+}
+
+/** How long the CI offer waits for GitHub to show a repository without a login: it is a question on the way to a deploy. */
+const publicReadMs = 3_000;
+
+const noGithubLogin = "no GitHub login (gh auth login or GH_TOKEN)";
+
+/**
+ * The repository at `root`'s remote as GitHub shows it to anyone, or null
+ * when it shows none: private, not there, or GitHub not answering within
+ * `publicReadMs` (its limit on reads without a login, no network, a
+ * firewall that drops the request). A login is then the way in, so the
+ * offer asks for one, and never stops the deploy or holds it up.
+ */
+async function publicRepository(invocation: Invocation, root: string): Promise<GitHubRepository | null> {
+  const remote = await remoteRepository(root, invocation.io.env);
+
+  if (!("owner" in remote)) return null;
+
+  const signal = AbortSignal.timeout(publicReadMs);
+
+  return githubClient(invocation, null, signal)
+    .repository(remote.owner, remote.name)
+    .catch((error: Error) => {
+      if (error instanceof AzineError || signal.aborted) return null;
+
+      throw error;
+    });
 }
 
 /**
@@ -518,6 +547,15 @@ async function githubRefusal(invocation: Invocation, root: string, login: GitHub
   if (repository === null) return { refused: `GitHub shows the login from ${login.shown} no repository ${where}` };
 
   return { refused: null, defaultBranch: repository.defaultBranch };
+}
+
+/** `githubRefusal` for a yes with no GitHub login: a public repository's default branch, else why the yes can't stand. */
+async function withoutLogin(invocation: Invocation, root: string): Promise<{ refused: string | null; defaultBranch?: string }> {
+  const repository = await publicRepository(invocation, root);
+
+  if (repository !== null) return { refused: null, defaultBranch: repository.defaultBranch };
+
+  return { refused: (await githubLoginFound(invocation)) ? "GitHub login not approved" : noGithubLogin };
 }
 
 /**
@@ -605,8 +643,9 @@ function previewsOptions(refused: string | null): Option<CiPreviews>[] {
  * (`ciRefusal`, then `checks.azure`, then `githubRefusal` with a login
  * already OK'd: every check before the question, never after the deploy).
  * At a yes: the GitHub login's OK for each source found when this machine
- * has none, the repository read with it once given (refused, or no OK
- * given: the answer turns to no, with why); "Make a Preview for each pull
+ * has none, the repository read with it once given, or without a login
+ * (refused, or no OK given for a repository that isn't public: the answer
+ * turns to no, with why); "Make a Preview for each pull
  * request?", Yes greyed out where `checks.previews` says why; with
  * Previews on and an App that uses a login, "Sign-in on Previews", its
  * per-preview answer only for a login that can make the grant.
@@ -666,7 +705,7 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
             options: [
               // The OK never stays in the history: it folds into the GitHub Actions row `read` draws.
               { key: "yes", label: "Yes", detail: "remembered on this machine", answer: () => ({ answers: { ...answers, ci: { ...ci, github: login, okGiven: true } }, line: null }) },
-              { key: "no", label: "No", detail: "GitHub Actions won't be set up", answer: () => ({ answers, line: null }) },
+              { key: "no", label: "No", detail: "a private repository needs it", answer: () => ({ answers, line: null }) },
             ],
             start: "yes",
           },
@@ -675,7 +714,8 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
     }),
   );
 
-  // The OK just given: GitHub read with it now, still before the deploy; refused, or no OK given, the yes turns to no with why. Draws the choice's one row.
+  // The OK just given: GitHub read with it now, still before the deploy; refused, the yes turns to no with why. With no OK given, GitHub is read
+  // without a login, as ci init does, and the yes stands for a public repository alone. Draws the choice's one row.
   const read: Question<T> = {
     id: "ci-github-read",
     reading: "Reading the GitHub repository…",
@@ -684,8 +724,8 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
 
       if (ci === null) return skip(answers);
 
-      const github = ci.github !== null && ci.okGiven === true ? await githubRefusal(invocation, root, ci.github) : null;
-      const why = ci.github === null ? "GitHub login not approved" : (github?.refused ?? null);
+      const github = ci.github === null ? await withoutLogin(invocation, root) : ci.okGiven === true ? await githubRefusal(invocation, root, ci.github) : null;
+      const why = github?.refused ?? null;
 
       return why === null ? { auto: { answers, line: githubActionsLine(true, undefined, github?.defaultBranch ?? ci.defaultBranch) } } : { auto: { answers: { ...answers, ci: null }, line: githubActionsLine(false, why) } };
     },

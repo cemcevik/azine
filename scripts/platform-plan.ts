@@ -9,9 +9,10 @@
 //
 // The event (docs.github.com, "Events that trigger workflows", read
 // 2026-12-07): `pull_request`'s payload holds the pull request with its
-// labels, which the workflow passes in as PR_NUMBER and PR_LABELLED
-// (whether run-platform-tests is among them, by `contains()`: a test
-// checks it names platformLabel);
+// labels, which the workflow passes in as PR_NUMBER, PR_LABELLED
+// (whether run-platform-tests is among them, by `contains()`) and
+// PR_ON_DRAFT (the same for platform-tests-on-draft): a test checks they
+// name platformLabel and draftLabel;
 // `workflow_dispatch`'s inputs come in as INPUT_TARGETS,
 // INPUT_TESTS and INPUT_RELEASE. A pull request's changed files come from
 // the REST API (`GET /repos/{owner}/{repo}/pulls/{number}/files`, up to
@@ -28,7 +29,7 @@ import { existsSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { planRun, platformLabel } from "./platform-checks.ts";
+import { draftLabel, planRun, platformLabel } from "./platform-checks.ts";
 
 import type { Plan, PlanInput } from "./platform-checks.ts";
 
@@ -38,8 +39,11 @@ let input: PlanInput;
 if (event === "pull_request") {
   const number = process.env["PR_NUMBER"] ?? "";
   const labelled = process.env["PR_LABELLED"];
+  const onDraft = process.env["PR_ON_DRAFT"];
 
   if (!/^[0-9]+$/.test(number) || (labelled !== "true" && labelled !== "false")) fail(`PR_NUMBER and PR_LABELLED are ${number} and ${labelled ?? ""}: the workflow passes the pull request's number and whether it has the label ${platformLabel}`);
+
+  if (onDraft !== "true" && onDraft !== "false") fail(`PR_ON_DRAFT is ${onDraft ?? ""}: the workflow passes whether the pull request has the label ${draftLabel}`);
 
   const files = Bun.spawnSync(["gh", "api", "--paginate", `repos/${process.env["GITHUB_REPOSITORY"] ?? ""}/pulls/${number}/files`, "--jq", ".[].filename"], { stdout: "pipe", stderr: "pipe" });
 
@@ -47,7 +51,7 @@ if (event === "pull_request") {
 
   const changed = files.stdout.toString().split("\n").filter((line) => line !== "");
 
-  input = { event, labelled: labelled === "true", changed };
+  input = { event, labelled: labelled === "true", onDraft: onDraft === "true", changed };
 } else if (event === "workflow_dispatch" || process.env["PLATFORM_CALLED"] === "true") {
   input = { event: "workflow_dispatch", targets: process.env["INPUT_TARGETS"] ?? "all", tests: process.env["INPUT_TESTS"] !== "false", release: process.env["INPUT_RELEASE"] ?? "" };
 } else {

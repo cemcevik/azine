@@ -213,7 +213,7 @@ export type Target = {
     /** The App's env without values; null when the App doesn't exist, or its create failed before it ever ran (a deploy creates it again). */
     read(arm: ArmClient, app: EnvApp): Promise<EnvRead | null>;
     /** Sends a change's `body`, as the env read gave the change (`EnvChange`). */
-    write(arm: ArmClient, id: string, body: Json): Promise<void>;
+    write(arm: ArmClient, deps: Pick<EngineDeps, "clock">, app: Pick<DeployedApp, "id" | "name">, body: Json): Promise<void>;
     /**
      * Restarts what serves the App so it reads values changed in place, and
      * waits until it serves them; returns the revision restarted, null for
