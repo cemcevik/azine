@@ -32,9 +32,10 @@ function httpDeps(invocation: Invocation): GitHubDeps {
  * A GitHub client with `token` (null: none), at the API GITHUB_API_URL
  * names when it is set and not blank (a GitHub Enterprise Server runner
  * sets it), else github.com's; the one rule for every GitHub client.
+ * `signal` ends its requests, and the waits between them, once aborted.
  */
-export function githubClient(invocation: Invocation, token: string | null): GitHubClient {
+export function githubClient(invocation: Invocation, token: string | null, signal?: AbortSignal): GitHubClient {
   const set = invocation.io.env.GITHUB_API_URL?.trim();
 
-  return new GitHubClient(httpDeps(invocation), { apiUrl: set === undefined || set === "" ? githubApiUrl : set, token });
+  return new GitHubClient(httpDeps(invocation), { apiUrl: set === undefined || set === "" ? githubApiUrl : set, token, ...(signal !== undefined && { signal }) });
 }

@@ -21,22 +21,23 @@
 #   platform-tests  Platform tests' binary job on the draft's own Windows and
 #                   macOS files (platform-tests.yml through workflow_call);
 #   publish         the draft published, only once all of the above passed;
-#   npm             the nine packages staged with `npm stage publish`, platform
-#                   packages first and the launcher last, through trusted
-#                   publishing (no npm token; provenance made by npm), in the
-#                   environment `npm`, which only `v*` tags may deploy to. A
-#                   maintainer approves them on npmjs.com with two-factor
-#                   authentication.
-# A failed job is re-run from the run's page ("Re-run failed jobs"); a step
-# that already went through refuses to go twice (the tag's release exists, a
-# staged version can't be staged again).
+#   npm             the nine packages published, platform packages first and
+#                   the launcher last, through trusted publishing (no npm
+#                   token; provenance made by npm), in the environment `npm`,
+#                   which only `v*` tags may deploy to. Each package's trusted
+#                   publisher allows `npm publish`, so pushing the tag is the
+#                   release's one go-ahead.
+# A failed job is re-run from the run's page ("Re-run failed jobs"); a draft
+# or a publish that already went through refuses to go twice (the tag's
+# release exists), and the npm job goes on after the packages npm holds.
 #
 # Sources: GitHub Docs, "Using artifact attestations to establish provenance
 # for builds", and actions/attest's README at v4.2.2 (its permissions,
 # subject-checksums); npm Docs, "Trusted publishing" (npm 11.5.1+, Node
-# 22.14.0+, GitHub-hosted runners only, `repository.url` matching exactly)
-# and "Staged publishing" (npm 11.15.0+); "Filter pattern cheat sheet" for
-# the tags; all read 2026-12-13. Node 24.24.0 bundles npm 11.21.3
+# 22.14.0+, GitHub-hosted runners only, `repository.url` matching exactly;
+# "Allowed actions": a trusted publisher publishes directly only where it
+# allows `npm publish`, read 2026-12-23); "Filter pattern cheat sheet" for
+# the tags; the rest read 2026-12-13. Node 24.24.0 bundles npm 11.21.3
 # (nodejs.org/dist/index.json, read 2026-12-13). Actions are pinned by
 # commit; the comment names the release.
 name: Release
@@ -201,7 +202,7 @@ jobs:
         with:
           bun-version: 1.4.3
 
-      # Trusted publishing and `npm stage publish` need npm 11.15.0 or later, which Node 24.24.0 bundles (11.21.3).
+      # Trusted publishing needs npm 11.5.1 or later; Node 24.24.0 bundles 11.21.3.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.24.0
@@ -213,5 +214,5 @@ jobs:
           name: release
           path: ${{ runner.temp }}/release
 
-      - name: Stage the nine npm packages
+      - name: Publish the nine npm packages
         run: bun run release --workflow npm --out "$RUNNER_TEMP/release"

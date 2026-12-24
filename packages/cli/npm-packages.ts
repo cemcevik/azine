@@ -285,21 +285,47 @@ function distTag(version: string): string {
  * Publishes each tarball as packed, in order (platform packages first, the
  * launcher last, so the launcher never names a package that isn't there),
  * or with `dryRun` only reports what npm would publish. A real publish is
- * refused below 0.1.0 except to a registry on this machine. `stage` stages
- * each one instead (`npm stage publish`, npm 11.15.0 or later), to wait for
- * a maintainer's approval with two-factor authentication: the release
- * workflow's npm job, whose trusted publishers allow staging alone (npm
- * docs, "Staged publishing" and "Trusted publishing", read 2026-12-13).
+ * refused below 0.1.0 except to a registry on this machine. A package the
+ * registry already holds at `version` with the same bytes is passed over,
+ * so a publish that stopped halfway goes on when it is run again; one it
+ * holds with other bytes stops the publish, as npm versions can't be
+ * reused. `report` gets a line per package.
  */
-export async function publishNpmPackages(packages: readonly NpmPackage[], version: string, registry: NpmRegistry | undefined, dryRun: boolean, how: "publish" | "stage" = "publish"): Promise<void> {
+export async function publishNpmPackages(packages: readonly NpmPackage[], version: string, registry: NpmRegistry | undefined, dryRun: boolean, report: (line: string) => void = () => {}): Promise<void> {
   const refusal = dryRun ? null : publishRefusal(version, registry);
 
   if (refusal !== null) throw new Error(refusal);
 
   const where = registry === undefined ? [] : ["--registry", registry.url, "--userconfig", registry.userconfig];
-  const command = how === "stage" ? ["stage", "publish"] : ["publish"];
 
   for (const each of packages) {
-    await npm([...command, each.tarball, "--access", "public", "--tag", distTag(version), "--ignore-scripts", ...where, ...(dryRun ? ["--dry-run"] : [])], each.folder);
+    const held = dryRun ? null : await publishedIntegrity(each, version, where);
+
+    if (held !== null) {
+      if (held !== (await integrityOf(each.tarball))) throw new Error(`${each.name}@${version} is on npm already, with other contents than ${each.tarball}`);
+
+      report(`${each.name}@${version} is on npm already`);
+      continue;
+    }
+
+    await npm(["publish", each.tarball, "--access", "public", "--tag", distTag(version), "--ignore-scripts", ...where, ...(dryRun ? ["--dry-run"] : [])], each.folder);
+    report(`${dryRun ? "would publish" : "published"} ${each.name}@${version}`);
   }
+}
+
+/** The integrity (`sha512-<base64>`) the registry gives for a package at `version`, or null when it holds no such version. */
+async function publishedIntegrity(each: NpmPackage, version: string, where: string[]): Promise<string | null> {
+  // npm answers a package or a version it doesn't hold with the error code E404 (npm 10.9.9, observed 2026-12-23); an empty answer is read the same.
+  const shown = await npm(["view", `${each.name}@${version}`, "dist.integrity", "--prefer-online", ...where], each.folder).catch((error: Error) => {
+    if (/\bE404\b/.test(error.message)) return "";
+
+    throw error;
+  });
+
+  return shown.trim() === "" ? null : shown.trim();
+}
+
+/** A tarball's integrity as npm's registry writes it. */
+async function integrityOf(tarball: string): Promise<string> {
+  return `sha512-${new Bun.CryptoHasher("sha512").update(await Bun.file(tarball).arrayBuffer()).digest("base64")}`;
 }

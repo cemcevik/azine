@@ -147,7 +147,7 @@ export async function writeEnvChange(arm: ArmClient, deps: ApplyDeps, cloud: Clo
 
   const target = targetOfApp(app);
 
-  await target.env.write(arm, app.id, change.body);
+  await target.env.write(arm, deps, app, change.body);
 
   if (!change.templateChanged) return { ...summary, applied: "restart", revision: await target.env.restart(arm, deps, cloud, app) };
 

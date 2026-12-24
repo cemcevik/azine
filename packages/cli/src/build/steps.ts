@@ -24,6 +24,7 @@
 // are the names Railpack's frontend gives BuildKit's vertices
 // (`#19 npm install`): such a vertex is a sub-step labelled by its step.
 import { tailLines } from "./local.ts";
+import { fetchFailure } from "./railpack-tool.ts";
 import { prepareMarkers } from "./task.ts";
 
 import type { Logger } from "@azine/engine";
@@ -37,11 +38,11 @@ export const queuedStep = "queued";
 export const recipeStep = "recipe";
 const pushStep = "push";
 
-/** How the `prepare` step failed, by the line its script printed (task.ts), with the line people read. */
-export type PrepareFailure = { kind: "download" | "checksum" | "prepare"; line: string };
+/** How the `prepare` step failed, by the line its script printed (task.ts), with the line people read; `fetch` is Railpack failing to download its own tools (`fetchFailure`). */
+export type PrepareFailure = { kind: "download" | "checksum" | "fetch" | "prepare"; line: string };
 
 /** What `railpack prepare` printed, as far as the sub-steps need it. */
-type Recipe = { section: string | null; packages: string[]; manager: string | null; detected: string | null; step: string | null; commands: Map<string, string>; error: string | null; failure: PrepareFailure | null };
+type Recipe = { section: string | null; packages: string[]; manager: string | null; detected: string | null; step: string | null; commands: Map<string, string>; error: string | null; printed: string[]; failure: PrepareFailure | null };
 
 /** Lines of a failed step's excerpt shown under it. */
 const excerptLines = 10;
@@ -104,7 +105,13 @@ function readRecipe(recipe: Recipe, text: string): void {
 
   if (download !== null) recipe.failure = { kind: "download", line: download };
   else if (checksum !== null) recipe.failure = { kind: "checksum", line: checksum };
-  else if (line.startsWith(prepareMarkers.prepareFailed)) recipe.failure = { kind: "prepare", line: recipe.error ?? "Railpack could not make a plan" };
+  else if (line.startsWith(prepareMarkers.prepareFailed)) {
+    const unfetched = fetchFailure(recipe.printed.join("\n"));
+
+    recipe.failure = unfetched === null ? { kind: "prepare", line: recipe.error ?? "Railpack could not make a plan" } : { kind: "fetch", line: unfetched };
+  }
+
+  recipe.printed.push(line);
 
   const error = /^✖ (?<error>.+)$/.exec(line)?.groups?.error;
 
@@ -187,7 +194,7 @@ export class BuildSteps {
 
     // A Railpack App's `prepare` step makes the recipe; the `build` step starting ends it.
     if (executing === "prepare") {
-      this.#recipe = { section: null, packages: [], manager: null, detected: null, step: null, commands: new Map(), error: null, failure: null };
+      this.#recipe = { section: null, packages: [], manager: null, detected: null, step: null, commands: new Map(), error: null, printed: [], failure: null };
       this.set(recipeStep, "recipe", "", "running");
 
       return;

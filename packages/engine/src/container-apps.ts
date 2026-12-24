@@ -329,20 +329,58 @@ async function sendContainerApp(arm: ArmClient, deps: Pick<EngineDeps, "clock">,
   // A new App only: the record says when the keys were written, so it is made right before the PUT that writes them.
   const env = current === null && spec.env !== undefined && spec.env.keys.length > 0 ? await envWrite(spec.env.keys, { at: new Date(deps.clock.now()).toISOString(), by: spec.env.by }) : null;
 
-  await putWholeApp(arm, item.id, containerAppBody(current, secrets, item, spec, env));
+  await putWholeApp(arm, deps, item, containerAppBody(current, secrets, item, spec, env));
 }
 
 /**
  * Sends the whole Container App in one PUT. One that ends in provisioning
  * state Failed, as one whose new revision can't start does, is left to the
- * health wait, which reads the revision and says why.
+ * health wait, which reads the revision and says why. One Azure is still
+ * working on stops once the Environment turns out suspended.
  */
-async function putWholeApp(arm: ArmClient, id: string, body: Json): Promise<void> {
-  await arm.put(id, containerAppApiVersion, body, containerApp).catch((error: Error) => {
+async function putWholeApp(arm: ArmClient, deps: Pick<EngineDeps, "clock">, app: Pick<PlanItem, "id" | "name">, body: Json): Promise<void> {
+  await arm.put(app.id, containerAppApiVersion, body, containerApp, suspensionCheck(arm, deps, app)).catch((error: Error) => {
     const refused = error instanceof AzineError ? azureCodeOf.safeParse(error.details) : null;
 
     if (refused?.success !== true || !/^provisioningfailed$/i.test(refused.data.azureCode)) throw error;
   });
+}
+
+/** How long a write or a health wait goes on before azine asks whether Azure suspended the Environment, and how often it asks after that. */
+const suspensionAfterMs = 2 * 60_000;
+const suspensionEveryMs = 60_000;
+
+/**
+ * A check for a wait on the Container App `app`, called between its reads:
+ * once the wait has gone on for `suspensionAfterMs`, and every
+ * `suspensionEveryMs` after, it lists the App's revisions, and throws when
+ * Azure refuses the list because it suspended the Environment. Azure
+ * suspended one for about 15 minutes, "due to unknown reasons": the list
+ * was refused with `ManagedClusterSuspended` while the Environment itself
+ * read Succeeded, so nothing else azine reads shows it (observed
+ * 2026-12-14). Any other refusal says nothing about that, as a new App's
+ * list may not be there yet: the wait goes on, and its own end says why.
+ */
+function suspensionCheck(arm: ArmClient, deps: Pick<EngineDeps, "clock">, app: Pick<PlanItem, "id" | "name">): () => Promise<void> {
+  let next = deps.clock.now() + suspensionAfterMs;
+
+  return async () => {
+    if (deps.clock.now() < next) return;
+
+    await arm.list(`${app.id}/revisions`, containerAppApiVersion, z.unknown()).catch((error: Error) => {
+      if (!(error instanceof AzineError)) throw error;
+
+      if (azureCodeOf.safeParse(error.details).data?.azureCode !== "ManagedClusterSuspended") return;
+
+      throw new AzineError("AZURE_OPERATION_FAILED", `Azure has suspended the Environment ${app.name} runs in: Azure says "${error.message}"`, {
+        hint: "wait a few minutes for Azure to resume it, then run the command again",
+        retryable: true,
+        ...(error.details !== undefined && { details: error.details }),
+      });
+    });
+
+    next = deps.clock.now() + suspensionEveryMs;
+  };
 }
 
 /**
@@ -358,7 +396,8 @@ async function deleteContainerApp(arm: ArmClient, id: string): Promise<void> {
  * and the one Azure routes to (the App's latest ready revision); returns
  * it and the App's FQDN. A revision that fails, or isn't all three in
  * time, is REVISION_UNHEALTHY: azine deactivates nothing, so the revision
- * before it keeps serving.
+ * before it keeps serving. An Environment Azure suspended ends the wait
+ * sooner (`suspensionCheck`).
  */
 async function waitHealthy(
   arm: ArmClient,
@@ -372,6 +411,7 @@ async function waitHealthy(
   let why = "never became healthy (no revision yet)";
   // Azure's own words on why, as the latest revision last gave them.
   let said: Said = {};
+  const checkSuspended = suspensionCheck(arm, deps, item);
 
   for (;;) {
     const app = await arm.get(item.id, containerAppApiVersion, containerApp);
@@ -410,6 +450,7 @@ async function waitHealthy(
 
     if (deps.clock.now() >= deadline) throw unhealthy(cloud, item, latest, why, { ...run, port }, said);
 
+    await checkSuspended();
     await deps.clock.sleep(pollMs);
   }
 }
@@ -689,7 +730,7 @@ async function writeSizing(arm: ArmClient, deps: Pick<EngineDeps, "clock">, clou
 
   if (found.tags !== undefined && found.tags !== null) body.tags = await withSettingsFingerprint(found.tags, "container-app", settings);
 
-  await putWholeApp(arm, app.id, body);
+  await putWholeApp(arm, deps, app, body);
 
   const { revision: served } = await waitHealthy(arm, deps, cloud, { id: app.id, name: app.name }, { firstDeploy: false, app: app.app });
 

@@ -1292,7 +1292,7 @@ export const functionsTarget: Target = {
     store: "app-settings",
     read: readFunctionAppEnv,
     // The whole set in one PUT, which replaces every setting (Learn, "Web Apps - Update Application Settings", read 2026-11-20).
-    write: (arm, id, sent) => arm.put(`${id}/config/appsettings`, apiVersions.web, sent, z.unknown()).then(() => undefined),
+    write: (arm, _deps, app, sent) => arm.put(`${app.id}/config/appsettings`, apiVersions.web, sent, z.unknown()).then(() => undefined),
     restart: settingsServed,
   },
   login: {

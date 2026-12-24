@@ -7,7 +7,7 @@ import { z } from "zod";
 
 import { bundledEntry } from "./bundle-entry.ts";
 import { platformOf } from "./host-platform.ts";
-import { railpackBinary } from "./railpack-tool.ts";
+import { fetchFailure, railpackBinary } from "./railpack-tool.ts";
 import { firstLine, runCommand } from "./run.ts";
 
 import type { FolderFiles, FunctionsEntry, HonoEntry } from "@azine/engine";
@@ -342,7 +342,8 @@ export async function detectBuild(folder: string, host: BuildHost, location: "lo
  * `flagsOf` gives (told where the config file goes, which Railpack reads
  * relative to the folder it prepares): the plan, and how to remove it.
  * Railpack is azine's own (`railpackBinary`, downloaded when this machine
- * doesn't keep it yet). DETECT_NONE when it finds nothing to build.
+ * doesn't keep it yet). DETECT_NONE when it finds nothing to build,
+ * BUILD_FAILED when it couldn't download its own tools.
  */
 async function railpackPrepare(context: string, host: BuildHost, flagsOf: (configFile: string) => string[], serverConfig: string | null = null): Promise<{ planFile: string; dispose(): Promise<void> }> {
   const scratch = await mkdtemp(join(tmpdir(), "azine-railpack-"));
@@ -363,6 +364,10 @@ async function railpackPrepare(context: string, host: BuildHost, flagsOf: (confi
 
     if (prepared.exitCode !== 0 || !info.success || !info.data.success) {
       const reason = info.success ? info.data.logs?.find((log) => log.Level === "error")?.Msg : undefined;
+      // With `--info-out`, the `✖` line and what follows it are in the info file alone (observed 2026-12-23).
+      const unfetched = fetchFailure(reason === undefined ? prepared.stderr : `✖ ${reason}`);
+
+      if (unfetched !== null) throw new AzineError("BUILD_FAILED", `Railpack couldn't download the tools it plans the build with: ${unfetched}`, { hint: "check this machine's network, then run azine deploy again", retryable: true });
 
       throw notReadied(`${nothingToBuild}: ${firstLine(reason ?? prepared.stderr)}`);
     }

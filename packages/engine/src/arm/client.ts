@@ -64,6 +64,9 @@ export const armWriteOnlyCodes = ["REGION_NOT_ALLOWED", "QUOTA_EXCEEDED", "RESOU
 
 export type ArmWriteOnlyCode = (typeof armWriteOnlyCodes)[number];
 
+/** What a caller checks between the polls of its own operation, such as whether Azure can still finish it: throwing ends the wait. */
+type WhileWaiting = () => Promise<void>;
+
 /** How a long-running operation a response may have started ended. */
 type OperationOutcome =
   | { kind: "none" }
@@ -260,9 +263,13 @@ export class ArmClient {
     return items;
   }
 
-  /** Creates or updates the resource at `path` and waits until ARM has finished; returns it as it then is. */
-  put<T>(path: string, apiVersion: string, body: Json, schema: z.ZodType<T>): Promise<T> {
-    return this.#write("PUT", path, apiVersion, body, schema);
+  /**
+   * Creates or updates the resource at `path` and waits until ARM has
+   * finished; returns it as it then is. `whileWaiting` runs between the
+   * polls of an operation still going; what it throws ends the wait.
+   */
+  put<T>(path: string, apiVersion: string, body: Json, schema: z.ZodType<T>, whileWaiting?: WhileWaiting): Promise<T> {
+    return this.#write("PUT", path, apiVersion, body, schema, whileWaiting);
   }
 
   /** Changes part of the resource at `path` (such as its tags) and waits until ARM has finished; returns it as it then is. */
@@ -302,14 +309,14 @@ export class ArmClient {
     return "accepted";
   }
 
-  async #write<T>(method: "PUT" | "PATCH", path: string, apiVersion: string, body: Json, schema: z.ZodType<T>): Promise<T> {
+  async #write<T>(method: "PUT" | "PATCH", path: string, apiVersion: string, body: Json, schema: z.ZodType<T>, whileWaiting?: WhileWaiting): Promise<T> {
     const url = this.#url(path, apiVersion);
-    const change = await this.#change(method, path, url, body);
+    const change = await this.#change(method, path, url, body, whileWaiting);
 
     const state = provisioningState(change.response);
 
     if (change.polled || (state !== undefined && !terminalStates.has(state))) {
-      return this.#getSettled(method, path, url, schema, change.deadline);
+      return this.#getSettled(method, path, url, schema, change.deadline, whileWaiting);
     }
 
     return settled(method, path, change.response, schema);
@@ -342,6 +349,7 @@ export class ArmClient {
     path: string,
     url: string,
     body?: Json,
+    whileWaiting?: WhileWaiting,
   ): Promise<{ response: ArmResponse; polled: boolean; deadline: number }> {
     for (let attempt = 1; ; attempt += 1) {
       const deadline = this.#deps.clock.now() + this.#operationTimeoutMs;
@@ -351,7 +359,7 @@ export class ArmClient {
 
       if (!ok(response)) throw refusal(method, path, response);
 
-      const outcome = await this.#awaitOperation(method, path, response, deadline);
+      const outcome = await this.#awaitOperation(method, path, response, deadline, whileWaiting);
 
       if (outcome.kind === "none" || outcome.kind === "done") return { response, polled: outcome.kind === "done", deadline };
 
@@ -368,9 +376,9 @@ export class ArmClient {
   /**
    * Waits as long as the last poll's Retry-After asks, else the poll
    * interval, but never past the deadline; throws instead once the
-   * operation has run past it.
+   * operation has run past it. `whileWaiting` runs after the wait.
    */
-  async #waitToPoll(method: Method, path: string, response: ArmResponse, deadline: number, operationUrl: string): Promise<void> {
+  async #waitToPoll(method: Method, path: string, response: ArmResponse, deadline: number, operationUrl: string, whileWaiting?: WhileWaiting): Promise<void> {
     const now = this.#deps.clock.now();
 
     if (now >= deadline) {
@@ -382,10 +390,11 @@ export class ArmClient {
     }
 
     await this.#deps.clock.sleep(Math.min(retryAfter(response.headers, now) ?? this.#pollIntervalMs, deadline - now));
+    await whileWaiting?.();
   }
 
   /** Polls the long-running operation a response started, if it started one. A failed or cancelled operation throws. */
-  async #awaitOperation(method: Method, path: string, started: ArmResponse, deadline: number): Promise<OperationOutcome> {
+  async #awaitOperation(method: Method, path: string, started: ArmResponse, deadline: number, whileWaiting?: WhileWaiting): Promise<OperationOutcome> {
     const asyncOperation = started.headers.get("azure-asyncoperation");
     const location = started.headers.get("location");
 
@@ -396,7 +405,7 @@ export class ArmClient {
       let response = started;
 
       while (true) {
-        await this.#waitToPoll(method, path, response, deadline, asyncOperation);
+        await this.#waitToPoll(method, path, response, deadline, asyncOperation, whileWaiting);
         response = await this.#send("GET", this.#armUrl(asyncOperation), { resource: path });
 
         if (!ok(response)) throw refusal(method, path, response);
@@ -426,7 +435,7 @@ export class ArmClient {
     let response = started;
 
     while (response.status === 202) {
-      await this.#waitToPoll(method, path, response, deadline, location);
+      await this.#waitToPoll(method, path, response, deadline, location, whileWaiting);
       response = await this.#send("GET", this.#armUrl(location), { retryBusy: false, locationPoll: true, resource: path });
     }
 
@@ -443,7 +452,7 @@ export class ArmClient {
   }
 
   /** GETs the resource until its provisioningState is terminal; a failed one throws. */
-  async #getSettled<T>(method: "PUT" | "PATCH", path: string, url: string, schema: z.ZodType<T>, deadline: number): Promise<T> {
+  async #getSettled<T>(method: "PUT" | "PATCH", path: string, url: string, schema: z.ZodType<T>, deadline: number, whileWaiting?: WhileWaiting): Promise<T> {
     while (true) {
       const response = await this.#send("GET", url, { resource: path });
 
@@ -452,7 +461,7 @@ export class ArmClient {
       const state = provisioningState(response);
 
       if (state === undefined || terminalStates.has(state)) return settled(method, path, response, schema);
-      await this.#waitToPoll(method, path, response, deadline, url);
+      await this.#waitToPoll(method, path, response, deadline, url, whileWaiting);
     }
   }
 

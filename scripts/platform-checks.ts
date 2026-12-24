@@ -40,6 +40,14 @@ export const platformCommands = [
 export const platformLabel = "run-platform-tests";
 
 /**
+ * The label of a release's own pull request to `main`, whose Windows and
+ * macOS checks run once, on the release's draft, before anything is
+ * published (the release workflow, release.yml); only people with write
+ * access can add one. `platformLabel` beside it runs them here all the same.
+ */
+export const draftLabel = "platform-tests-on-draft";
+
+/**
  * What the binaries and the tests are built from: a pull request that
  * changes none of these runs no Windows or macOS job (as Vercel CLI's
  * validate-binary.yml filters its paths, read 2026-12-06). A folder ends
@@ -68,8 +76,8 @@ export function buildsTheBinary(path: string): boolean {
 
 /** What started the run, as the plan job reads it from the event. */
 export type PlanInput =
-  /** A pull request to `main`: whether it has the label, and the files it changes. */
-  | { event: "pull_request"; labelled: boolean; changed: string[] }
+  /** A pull request to `main`: whether it has `platformLabel`, whether `draftLabel`, and the files it changes. */
+  | { event: "pull_request"; labelled: boolean; onDraft: boolean; changed: string[] }
   /**
    * `gh workflow run platform-tests.yml`: the targets (`all`, `none` for the
    * Linux jobs alone, or a comma list), whether the tests job runs, and a
@@ -104,6 +112,8 @@ function planFor(input: PlanInput): Plan {
     const touched = input.changed.filter(buildsTheBinary);
 
     if (touched.length === 0) return none(`nothing the binaries are built from changed (${input.changed.length} files), so no Windows or macOS job runs`);
+
+    if (!input.labelled && input.onDraft) return none(`the label ${draftLabel}: the release workflow runs the Windows and macOS checks on the release's draft, before it is published`);
 
     if (!input.labelled) return { ...none(""), refused: `this pull request changes what the binaries are built from (${touched.slice(0, 3).join(", ")}${touched.length > 3 ? ", …" : ""}); add the label ${platformLabel} to run Platform tests on Windows and macOS` };
 

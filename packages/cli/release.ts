@@ -39,9 +39,9 @@
 //               own runner;
 //   draft       the GitHub release as a draft, from --out's files;
 //   publish     the draft published, once Platform tests passed on it;
-//   npm         the nine packages staged (`npm stage publish`) through
-//               trusted publishing, platform packages first, the launcher
-//               last, for a maintainer to approve on npmjs.com.
+//   npm         the nine packages published through trusted publishing,
+//               platform packages first, the launcher last; run again, it
+//               goes on after the ones npm already holds.
 //
 // `--build-only` is Platform tests' build job: the eight binaries and
 // SHA256SUMS from the checkout into <folder>, nothing run, packed or pushed.
@@ -340,9 +340,9 @@ async function runWorkflowStep(step: WorkflowStep): Promise<void> {
 
   const packages = await packedNpmPackages(version, join(out, "npm"));
 
-  await publishNpmPackages(packages, version, undefined, false, "stage").catch((error: Error) => fail(`${error.message}\nnpm versions can't be reused: re-run the npm job to stage the packages left, or release the next patch version`));
+  await publishNpmPackages(packages, version, undefined, false, (line) => console.log(`release: ${line}`)).catch((error: Error) => fail(`${error.message}\nEach of the nine packages' trusted publishers on npmjs.com must allow npm publish (Allowed actions). Once the cause is fixed, re-run the npm job: it goes on after the packages npm already holds. A package published wrong is fixed by the next patch version, as npm versions can't be reused`));
 
-  console.log(`release: ${packages.length} npm packages staged at ${version} with provenance; approve them on npmjs.com, platform packages first, the launcher last`);
+  console.log(`release: ${packages.length} npm packages are on npm at ${version}`);
 }
 
 /**
