@@ -3,10 +3,10 @@ import { join, posix, win32 } from "node:path";
 
 import { z } from "zod";
 
-import { AzineError } from "@azine/engine";
+import { AzineError, conventionsProblem, machineConventionsSchema, projectTagsSchema } from "@azine/engine";
 
 import { writeAtomically } from "./files.ts";
-import type { Json } from "@azine/engine";
+import type { Json, NamingConventions, ProjectTags } from "@azine/engine";
 
 // What azine remembers on this machine, in ~/.azine/machine.json
 // (never in azine.json): per login account, per folder not linked yet, and
@@ -25,6 +25,8 @@ const fields = {
   lastUsed: z.record(z.string(), lastUsedEntry).optional(),
   /** The Project ID minted for a folder before its azine.json exists, by the folder's path. */
   unlinkedProjects: z.record(z.string(), z.string()).optional(),
+  /** The same for a folder that is to become a copy of a Template, until the copy has its azine.local.json. */
+  unlinkedCopies: z.record(z.string(), z.string()).optional(),
   /** The login picked with azine login: used outside a Project, before azd and az. */
   inUse: loginRef.optional(),
   /** az or azd signed out of azine: no longer reused, their own sign-ins untouched. */
@@ -41,6 +43,10 @@ const fields = {
   noTasks: z.record(z.string(), z.object({ quotaId: z.string().nullable(), seen: z.enum(["offer", "refused"]) })).optional(),
   /** The GitHub login sources a person said yes to azine using, at a terminal: `gh`'s, and `env`'s (GH_TOKEN or GITHUB_TOKEN). */
   githubConsent: z.object({ gh: z.literal(true).optional(), env: z.literal(true).optional() }).optional(),
+  /** The value last given on this machine for each tag, by the tag's name and in azine.json's shape: one for production and Previews, or one for each. A new Project's questions offer them. */
+  tags: projectTagsSchema.optional(),
+  /** The naming conventions a new Project starts with where they differ from azine's own (`azine defaults`), in azine.json's shape. */
+  names: machineConventionsSchema.optional(),
   /** This machine's telemetry setting, from `azine telemetry off|on`: false sends nothing from it. */
   telemetry: z.boolean().optional(),
   /** The telemetry notice was shown on this machine: a flag, never an ID. */
@@ -192,23 +198,46 @@ export async function lastSubscription(config: string, account: string): Promise
   return (await lastUsed(config, account)).subscription;
 }
 
+/** Where the Project IDs minted for folders are kept: a copy's apart, as the folder's own may be of a Project that is deployed. */
+const mintedIn = (copy: boolean) => (copy ? "unlinkedCopies" : "unlinkedProjects");
+
+/** The Project ID minted for a folder that isn't deployed from here yet, or for the `copy` it is to become; undefined before the first. */
+export async function mintedProjectId(config: string, folder: string, copy: boolean): Promise<string | undefined> {
+  return (await readState(config))[mintedIn(copy)]?.[folder];
+}
+
 /**
- * The Project ID for a folder with no azine.json: the one minted for it
- * before, else a new one, kept so the Plan an agent confirms and the Plan
- * the `--yes` run applies name the same resources.
+ * The Project ID for a folder with no azine.json, or for a `copy`: what a
+ * Template's folder without its azine.local.json is to become, also one
+ * whose azine.json lists no App yet. It is the one minted for it before, else a new one, kept so the Plan
+ * an agent confirms and the Plan the `--yes` run applies name the same
+ * resources. The original may have been deployed from this very folder,
+ * which then lost its azine.local.json: a copy never gets the ID minted for
+ * the original.
  */
-export async function unlinkedProjectId(config: string, folder: string): Promise<string> {
-  const minted = (await readState(config)).unlinkedProjects?.[folder];
+export async function unlinkedProjectId(config: string, folder: string, copy: boolean): Promise<string> {
+  const minted = await mintedProjectId(config, folder, copy);
 
   if (minted !== undefined) return minted;
 
   const projectId = crypto.randomUUID();
 
   await updateState(config, (state) => {
-    state.unlinkedProjects = { ...state.unlinkedProjects, [folder]: projectId };
+    state[mintedIn(copy)] = { ...state[mintedIn(copy)], [folder]: projectId };
   });
 
   return projectId;
+}
+
+/** A copy has its azine.local.json, which holds its Project ID from now on: should the file go missing, the folder's next copy is another Project. */
+export async function forgetMintedCopy(config: string, projectId: string): Promise<void> {
+  const held = Object.entries((await readState(config)).unlinkedCopies ?? {});
+
+  if (!held.some(([, id]) => id === projectId)) return;
+
+  await updateState(config, (state) => {
+    state.unlinkedCopies = Object.fromEntries(Object.entries(state.unlinkedCopies ?? {}).filter(([, id]) => id !== projectId));
+  });
 }
 
 /** Where a build happens: on this machine's Docker, or in Azure. */
@@ -243,6 +272,60 @@ export async function rememberNoTasks(config: string, subscription: string, entr
     const known = Object.entries(state.noTasks ?? {}).filter(([id]) => id !== subscription.toLowerCase());
 
     state.noTasks = Object.fromEntries(entry === null ? known : [...known, [subscription.toLowerCase(), entry]]);
+  });
+}
+
+/** Remembers these tags' values, each in place of the one remembered under its name, whatever the case. */
+export async function rememberTags(config: string, given: ProjectTags): Promise<void> {
+  if (Object.keys(given).length === 0) return;
+
+  await updateState(config, (state) => {
+    const added = new Map(Object.entries(given).map((entry) => [entry[0].toLowerCase(), entry]));
+
+    // One remembered already keeps its place in the list.
+    const kept = Object.entries(state.tags ?? {}).map((entry) => {
+      const now = added.get(entry[0].toLowerCase());
+
+      added.delete(entry[0].toLowerCase());
+
+      return now ?? entry;
+    });
+
+    state.tags = Object.fromEntries([...kept, ...added.values()]);
+  });
+}
+
+/** Forgets the value remembered for a tag, whatever the name's case. */
+export async function forgetTag(config: string, name: string): Promise<void> {
+  await updateState(config, (state) => {
+    const kept = Object.entries(state.tags ?? {}).filter(([tag]) => tag.toLowerCase() !== name.toLowerCase());
+
+    if (kept.length === 0) delete state.tags;
+    else state.tags = Object.fromEntries(kept);
+  });
+}
+
+/**
+ * This machine's naming conventions, which a new Project takes. Two that
+ * would give one name to two resources, as only an edit of the file leaves
+ * them, are INVALID_ARGUMENTS.
+ */
+export async function machineConventions(config: string): Promise<NamingConventions> {
+  const names = (await readState(config)).names ?? {};
+  const found = conventionsProblem(names);
+
+  if (found !== null) throw new AzineError("INVALID_ARGUMENTS", `This machine's naming conventions can't be used together: ${found.problem}`, { hint: `run azine defaults reset ${found.kind}, then the same command again` });
+
+  return names;
+}
+
+/** Changes this machine's naming conventions: `change` gets those it has and gives those it keeps from now on, or throws, which changes nothing. */
+export async function changeConventions(config: string, change: (names: NamingConventions) => NamingConventions): Promise<void> {
+  await updateState(config, (state) => {
+    const names = change(state.names ?? {});
+
+    if (Object.keys(names).length === 0) delete state.names;
+    else state.names = names;
   });
 }
 

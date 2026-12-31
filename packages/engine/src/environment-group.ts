@@ -13,8 +13,16 @@
 
 import { z } from "zod";
 
+import { apiVersions } from "./api-versions.ts";
+import { managedEnvironment } from "./arm/resources.ts";
 import { AzineError } from "./errors.ts";
 import { environmentIdParts, regionKey, shortHash } from "./names.ts";
+import { policyDenied, tagRequired } from "./policy-refusal.ts";
+import { missingTags, tagsForGroup } from "./required-tags.ts";
+
+import type { ArmClient } from "./arm/client.ts";
+import type { ErrorDetails } from "./errors.ts";
+import type { PlanItem } from "./plan.ts";
 
 /** The longest name a resource group can have, past which Azure cuts its default name. */
 const maxGroupName = 90;
@@ -39,6 +47,39 @@ export async function infrastructureGroup(id: string, region: string): Promise<I
   if (byDefault.length <= maxGroupName) return { name: byDefault, custom: false };
 
   return { name: `ME_${parts.name}_${await shortHash(id.toLowerCase(), 8)}`, custom: true };
+}
+
+/** The code Azure leaves on an Environment whose resource group a policy refused. */
+const refusedByPolicy = "RequestDisallowedByPolicy";
+
+/**
+ * An Environment that ended Failed as a policy refused the resource group
+ * Azure makes for it. Azure takes the Environment's PUT, copies its tags to
+ * that group, and then names neither the tag nor the policy (observed
+ * 2026-12-27), so the organisation's rules are asked for that group:
+ * TAG_REQUIRED with the tags the Environment lacks, else POLICY_DENIED
+ * naming the group. Any other error as it is.
+ */
+export async function inGroupRefusedWords(arm: ArmClient, environment: Pick<PlanItem, "id" | "name" | "tags">, region: string, error: Error): Promise<Error> {
+  if (!(error instanceof AzineError) || error.retryable || !["AZURE_OPERATION_FAILED", "POLICY_DENIED"].includes(error.code)) return error;
+
+  // A PUT refused outright says why itself.
+  if (z.object({ status: z.number().min(400) }).safeParse(error.details).success) return error;
+
+  const found = await arm.get(environment.id, apiVersions.environment, managedEnvironment);
+
+  if (found?.properties?.provisioningState?.toLowerCase() !== "failed" || found.properties.deploymentErrors?.includes(refusedByPolicy) !== true) return error;
+
+  const [, subscription = ""] = /^\/subscriptions\/([^/]+)\//i.exec(environment.id) ?? [];
+  const group = found.properties.infrastructureResourceGroup ?? (await infrastructureGroup(environment.id, region)).name;
+  const details: ErrorDetails = { ...error.details, azureCode: refusedByPolicy };
+  const lacking = missingTags(await tagsForGroup(arm, subscription, group), environment.tags ?? {}, "production");
+
+  if (lacking.length > 0) return tagRequired(environment.id, lacking, details);
+
+  const message = `Azure couldn't make the Environment ${environment.name}: a policy refused ${group}, the resource group Azure makes for its parts, and Azure doesn't say which policy`;
+
+  return policyDenied(`/subscriptions/${subscription}/resourceGroups/${group}`, [], message, details, error);
 }
 
 /** Azure's refusal of the Environment because its resource group's name is taken, in azine's words; any other error as it is. */

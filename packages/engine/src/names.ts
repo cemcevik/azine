@@ -15,7 +15,7 @@ export type NameRules = {
 };
 
 /** A Container App's or an Environment's name, as Azure checks it: lowercase letters, digits and single hyphens, starting with a letter and ending with a letter or digit. */
-const lowercaseNamePattern = "^[a-z](?!.*--)[a-z0-9-]*[a-z0-9]$";
+export const lowercaseNamePattern = "^[a-z](?!.*--)[a-z0-9-]*[a-z0-9]$";
 
 /** The rules for each choice whose new resource the user names. */
 export const nameRules: Record<Exclude<ChoiceName, "subscription">, NameRules> = {
@@ -121,17 +121,6 @@ export function checkEnvironmentSubscription(environment: string, subscription: 
   });
 }
 
-/**
- * The registry azine names for a Project that gets one without the registry
- * question (a Functions-only Project whose workspace Function App builds in
- * Azure): `azine` and the first 16 hex digits of its Project ID, which is
- * random, so the name is the Project's alone among Azure's registry names,
- * and the same on every deploy.
- */
-export function projectRegistryName(projectId: string): string {
-  return `azine${projectId.replaceAll("-", "").toLowerCase().slice(0, 16)}`;
-}
-
 /** A registry's name, from its name or its resource ID. */
 export function registryName(value: string): string {
   return registryIdParts(value)?.name ?? nameOf(value);
@@ -231,9 +220,4 @@ const projectHashLength = 8;
 /** A Project hash, as computed names carry it: the first 8 hex digits of the SHA-256 of `text` (the Project ID, or the Project ID and an App's name). */
 export function projectHash(text: string): Promise<string> {
   return shortHash(text, projectHashLength);
-}
-
-/** An App's own resource's name when something else holds `<app>` in the group (a Container App, a Job): `<app>-<hash8>` of the Project ID, the App part cut so the whole keeps to `maxAppName`. */
-export async function takenAppName(app: string, projectId: string): Promise<string> {
-  return `${app.slice(0, maxAppName - 1 - projectHashLength).replace(/-+$/, "")}-${await projectHash(projectId)}`;
 }

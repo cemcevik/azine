@@ -13,14 +13,14 @@ import type { FunctionsEntry, HonoEntry } from "@azine/engine";
 /**
  * The image's source hash, which names it so the same code built the same
  * way reuses it: a SHA-256 of the source tree's hash, with
- * the Project's `azine.json` (`link`) left out as the image never reads
- * it, and of how the Route builds it (`how`: the build and start commands,
+ * the Project's own files (`leftOut`: `azine.json`) left out as the image
+ * never reads them, and of how the Route builds it (`how`: the build and start commands,
  * Railpack's settings, the port, the server entry azine adds, the folder
  * built from), the part of `azine.json` the build does read. A sizing or
  * job setting changes neither; a changed build command changes the second.
  */
-export async function imageSourceHash(folder: string, how: BuildMethod, link: string, env: Record<string, string | undefined>): Promise<string> {
-  const tree = await sourceTreeHash(folder, env, link);
+export async function imageSourceHash(folder: string, how: BuildMethod, leftOut: readonly string[], env: Record<string, string | undefined>): Promise<string> {
+  const tree = await sourceTreeHash(folder, env, leftOut);
 
   return createHash("sha256").update(`${tree}\0${buildText(how)}`).digest("hex");
 }
@@ -44,22 +44,21 @@ function buildText(how: BuildMethod): string {
 }
 
 /**
- * The source tree's hash, without the file `leftOut` when the folder holds
- * it: `HEAD^{tree}` (of the folder, inside its repository) on a clean
+ * The source tree's hash, without the files of `leftOut` that the folder
+ * holds: `HEAD^{tree}` (of the folder, inside its repository) on a clean
  * checkout that leaves nothing out; otherwise the tree `git write-tree`
  * gives from a throwaway index, so the user's own index is never touched;
  * without git, a SHA-256 of the build context, which never holds an env
  * file: a copy without them, as on another machine, reuses the image.
  */
-async function sourceTreeHash(folder: string, env: Record<string, string | undefined>, leftOut: string): Promise<string> {
-  const inside = projectPathOf(folder, leftOut);
-  const left = inside === "." ? null : inside;
+async function sourceTreeHash(folder: string, env: Record<string, string | undefined>, leftOut: readonly string[]): Promise<string> {
+  const left = leftOut.flatMap((file) => projectPathOf(folder, file) ?? []);
 
   return (await gitTreeHash(folder, env, left)) ?? contextHash(folder, left);
 }
 
-/** The folder's git tree, without the file at `left` (from the folder), or null when it isn't in a git checkout git can read. */
-async function gitTreeHash(folder: string, env: Record<string, string | undefined>, left: string | null): Promise<string | null> {
+/** The folder's git tree, without the files at `left` (from the folder), or null when it isn't in a git checkout git can read. */
+async function gitTreeHash(folder: string, env: Record<string, string | undefined>, left: readonly string[]): Promise<string | null> {
   const git = async (args: string[], extra: Record<string, string> = {}) => {
     const result = await runCommand(["git", ...args], { cwd: folder, env: { ...env, ...extra } });
 
@@ -73,7 +72,7 @@ async function gitTreeHash(folder: string, env: Record<string, string | undefine
   const status = await git(["status", "--porcelain", "--untracked-files=all", "--", "."]);
   const head = await git(["rev-parse", "--verify", "--quiet", `HEAD:${prefix}`]);
 
-  if (status === "" && head !== null && left === null) return head;
+  if (status === "" && head !== null && left.length === 0) return head;
 
   const scratch = await mkdtemp(join(tmpdir(), "azine-index-"));
 
@@ -88,7 +87,7 @@ async function gitTreeHash(folder: string, env: Record<string, string | undefine
 
     if ((await git(["add", "--all", "--", "."], throwaway)) === null) return null;
 
-    if (left !== null && (await git(["rm", "--cached", "--quiet", "--ignore-unmatch", "--", `:(literal)${left}`], throwaway)) === null) return null;
+    if (left.length > 0 && (await git(["rm", "--cached", "--quiet", "--ignore-unmatch", "--", ...left.map((path) => `:(literal)${path}`)], throwaway)) === null) return null;
 
     return await git(["write-tree", ...(prefix === "" ? [] : [`--prefix=${prefix}`])], throwaway);
   } finally {
@@ -98,13 +97,13 @@ async function gitTreeHash(folder: string, env: Record<string, string | undefine
 
 /**
  * A SHA-256 over every file in the folder but env files (`.env*`, as no
- * build sees them) and the one at `left`: its `/`-separated path, whether
+ * build sees them) and those at `left`: its `/`-separated path, whether
  * it is executable, and its content (a link's target, `/`-separated). On
  * Windows, which keeps no executable bit, every file counts as git counts a
  * file outside its index, not executable, so the same tree hashes as on
  * Linux.
  */
-export async function contextHash(folder: string, left: string | null, platform: NodeJS.Platform = process.platform): Promise<string> {
+export async function contextHash(folder: string, left: readonly string[], platform: NodeJS.Platform = process.platform): Promise<string> {
   const hash = createHash("sha256");
   const entries = await readdir(folder, { recursive: true });
 
@@ -115,7 +114,7 @@ export async function contextHash(folder: string, left: string | null, platform:
     const path = join(folder, entry);
     const stats = await lstat(path);
 
-    if (stats.isDirectory() || isEnvFile(name) || name === left) continue;
+    if (stats.isDirectory() || isEnvFile(name) || left.includes(name)) continue;
 
     const content = stats.isSymbolicLink() ? Buffer.from(linkTarget(await readlink(path), dirname(path), platform)) : Buffer.from(await Bun.file(path).arrayBuffer());
     const kind = stats.isSymbolicLink() ? "link" : platform === "win32" || (stats.mode & 0o111) === 0 ? "file" : "exec";

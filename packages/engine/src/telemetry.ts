@@ -6,8 +6,8 @@ import type { Plan, ResourceKind } from "./plan.ts";
 // The engine's telemetry sink: the typed facts the engine emits while it
 // works, through a sink its host passes in `EngineDeps` (or none). The engine
 // never sends anything itself: the CLI's sink folds the facts into its
-// command's event, a dashboard passes its own or none. Each fact holds
-// numbers and fixed values only, never a name, an ID or a path.
+// command's event. Each fact holds numbers and fixed values only, never a name,
+// an ID or a path.
 
 /** A deploy's phases: building the App's code (an image, or a Function App's package), pushing it where Azure runs it from, and the rest of the deploy. */
 export const phases = ["build", "push", "deploy"] as const;
@@ -22,7 +22,7 @@ export type CountedKind = (typeof countedKinds)[number];
 /** How many of each kind a run made or removed; a kind it touched none of is absent. */
 export type ResourceCounts = Partial<Record<CountedKind, number>>;
 
-/** The stores whose format a run read, by their mark: azine.json's `version`, the tags' shape generation (`g=`). */
+/** The stores whose format a run read, by their mark: azine.json's `formatVersion`, the tags' shape generation (`g=`). */
 export const readStores = ["azine.json", "tag"] as const;
 
 export type ReadStore = (typeof readStores)[number];

@@ -1,24 +1,27 @@
-import { registry, vnetOfSubnet, nameOf } from "./arm/resources.ts";
+import { groupIdAt, registry, vnetOfSubnet, nameOf } from "./arm/resources.ts";
 import { whenRefused } from "./errors.ts";
 import { apiVersions } from "./api-versions.ts";
 import { targetOf } from "./target.ts";
 import { isJob } from "./app-object.ts";
 import { readJobState } from "./job-runs.ts";
 import { nextRun } from "./schedule.ts";
-import { projectVnetId } from "./network.ts";
+import { holdsName } from "./settled-names.ts";
+import { projectVnetNamed } from "./network.ts";
 import { z } from "zod";
 
 import type { AppSort } from "./app-object.ts";
 import type { ArmClient } from "./arm/client.ts";
+import type { Naming } from "./resource-names.ts";
 import type { LastRun } from "./job-runs.ts";
 import type { AppHealth, AppStatus, TargetName } from "./target.ts";
 
-// A Project as `status` reads it from Azure, in the engine so the CLI and
-// the dashboard read the same rows: each App's own resource through its
-// Target, and what the Apps share.
+// A Project as `status` reads it from Azure: each App's own resource through
+// its Target, and what the Apps share.
 
 /** The stage `status` reads: where the Project's Apps run, and what they share. */
 export type StageToRead = {
+  /** The Project's ID, which the tags of an App of it name. */
+  projectId: string;
   subscription: string;
   resourceGroup: string;
   region: string;
@@ -35,7 +38,7 @@ export type StageToRead = {
   /** The Function Apps' subnet someone else made (`--functions-subnet`): its VNet is the Project's. */
   functionsSubnet?: string | undefined;
   /** The Project's ID, which names the VNet azine makes for a Project of Function Apps alone (`vnet-<hash8>`). */
-  projectId?: string | undefined;
+  naming?: Naming | undefined;
 };
 
 /** One App as `azine.json` lists it: its name, its folder, the Target it runs on (the default when absent), its own resource's name once a deploy made it, and a job's kind and schedule or trigger. */
@@ -51,7 +54,7 @@ export type AppToRead = { name: string; path: string; target?: TargetName | unde
 export type JobFields = { schedule?: string; trigger?: "azure"; paused: boolean; nextRun: string | null; lastRuns: LastRun[] };
 
 /** One App as `status` shows it in a Project of several: its kind, its folder, URL, how its latest revision runs and when Azure made it. */
-type RowBase = { name: string; path: string; url: string | null; revision: string | null; state: AppHealth["state"] | "not-deployed"; deployedAt: string | null };
+type RowBase = { name: string; path: string; url: string | null; internalUrl: string | null; revision: string | null; state: AppHealth["state"] | "not-deployed"; deployedAt: string | null };
 
 /** A job's row: an App's, with its own fields beside (a job has no URL or revision). */
 export type JobRow = { name: string; kind: "job" } & Omit<RowBase, "name"> & JobFields;
@@ -83,18 +86,18 @@ export type SharedRows = {
 /** A Project as `status` reads it from Azure: one row per App, and what they share. */
 export type ProjectApps = { apps: AppRow[]; shared: SharedRows };
 
-/** The stage's resource group ID. */
-function stageGroupId(stage: Pick<StageToRead, "subscription" | "resourceGroup">): string {
-  return `/subscriptions/${stage.subscription}/resourceGroups/${stage.resourceGroup}`;
-}
+/** Where an App is read, and whose it must be. */
+type AppsAt = Pick<StageToRead, "projectId" | "subscription" | "resourceGroup">;
 
-/** The App as its Target reads it from Azure, or null when azine.json names no resource for it yet or Azure has none. */
-export async function readAppStatus(arm: ArmClient, stage: Pick<StageToRead, "subscription" | "resourceGroup">, app: Pick<AppToRead, "target" | "containerApp">): Promise<AppStatus | null> {
+/** The App as its Target reads it from Azure, or null when azine.json names no resource for it yet, Azure has none, or the one it has isn't this Project's. */
+export async function readAppStatus(arm: ArmClient, stage: AppsAt, app: Pick<AppToRead, "target" | "containerApp">): Promise<AppStatus | null> {
   if (app.containerApp === undefined) return null;
 
   const target = targetOf(app);
 
-  return target.status(arm, target.appId(stageGroupId(stage), app.containerApp));
+  const running = await target.status(arm, target.appId(groupIdAt(stage), app.containerApp));
+
+  return running === null || holdsName(stage.projectId, running.tags) ? null : running;
 }
 
 /**
@@ -104,7 +107,7 @@ export async function readAppStatus(arm: ArmClient, stage: Pick<StageToRead, "su
  * first deploy failed before an App, and one destroyed: `azine.json` stays
  * through all three (`NOT_DEPLOYED` comes from Azure).
  */
-export async function productionDeployed(arm: ArmClient, stage: Pick<StageToRead, "subscription" | "resourceGroup">, apps: AppToRead[]): Promise<boolean> {
+export async function productionDeployed(arm: ArmClient, stage: AppsAt, apps: AppToRead[]): Promise<boolean> {
   const found = await Promise.all(apps.map((entry) => readAppStatus(arm, stage, entry)));
 
   return found.some((running) => running !== null);
@@ -121,13 +124,13 @@ export function readAppHealth(arm: ArmClient, app: Pick<AppToRead, "target">, ru
  * login may not read has no tier.
  */
 export async function readProjectApps(arm: ArmClient, stage: StageToRead, apps: AppToRead[], now: number): Promise<ProjectApps> {
-  const groupId = stageGroupId(stage);
+  const groupId = groupIdAt(stage);
 
   const rows = await Promise.all(
     apps.map(async (entry): Promise<AppRow> => {
       const running = await readAppStatus(arm, stage, entry);
       const health = running === null ? null : await readAppHealth(arm, entry, running);
-      const row: Omit<RowBase, "name"> = { path: entry.path, url: running?.url ?? null, revision: health?.revision ?? null, state: health?.state ?? "not-deployed", deployedAt: health?.createdAt ?? null };
+      const row: Omit<RowBase, "name"> = { path: entry.path, url: running?.url ?? null, internalUrl: running?.internalUrl ?? null, revision: health?.revision ?? null, state: health?.state ?? "not-deployed", deployedAt: health?.createdAt ?? null };
 
       return isJob(entry) ? { name: entry.name, kind: "job", ...row, ...(await jobFields(arm, entry, running?.id ?? null, now)) } : { name: entry.name, kind: "web", ...row };
     }),
@@ -187,8 +190,8 @@ function vnetRow(id: string, addressRange: string | null): NonNullable<SharedRow
  * The VNet of a Project with an Environment: a
  * Borrowed one from the Environment's subnet in azine.json, with no read
  * and no range; azine's from the Environment's subnet as Azure has it
- * (`<environment>-vnet` or `vnet-<hash8>`, which azine.json can't tell
- * apart), with azine.json's range. Null outside a VNet, or when the
+ * (it may carry another Project's name, when that one handed the
+ * Environment over), with azine.json's range. Null outside a VNet, or when the
  * Environment can't be read. The VNet itself is never read.
  */
 function environmentVnet(stage: StageToRead, read: z.infer<typeof environmentRead> | null): SharedRows["vnet"] {
@@ -205,12 +208,12 @@ function environmentVnet(stage: StageToRead, read: z.infer<typeof environmentRea
  * The VNet of a Project with no Environment, as `azine.json` names it, with
  * no Azure read: the one someone else made, from the Function Apps' subnet;
  * else the one azine made, named after the Project. Null outside a VNet,
- * or when the Project's ID isn't given.
+ * or when the Project's naming isn't given.
  */
 async function functionsVnet(stage: StageToRead): Promise<SharedRows["vnet"]> {
   if (stage.network !== "vnet" && stage.functionsSubnet === undefined) return null;
 
-  const id = stage.functionsSubnet === undefined ? (stage.projectId === undefined ? null : await projectVnetId(stageGroupId(stage), stage.projectId)) : vnetOfSubnet(stage.functionsSubnet);
+  const id = stage.functionsSubnet === undefined ? (stage.naming === undefined ? null : await projectVnetNamed(stage.naming, groupIdAt(stage))) : vnetOfSubnet(stage.functionsSubnet);
 
   return id === null ? null : vnetRow(id, stage.functionsSubnet === undefined ? (stage.addressRange ?? null) : null);
 }

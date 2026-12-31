@@ -1,7 +1,8 @@
 {
-  "version": 1,
+  "formatVersion": 2,
   "projectId": "5e4d3c2b-1a09-4f87-a6b5-c4d3e2f1a0b9",
   "name": "platform",
+  "namingScheme": 1,
   "apps": [
     {
       "name": "platform-web",

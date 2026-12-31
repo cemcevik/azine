@@ -2,36 +2,48 @@ import { z } from "zod";
 
 import { appSorts, isJob } from "./app-object.ts";
 import { appSettingNames, appSettingsProblem, presentFields } from "./app-settings.ts";
-import { envScopes } from "./env-holder.ts";
+import { envScopes, heldScopes } from "./env-holder.ts";
 import { AzineError, issuesText } from "./errors.ts";
-import { jsonMarkOf, refuseNewerFormat, versionMark } from "./format-newer.ts";
+import { linkMarkOf, refuseNewerFormat, versionMark, withFormatKey } from "./format-newer.ts";
 import { newestOf, releaseFormats, upgradedToNewest } from "./formats.ts";
 import { parseJson } from "./http/send.ts";
+import { notJson } from "./json-text.ts";
 import { fromSourceProblem } from "./image-sources.ts";
 import { jobSettingNames, jobSettingsProblem } from "./job-settings.ts";
 import { checkSchedule, jobTriggers } from "./job-spec.ts";
-import { accessValues, previewRegistrationModes, signInModes } from "./login-plan.ts";
+import { accessValues, previewAccessValues, previewRegistrationModes, signInModes } from "./login-plan.ts";
 import { idSources } from "./names.ts";
-import { previewGroup, stageGroup } from "./stage.ts";
-import { defaultTarget, targetNames } from "./target.ts";
+import { failedReason } from "./plan.ts";
+import { isAzineTag } from "./project-tags.ts";
+import { apiVersions } from "./api-versions.ts";
+import { nameOf } from "./arm/resources.ts";
+import { appIdentityChoice, ciIdentityChoice, envHolderChoice, functionAppChoices, previewGroupChoice, previewIdentityChoice, vnetChoice, workspaceChoice } from "./resource-names.ts";
+import { namingConventionsSchema, withConventions } from "./naming-conventions.ts";
+import { addressPath } from "./planned-addresses.ts";
+import { perStage } from "./per-stage.ts";
+import { settledId } from "./settled-names.ts";
+import { previewGroupNamed, productionStage } from "./stage.ts";
+import { defaultTarget, targetNames, targetOf } from "./target.ts";
 
 import type { AppSettings } from "./app-settings.ts";
 import type { Formats } from "./formats.ts";
 import type { TelemetrySink } from "./telemetry.ts";
 import type { JobSettings } from "./job-settings.ts";
+import type { ArmClient } from "./arm/client.ts";
+import type { PlanItem, ResourceKind } from "./plan.ts";
+import type { NamingConventions } from "./naming-conventions.ts";
+import type { NameChoice, Naming } from "./resource-names.ts";
 import type { PreviewGroup, Stage } from "./stage.ts";
 import type { Json } from "./http/send.ts";
 
-// azine.json, the Link: `apps` is a list and `stages` a map because that
-// is the end-state shape.
+// azine.json, the Link: `apps` is a list and `stages` a map.
 //
-// The engine reads and writes it as text, so the CLI and the dashboard
-// share one reader; where the text is kept is the caller's (the engine
-// reads no files). The Link keeps what this azine doesn't know: every
-// object level is loose, so a key the schema doesn't name is read into the
-// Link and written back from it, by a writer without the file's text too
-// (the dashboard). The previous text, when the writer has it, gives the
-// key order, so a write changes only the lines it means to.
+// The engine reads and writes it as text; where the text is kept is the
+// caller's (the engine reads no files). The Link keeps what this azine doesn't
+// know: every object level is loose, so a key the schema doesn't name is read
+// into the Link and written back from it, by a writer without the file's text
+// too. The previous text, when the writer has it, gives the key order, so a
+// write changes only the lines it means to.
 
 // Each name the Link puts into an ARM path holds only the characters Azure
 // allows for its kind, so a hand-edited value (`..`, `\`, `%2e`) can't reach
@@ -45,6 +57,20 @@ const named = (pattern: string, what: string) => z.string().regex(new RegExp(`^$
 const containerAppPattern = "[A-Za-z0-9-]{1,32}";
 const containerAppName = named(containerAppPattern, "must be a Container App name: letters, digits and hyphens");
 
+// The names of resources azine makes keep to Azure's rules for their kind (Learn, "Naming rules and restrictions for Azure resources", read 2026-12-27).
+
+/** A managed identity's name. */
+const identityName = named("[A-Za-z0-9][A-Za-z0-9_-]{2,127}", "must be a managed identity's name: 3–128 letters, digits, hyphens and underscores");
+
+/** The tags a person sets on everything azine makes, by name. */
+const tags = z.record(z.string(), perStage(z.string())).superRefine((given, context) => {
+  for (const name of Object.keys(given)) {
+    if (name.trim() === "") context.addIssue({ code: "custom", message: "holds a tag without a name" });
+
+    if (isAzineTag(name)) context.addIssue({ code: "custom", path: [name], message: "is a tag azine sets itself; take it out" });
+  }
+});
+
 /** The Link's names for the stage's choices that can be picked as existing. */
 export const existingChoices = ["resourceGroup", "environment", "registry"] as const;
 
@@ -53,12 +79,19 @@ export const existingChoices = ["resourceGroup", "environment", "registry"] as c
  * and upgrades an older one first, and the
  * writer writes the newest; the JSON Schema names the newest alone.
  */
-const linkVersion = versionMark;
 
-const link = z.looseObject({
-  version: linkVersion,
+export const linkSchema = z.looseObject({
+  formatVersion: versionMark,
+  /** azine.json doesn't say where the Project is deployed: its Azure details are in the local file, or nowhere for a copy (link-files.ts). */
+  template: z.literal(true).optional().describe("`true`: this repository doesn't say where it is deployed. `azine.local.json`, which git ignores, holds the Azure details. `azine template` writes this."),
+  /** Any value is read, as it only words a hint (`recordedAzineIn`): one azine can't use stops no command. */
+  azineVersion: z.unknown().optional().describe("The version of azine that made this file, for example `0.1.4`. azine writes this once, with a new file, and never changes it. You can change it. A deploy with a different version tells you that the two differ. If a build fails, the hint gives the command for this version. azine never changes to it by itself."),
   projectId: named(uuidPattern, "must be a UUID").describe("The Project's ID. The first deploy makes it. It connects this file to the Project's resources in Azure."),
-  name: z.string().describe("The Project's name."),
+  name: z.string().describe("The Project's name. azine names the Project's resources after it. Do not change it after the first deploy."),
+  /** The Project was first deployed before format 2: its resources, a new App's too, are named as azine named them then. */
+  namingScheme: z.literal(1).optional().describe("`1`: an azine before 0.1.4 made this Project, and azine goes on naming its resources as it did then. azine writes this. Do not change it."),
+  tags: tags.optional().describe("Tags for the resources that azine makes for the Project. Each value holds for production and Previews, or is an object with a value for `production`, for `preview` or for both."),
+  names: namingConventionsSchema.optional().describe("The naming convention of each kind of resource, for example `net-{name}`. Each holds for production and Previews, or is an object with a convention for `production`, for `preview` or for both. The first deploy writes all of them, those of `azine defaults` and azine's own. A kind that is not here has azine's own convention. Do not change them after the first deploy."),
   // Empty once `destroy --app` removed the last App: the Project and its stage stay for its next App.
   apps: z
     .array(
@@ -91,13 +124,31 @@ const link = z.looseObject({
         envFiles: z.array(z.string().min(1)).min(1).optional().describe("The env files that the App's first deploy uploaded, relative to the Project's root. A later file wins over an earlier one."),
         /** Each env key's scopes, never values: written by every command that uploads or changes env; absent, for a key or for the whole App, reads as Production only. */
         env: z.record(z.string(), z.array(z.enum(envScopes)).min(1)).optional().describe("The scopes of each env key, never its value. azine writes this when it uploads or changes env. A key that is not listed applies to production only."),
+        /** The keys that stand for another App's address: which App, never an address, as each deploy works out its Stage's. */
+        addresses: z
+          .record(
+            z.string(),
+            z.looseObject({
+              app: containerAppName.describe("The App whose address the key holds, by its name in the Project."),
+              path: z.string().regex(addressPath, "must be a path from its first /, with no query or fragment").optional().describe("The path after the address, for example `/v1`."),
+            }),
+          )
+          .optional()
+          .describe("The env keys that hold the address of another App of the Project. Each deploy works out the address: in production, production's App. In a Preview, that Preview's own App. `azine env set <KEY> --address-of <app>` writes this."),
         containerApp: containerAppName.optional().describe("The name of the App's resource in Azure. The first deploy writes it."),
+        // The names of the App's other resources, each only when it isn't the one its convention gives, by Learn's naming rules (above).
+        identity: identityName.optional().describe("The name of the App's managed identity, if it does not follow the Project's naming convention."),
+        functionPlan: named("[A-Za-z0-9-]{1,60}", "must be an App Service plan's name: up to 60 letters, digits and hyphens").optional().describe("The name of a Function App's plan, if it does not follow the Project's naming convention."),
+        storageAccount: z.string().regex(/^[a-z0-9]{3,24}$/, "must be a storage account's name: 3–24 lowercase letters and digits").optional().describe("The name of a Function App's storage account, if it does not follow the Project's naming convention."),
         /** Who may visit the App: absent reads as `public`. */
-        access: z.enum(accessValues).optional().describe("Who can open the App: `public` (anyone with its URL), `tenant` (anyone in your Microsoft Entra tenant) or `people` (only the people added with `azine access add`). If absent, `public`."),
+        access: z.enum(accessValues).optional().describe("Who can open the App: `public` (anyone with its URL), `tenant` (anyone in your Microsoft Entra tenant) `people` (only the people added with `azine access add`) or `internal` (no public address: only the Project's other Apps on Container Apps reach it). If absent, `public`."),
         /** The client ID of a registration a `people` App brought as its own; absent when azine made it (found by its tags). */
         appRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("For an App set to `people`: the client ID of the app registration that you gave for its sign-in. Absent if azine made the registration."),
         /** The client ID of the registration azine made for a `people` App, as the Project's `madeAppRegistration`. */
         madeAppRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("For an App set to `people`: the client ID of the app registration that azine made for its sign-in."),
+        /** The registration the Previews of a `people` App sign in with, theirs alone: made by azine, or brought. As `ci`'s for the Previews of the `tenant` Apps. */
+        madePreviewRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("For an App whose Previews are set to `people`: the client ID of the app registration that azine made for them."),
+        previewAppRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("For an App whose Previews are set to `people`: the client ID of an app registration that you gave for them."),
         /** The App this one moved to when a deploy changed its Target: kept running and not deployed again, until `destroy --app` drops it. */
         movedTo: containerAppName.optional().describe("The App that this App moved to when a deploy changed its Target. This App continues to run, but azine does not deploy it again. `azine destroy --app` removes it."),
         // The App's sizing, last in the key order: absent, a deploy keeps Azure's value; present, it sets it.
@@ -118,6 +169,11 @@ const link = z.looseObject({
       }),
     )
     .describe("The Project's Apps, each a web App or a Job. Empty after you destroy the last App. The Project and its resources stay for its next App."),
+  /** What a Project that was a Template knows of Apps in Azure that `apps` doesn't list, as its local file held them: each App's Azure details go to its entry in `apps` once that is there (link-files.ts). */
+  otherApps: z
+    .array(z.looseObject({ name: containerAppName.describe("The App's name in the Project.") }))
+    .optional()
+    .describe("Apps that run in Azure and are not in `apps`, because their code is on a branch that is not merged yet: where each App runs, and how it signs people in. `azine template --undo` writes this. When an App's entry comes into `apps`, azine moves these details to it."),
   /** The client ID of a registration the Project brought for its `tenant` Apps; absent when azine made it (found by its tag). */
   appRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("For the Project's Apps set to `tenant`: the client ID of the app registration that you gave for their sign-in. Absent if azine made the registration."),
   /** The client ID of the registration azine made for the Project's `tenant` Apps: written by each production deploy that makes or reads it, so a login Graph refuses (CI's identities, a platform team's service principal) still signs the Apps in with it. */
@@ -141,6 +197,10 @@ const link = z.looseObject({
       network: z.enum(["vnet", "default"]).optional().describe("`vnet`: the Environment is in a VNet that azine made. `default`: the Environment is on Azure's default network. If absent, `default`."),
       /** The VNet's range, when azine made the VNet: what a second clone or CI deploys into. */
       addressRange: named(String.raw`\d{1,3}(\.\d{1,3}){3}/\d{1,2}`, "must be an IPv4 range in CIDR form, like 10.27.0.0/24").optional().describe("The VNet's address range, if azine made the VNet."),
+      // The names of production's other resources, each only when it isn't the one its convention gives, by Learn's naming rules (above).
+      logAnalytics: named("[A-Za-z0-9][A-Za-z0-9-]{2,61}[A-Za-z0-9]", "must be a Log Analytics workspace's name: 4–63 letters, digits and hyphens").optional().describe("The name of the Log Analytics workspace that azine made, if it does not follow the Project's naming convention."),
+      vnet: named("[A-Za-z0-9][A-Za-z0-9_.-]{0,62}[A-Za-z0-9_]", "must be a VNet's name: 2–64 letters, digits, hyphens, underscores and periods").optional().describe("The name of the VNet that azine made, if it does not follow the Project's naming convention."),
+      ciIdentity: identityName.optional().describe("The name of the managed identity that CI deploys production with, if it does not follow the Project's naming convention."),
       // In the order a first deploy writes them: a Link read and written back is byte for byte the same, so the source tree's hash holds.
       /** The registry is private: public access off, fed by import from `stagingRegistry`. */
       registryPrivate: z.literal(true).optional().describe("`true`: the registry is private (public access off). azine imports images into it from `stagingRegistry`."),
@@ -171,6 +231,10 @@ const link = z.looseObject({
       .looseObject({
         resourceGroup: named(groupPattern, "must be a resource group name: letters, digits and -_.()").describe("The Preview group's name."),
         existing: z.array(z.literal("resourceGroup")).min(1).optional().describe("`resourceGroup`: someone else made the Preview group."),
+        // The names of the Preview group's own resources, each only when it isn't the one its convention gives.
+        identity: identityName.optional().describe("The name of the Previews' managed identity, if it does not follow the Project's naming convention."),
+        ciIdentity: identityName.optional().describe("The name of the managed identity that CI deploys Previews with, if it does not follow the Project's naming convention."),
+        envHolder: containerAppName.optional().describe("The name of the Job that holds the env values of Previews and Development, if it does not follow the Project's naming convention."),
       })
       .optional()
       .describe("The Preview group, after a deploy made or found it. Every Preview of the Project is in it."),
@@ -190,15 +254,17 @@ const link = z.looseObject({
       runner: z.string().min(1).optional().describe("The label of the GitHub Actions runners that the workflow runs on."),
       /** Push and delete on a whole registry for the Previews' CI identity, accepted by the Project's owner: absent, `ci init`, `ci update` and a deploy refuse it. */
       registryWidePush: z.literal("accepted").optional().describe("`accepted`: with `previews` `pull-request` and a registry that has no repository permissions, the CI identity of the Previews has AcrPush and AcrDelete on the whole registry, and `--accept-registry-wide-push` accepted that. If absent, azine fails with `REGISTRY_PUSH_UNSCOPED` for such a registry."),
+      /** Which save of CI's copy of a Template's local file this file goes with (ci-copy.ts). Never in the copy itself. */
+      savedCopy: z.looseObject({ at: z.string().describe("The time at which GitHub saved the secret."), sha256: z.string().describe("The SHA-256 of what azine saved.") }).optional().describe("The `AZINE_LOCAL_FILE` secret that azine last saved from this file. With it, azine knows if someone saved a different file since."),
       signIn: z.enum(signInModes).optional().describe("How Previews of Apps with sign-in sign in. `wildcard`: one callback for every Preview, added one time. `production`: Previews get no sign-in callback. `per-preview`: azine adds and removes the callback of each Preview. If absent, `wildcard`."),
       /** Who may open the Previews of an App public in production: absent reads as `public`. */
-      previewAccess: z.enum(accessValues).optional().describe("Who can open the Previews of an App that is public in production: `public`, `tenant` or `people`. If absent, `public`."),
-      /** Whether Previews share production's app registration once both have a login: absent reads as `shared`. */
-      previewRegistration: z.enum(previewRegistrationModes).optional().describe("`shared`: Previews sign in with production's app registration. `separate`: Previews sign in with a registration of their own. If absent, `shared`."),
+      previewAccess: z.enum(previewAccessValues).optional().describe("Who can open the Previews of an App that is public in production: `public`, `tenant` or `people`. If absent, `public`."),
+      /** Whether Previews sign in with production's app registration or with ones of their own: absent reads as `separate`. */
+      previewRegistration: z.enum(previewRegistrationModes).optional().describe("`shared`: Previews sign in with production's app registration. `separate`: Previews sign in with registrations of their own. If absent, `separate`."),
       /** The client ID of the Previews' own registration azine made (`separate`): a Preview deploy in CI, which Graph refuses the read, signs in with it. */
-      madePreviewRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("With `separate`: the client ID of the Previews' app registration that azine made."),
+      madePreviewRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("With `separate`: the client ID of the app registration that azine made for the Previews set to `tenant`."),
       /** The client ID of a registration the Previews brought as their own: a login that may not create one gave it. */
-      previewAppRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("With `separate`: the client ID of an app registration that you gave for the Previews."),
+      previewAppRegistration: named(uuidPattern, "must be an app registration's client ID").optional().describe("With `separate`: the client ID of an app registration that you gave for the Previews set to `tenant`."),
     })
     .optional()
     .describe("The Project's CI. `azine ci init` writes it."),
@@ -210,10 +276,10 @@ const link = z.looseObject({
   telemetry: z.boolean().optional().describe("`false` turns telemetry off for everyone on the Project, also in CI. `true` or absent changes nothing. A first deploy on a machine with telemetry off writes `false`."),
 });
 
-export type Link = z.infer<typeof link>;
+export type Link = z.infer<typeof linkSchema>;
 
 /** One App's entry. */
-export const linkApp = link.shape.apps.element;
+export const linkApp = linkSchema.shape.apps.element;
 
 /** One entry of the Link's `apps`: an App's or a Job's. */
 export type AppEntry = Link["apps"][number];
@@ -226,193 +292,72 @@ export function entryInOrder(fields: { [Key in keyof AppEntry]?: AppEntry[Key] |
   return linkApp.parse(Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)));
 }
 
-/**
- * azine.json's JSON Schema, made from the schema `readLinkText` reads it
- * with: `bun run schema` writes it to
- * packages/engine/schema/, and `bun run check` fails when that file is
- * behind. It describes the file as a person writes it:
- *
- * - every object takes keys it doesn't name, as the reader keeps them;
- * - an App's entry holds `path` or `from`, not both (`withSourcePaths`);
- * - each pattern matches as the reader's does, whatever the letters' case:
- *   JSON Schema's `pattern` takes no flags, so `caseless` spells the `i`
- *   flag out.
- *
- * What only code checks (a schedule Azure takes, an App setting's range)
- * stays out: the schema allows a file the reader may still refuse, never
- * the other way round.
- */
-export function linkJsonSchema(formats: Formats = releaseFormats): JsonObject {
-  const schema = z.toJSONSchema(link, {
-    io: "input",
-    override: ({ zodSchema, jsonSchema }) => {
-      // The descriptions mark code with backticks for the reference page: editors show `markdownDescription` as Markdown, `description` as plain text.
-      if (jsonSchema.description?.includes("`") === true) {
-        jsonSchema.markdownDescription = jsonSchema.description;
-        jsonSchema.description = jsonSchema.description.replaceAll("`", "");
-      }
-
-      if (zodSchema === linkVersion) {
-        delete jsonSchema.minimum;
-        delete jsonSchema.maximum;
-        jsonSchema.type = "number";
-        jsonSchema.const = newestOf(formats, "azine.json");
-        // The mark is shared with the env record's (`versionMark`), so its description is azine.json's alone here.
-        jsonSchema.description = "The file's format version. azine writes it. An azine that is older than the file does not change it (FORMAT_NEWER).";
-
-        return;
-      }
-
-      if (zodSchema !== linkApp) return;
-
-      jsonSchema.required = (jsonSchema.required ?? []).filter((key) => key !== "path");
-      jsonSchema.oneOf = [{ required: ["path"] }, { required: ["from"] }];
-    },
-  });
-
-  const described = { ...schema, title: linkFileName, description: "An azine Project: its Apps and where each Stage's resources are." };
-
-  return jsonObject.parse(patternsCaseless(jsonObject.parse(JSON.parse(JSON.stringify(described)))));
-}
-
-const patternText = z.string();
-
-/** `value` with every `pattern` string under it read by `caseless`. */
-function patternsCaseless(value: Json): Json {
-  if (Array.isArray(value)) return value.map(patternsCaseless);
-
-  const object = jsonObject.safeParse(value).data;
-
-  if (object === undefined) return value;
-
-  return Object.fromEntries(
-    Object.entries(object).map(([key, inner]) => {
-      const pattern = key === "pattern" ? patternText.safeParse(inner).data : undefined;
-
-      return [key, pattern === undefined ? patternsCaseless(inner) : caseless(pattern)];
-    }),
-  );
-}
-
-const letter = /\p{L}/u;
-
-/** The letter in its other case, or "" for none. */
-function otherCase(char: string): string {
-  const other = char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase();
-
-  return other === char || other.length !== 1 ? "" : other;
-}
-
-/** The escape at `at` in `source`: `\p{…}` whole, else the backslash and the one character after it. */
-function escapeAt(source: string, at: number): string {
-  return /^\\[pP]\{[^}]*\}/u.exec(source.slice(at))?.[0] ?? source.slice(at, at + 2);
-}
-
-/** A class's body (between `[` and `]`, a leading `^` left out) with each letter's and letter range's other case it lacks put first. */
-function classCaseless(body: string): string {
-  const added: string[] = [];
-
-  for (let at = 0; at < body.length; at++) {
-    const char = body.charAt(at);
-
-    if (char === "\\") {
-      at += escapeAt(body, at).length - 1;
-      continue;
-    }
-
-    if (!letter.test(char)) continue;
-
-    const end = body.charAt(at + 2);
-    const ranged = body.charAt(at + 1) === "-" && letter.test(end);
-    const [low, high] = [otherCase(char), otherCase(ranged ? end : char)];
-    const other = low === "" || high === "" ? "" : ranged ? `${low}-${high}` : low;
-
-    if (other !== "" && !body.includes(other) && !added.includes(other)) added.push(other);
-
-    at += ranged ? 2 : 0;
-  }
-
-  return added.join("") + body;
-}
-
-/**
- * `source`, a pattern read with the `i` flag, as one that matches the same
- * without it: each letter outside a class becomes a class of both cases,
- * and a class gains the other case of each letter and letter range it
- * lacks. Escapes (`\.`, `\p{L}`) are kept as they are.
- */
-export function caseless(source: string): string {
-  let out = "";
-
-  for (let at = 0; at < source.length; at++) {
-    const char = source.charAt(at);
-
-    if (char === "\\") {
-      const escape = escapeAt(source, at);
-
-      out += escape;
-      at += escape.length - 1;
-    } else if (char === "[") {
-      const negated = source.charAt(at + 1) === "^";
-      let end = at + (negated ? 2 : 1);
-
-      while (end < source.length && source.charAt(end) !== "]") end += source.charAt(end) === "\\" ? escapeAt(source, end).length : 1;
-
-      out += `[${negated ? "^" : ""}${classCaseless(source.slice(at + (negated ? 2 : 1), end))}]`;
-      at = end;
-    } else {
-      const other = letter.test(char) ? otherCase(char) : "";
-
-      out += other === "" ? char : `[${char}${other}]`;
-    }
-  }
-
-  return out;
-}
-
 /** The Link's file name, in the Project's root folder. */
 export const linkFileName = "azine.json";
 
-type JsonObject = Record<string, Json>;
+export type JsonObject = Record<string, Json>;
 
-const jsonObject = z.record(z.string(), z.json());
+export const jsonObject = z.record(z.string(), z.json());
 
 /**
- * azine.json's JSON upgraded to the newest format `formats` know by each
+ * azine.json's JSON, its mark under `formatVersion`, upgraded to the newest format `formats` know by each
  * step after its own, so the reader and
  * the writer see the newest shape alone; as it is without a well-formed
  * mark or with a newer one, which the reader refuses.
  */
-function upgradedLink(json: Json, formats: Formats): Json {
-  return upgradedToNewest(formats, "azine.json", jsonMarkOf(json), json);
+export function upgradedLink(json: Json, formats: Formats): Json {
+  return upgradedToNewest(formats, "azine.json", linkMarkOf(json), withFormatKey(json));
 }
 
 /**
- * The Link azine.json's `text` holds: FORMAT_NEWER for a `version` above
+ * The Link azine.json's `text` holds: FORMAT_NEWER for a `formatVersion` above
  * the newest this azine reads, INVALID_ARGUMENTS for one azine can't read,
  * saying why, APP_KIND_UNKNOWN for an App's kind it doesn't
  * know. Keys it doesn't know stay in the Link, at every object level, for
- * its writer to write back.
+ * its writer to write back. A Project whose Link is in two files is read
+ * with `readLinkFiles` (link-files.ts), which reads one in azine.json alone
+ * the same way.
  */
 export function readLinkText(raw: string, formats: Formats = releaseFormats, sink?: TelemetrySink): Link {
+  return checkedLink(linkJson(raw, formats, sink), linkSchema);
+}
+
+/** azine.json's `raw` text as JSON at the newest of `formats`: refused when it isn't JSON, or a newer azine's. */
+export function linkJson(raw: string, formats: Formats, sink?: TelemetrySink): Json {
+  const fault = notJson(raw);
+
+  if (fault !== null) throw unreadable(fault);
+
   const found = parseJson(raw);
-  const mark = jsonMarkOf(found);
+  const mark = linkMarkOf(found);
 
   // The format read, a newer one too (telemetry's `azineJsonVersion`).
   if (mark !== undefined) sink?.({ kind: "format-read", store: "azine.json", mark });
 
-  // A newer azine's file is refused before anything else in it is read; a malformed version stays INVALID_ARGUMENTS, below.
-  refuseNewerFormat({ store: "azine.json", found: jsonMarkOf(found), supported: newestOf(formats, "azine.json") });
+  // A newer azine's file is refused before anything else in it is read; a malformed mark stays INVALID_ARGUMENTS, below.
+  refuseNewerFormat({ store: "azine.json", found: mark, supported: newestOf(formats, "azine.json") });
 
-  const text = upgradedLink(found, formats);
+  return upgradedLink(found, formats);
+}
 
+/**
+ * `json` read by `schema`, the Link's or a Template's without its local
+ * file, with every check of its Apps that the schema doesn't make.
+ * `fileOf`: the file a field at a path is in, for a refusal to name.
+ */
+export function checkedLink<Read extends { apps: AppEntry[] }>(json: Json, schema: z.ZodType<Read>, fileOf: (path: readonly PropertyKey[]) => string = () => linkFileName): Read {
   // A kind azine doesn't know is its own code, before anything else is read.
-  refuseUnknownKinds(rawKinds.safeParse(text).data?.apps ?? []);
+  refuseUnknownKinds(rawKinds.safeParse(json).data?.apps ?? []);
 
-  const sources = rawSources.safeParse(text);
-  const parsed = link.safeParse(sources.success ? withSourcePaths(sources.data) : text);
+  const sources = rawSources.safeParse(json);
+  const parsed = schema.safeParse(sources.success ? withSourcePaths(sources.data) : json);
 
-  if (!parsed.success) throw unreadable(issuesText(parsed.error));
+  if (!parsed.success) {
+    // One file at a time: the first fault's.
+    const file = fileOf(parsed.error.issues[0]?.path ?? []);
+
+    throw unreadable(issuesText(new z.ZodError(parsed.error.issues.filter((issue) => fileOf(issue.path) === file))), file);
+  }
 
   for (const app of parsed.data.apps) checkJobEntry(app);
 
@@ -421,11 +366,53 @@ export function readLinkText(raw: string, formats: Formats = releaseFormats, sin
   return parsed.data;
 }
 
-/** INVALID_ARGUMENTS for an azine.json azine can't read, saying why. */
-function unreadable(why: string): AzineError {
-  return new AzineError("INVALID_ARGUMENTS", `azine.json in this folder isn't one azine can read: ${why}`, {
-    hint: "fix azine.json (git diff azine.json shows what changed), then run the same command again",
+/** INVALID_ARGUMENTS for an azine.json azine can't read, or the local file beside it, saying why. */
+export function unreadable(why: string, file: string = linkFileName): AzineError {
+  return new AzineError("INVALID_ARGUMENTS", `${file} in this folder isn't one azine can read: ${why}`, {
+    hint: file === linkFileName ? "fix azine.json (git diff azine.json shows what changed), then run the same command again" : `fix ${file}, or ask a teammate for theirs, then run the same command again`,
   });
+}
+
+/** What makes a file an azine.json, or a Template's local file, which has no `name`, whatever else is in it. */
+const linkMarks = linkSchema.pick({ formatVersion: true, projectId: true, name: true }).partial({ name: true });
+
+/**
+ * The naming conventions in another Project's azine.json, `text`, for
+ * this machine to take: nothing else of that Project is read, so a part
+ * this azine doesn't know doesn't matter. Each kind the file names is there,
+ * azine's own conventions too; none where it has no `names`.
+ * INVALID_ARGUMENTS, naming `file` and the rule, for a text that is no
+ * azine.json or conventions azine can't use; FORMAT_NEWER for a newer
+ * azine's.
+ */
+export function conventionsInLink(text: string, file: string, formats: Formats = releaseFormats): NamingConventions {
+  const found = parseJson(text);
+
+  refuseNewerFormat({ store: "azine.json", found: linkMarkOf(found), supported: newestOf(formats, "azine.json") });
+
+  const upgraded = upgradedLink(found, formats);
+
+  // A Template's conventions are in its local file, with everything else about its deployment.
+  if (isTemplate(upgraded)) {
+    throw new AzineError("INVALID_ARGUMENTS", `${file} doesn't have the naming conventions: its Project keeps its Azure details in azine.local.json`, { hint: "give the path of the azine.local.json beside it, if you have it" });
+  }
+
+  const marks = linkMarks.safeParse(upgraded);
+
+  if (!marks.success) {
+    throw new AzineError("INVALID_ARGUMENTS", `${file} isn't an azine.json: ${jsonObject.safeParse(found).success ? issuesText(marks.error) : (notJson(text) ?? "it holds no JSON object")}`, { hint: "give the path of the azine.json at the root of a Project that azine deployed" });
+  }
+
+  const read = linkSchema.pick({ names: true }).safeParse(upgraded);
+
+  if (!read.success) throw new AzineError("INVALID_ARGUMENTS", `azine can't use the naming conventions in ${file}: ${issuesText(read.error)}`, { next: { kind: "conventions-unusable" } });
+
+  return read.data.names ?? {};
+}
+
+/** Whether azine.json's JSON says that its Azure details are in the local file. */
+export function isTemplate(json: Json): boolean {
+  return linkSchema.pick({ template: true }).required().safeParse(json).success;
 }
 
 /** What azine.json's `apps[]` holds of each entry's folder and image, before its schema is read. */
@@ -589,6 +576,13 @@ function checkSettings(app: AppEntry): void {
  * lends it when read.
  */
 export function linkTextOf(value: Link, previous: string | null, formats: Formats = releaseFormats): string {
+  const written = writtenLink(value, formats);
+
+  return fileText(previous === null ? written : orderedLike(upgradedLink(parseJson(previous), formats), written, linkSchema), previous);
+}
+
+/** The Link as JSON at the newest of `formats`, as it is written: a `--from` job's entry without the `path` its App lends it. */
+export function writtenLink(value: Link, formats: Formats): JsonObject {
   const apps = value.apps.map((entry) => {
     if (entry.from === undefined) return entry;
 
@@ -599,16 +593,19 @@ export function linkTextOf(value: Link, previous: string | null, formats: Format
 
   // As JSON, which leaves out a key given as undefined.
   // Always the newest format, over the previous text upgraded to it, so a key a step renamed keeps its place.
-  const written = z.json().parse(JSON.parse(JSON.stringify({ ...value, version: newestOf(formats, "azine.json"), apps })));
+  return jsonObject.parse(JSON.parse(JSON.stringify({ ...value, formatVersion: newestOf(formats, "azine.json"), apps })));
+}
 
-  const text = `${JSON.stringify(previous === null ? written : orderedLike(upgradedLink(parseJson(previous), formats), written, link), null, 2)}\n`;
+/** `json` as the text of a file that held `previous` (null for a new one). */
+export function fileText(json: Json, previous: string | null): string {
+  const text = `${JSON.stringify(json, null, 2)}\n`;
 
   // The line ending the file already uses, so a checkout git gave CRLF (core.autocrlf on Windows) isn't rewritten whole; LF for a new file.
   return previous?.includes("\r\n") === true ? text.replaceAll("\n", "\r\n") : text;
 }
 
 /** The schema under its `.optional()`s. */
-function unwrapped(schema: z.core.$ZodType): z.core.$ZodType {
+export function unwrapped(schema: z.core.$ZodType): z.core.$ZodType {
   return schema instanceof z.ZodOptional ? unwrapped(schema.unwrap()) : schema;
 }
 
@@ -616,7 +613,7 @@ function unwrapped(schema: z.core.$ZodType): z.core.$ZodType {
  * `next` in `previous`'s key order, both read by `schema` (`linkTextOf`).
  * Under a level the schema doesn't know (`schema` undefined), `next` as it is.
  */
-function orderedLike(previous: Json, next: Json, schema: z.core.$ZodType | undefined): Json {
+export function orderedLike(previous: Json, next: Json, schema: z.core.$ZodType | undefined): Json {
   const read = schema === undefined ? undefined : unwrapped(schema);
 
   if (Array.isArray(previous) && Array.isArray(next) && read instanceof z.ZodArray) return entriesOrdered(previous, next, unwrapped(read.element));
@@ -631,6 +628,9 @@ function orderedLike(previous: Json, next: Json, schema: z.core.$ZodType | undef
 
     return keysOrdered(before, after, (key) => (Object.hasOwn(fields, key) ? fields[key] : undefined), Object.keys(fields));
   }
+
+  // One value or one for each Stage (`tags`, `names`): the object keeps its order.
+  if (read instanceof z.ZodUnion) return orderedLike(previous, next, read.options.find((option) => option instanceof z.ZodObject));
 
   // A map (`stages.production.dnsZones`, an App's `env`): every key is one azine wrote.
   if (read instanceof z.ZodRecord) return keysOrdered(before, after, () => read.valueType);
@@ -690,24 +690,168 @@ function keysOrdered(previous: JsonObject, next: JsonObject, schemaOf: (key: str
 export type StagePlace = Link["stages"]["production"];
 
 /**
- * Where the Stage's resources are: production's as linked; a Preview's in
- * the Preview group, with production's subscription, region, Environment,
- * registry and network, none of them picked as existing for it. `previewGroup`: the one
- * azine.json links, else `--preview-group`'s, else `<group>-preview`.
+ * Where a Preview's resources are: in the Preview group `previewGroup`
+ * (`projectPreviewGroup`), with production's subscription, region, Environment,
+ * registry and network, none of them picked as existing for it.
  */
-export function stagePlace(link: Link, stage: Stage, previewGroup?: string): StagePlace {
-  const production = link.stages.production;
+export function previewPlace(link: Link, previewGroup: string): StagePlace {
+  const { existing: _production, ...shared } = link.stages.production;
 
-  if (stage.kind === "production") return production;
-
-  const { existing: _production, ...shared } = production;
-
-  return { ...shared, resourceGroup: stageGroup(stage, production.resourceGroup, link.stages.preview?.resourceGroup ?? previewGroup) };
+  return { ...shared, resourceGroup: previewGroup };
 }
 
-/** The Preview group a Link names: the one azine.json links, else `<group>-preview`, in production's subscription. */
-export function linkedPreviewGroup(link: Link): PreviewGroup {
-  return previewGroup(link.stages.production, link.stages.preview?.resourceGroup);
+/** How the resources of the Project a Link describes are named, the names it saves among them. */
+export function namingOf(link: Link): Naming {
+  const { production, preview } = link.stages;
+
+  return {
+    projectId: link.projectId,
+    project: link.name,
+    older: link.namingScheme === 1,
+    region: production.region,
+    // Those that differ from azine's own: the file lists the others too.
+    conventions: link.names === undefined ? undefined : withConventions(link.names),
+    saved: {
+      logAnalytics: production.logAnalytics,
+      vnet: production.vnet,
+      ciIdentity: production.ciIdentity,
+      previewIdentity: preview?.identity,
+      previewCiIdentity: preview?.ciIdentity,
+      envHolder: preview?.envHolder,
+    },
+    settled: [
+      // Written before the deploy that made them wrote to Azure, with any name that isn't the convention's.
+      ...(production.environment === undefined ? [] : ["log-analytics" as const]),
+      ...(production.network === "vnet" ? ["vnet" as const] : []),
+      ...(link.ci === undefined ? [] : ["ci-identity" as const]),
+      ...(link.ci?.previews === "pull-request" ? ["preview-ci-identity" as const] : []),
+      // A key kept for Previews or Development is in the env holder.
+      ...(link.apps.some((app) => Object.values(app.env ?? {}).some((scopes) => scopes.some((scope) => heldScopes.includes(scope)))) ? ["env-holder" as const] : []),
+    ],
+    apps: link.apps.map((app) => ({
+      name: app.name,
+      job: app.kind === "job",
+      functionApp: targetOf(app).ownKinds.includes("storage-account"),
+      saved: { resource: app.containerApp, identity: app.identity, functionPlan: app.functionPlan, storageAccount: app.storageAccount },
+    })),
+  };
+}
+
+/**
+ * `link` with the names a deploy's Plan gives that their conventions don't:
+ * one taken by something else, or cut to fit. Written before the deploy's
+ * first write, so the next one, from here or a clone, finds what it made.
+ */
+export async function withPlannedNames(link: Link, plan: { stage: Pick<Stage, "kind">; items: readonly PlanItem[] }): Promise<Link> {
+  const naming = namingOf(link);
+
+  if (naming.older) return link;
+
+  const production = plan.stage.kind === "production";
+  // An App's by any owner: an identity a platform team made is the App's too. The Project's only when azine made it.
+  const own = (kind: ResourceKind, app?: string) => plan.items.find((entry) => entry.kind === kind && entry.app === app && (app !== undefined || entry.ownership === "owned"))?.name;
+  const differing = async (planned: string | undefined, choice: Promise<NameChoice>) => (planned === undefined || planned === (await choice).name ? undefined : planned);
+
+  // One the Plan has for its tags alone isn't made here: an Environment handed over came with another Project's name on it, and is found by its tag.
+  const environmentThere = plan.items.some((entry) => entry.kind === "environment" && entry.action !== "create" && entry.reason !== failedReason);
+
+  const [logAnalytics, vnet, identity, envHolder] = await Promise.all([
+    production && !environmentThere ? differing(own("log-analytics"), workspaceChoice(naming, "")) : undefined,
+    production ? differing(own("virtual-network"), vnetChoice(naming, null)) : undefined,
+    production ? undefined : differing(own("identity"), previewIdentityChoice(naming)),
+    differing(own("env-holder"), envHolderChoice(naming)),
+  ]);
+
+  const apps = await Promise.all(
+    link.apps.map(async (app) => {
+      if (!production) return app;
+
+      const project = { stage: productionStage, app: app.name };
+      // As if it were the only App: a storage account's name that has the hash for another App's sake is saved, so it stays when that App goes.
+      const alone = { ...naming, apps: naming.apps.filter((entry) => entry.name === app.name) };
+      const functions = functionAppChoices(alone, project, link.stages.production.resourceGroup);
+
+      const [appIdentity, functionPlan, storageAccount] = await Promise.all([
+        differing(own("identity", app.name), appIdentityChoice(naming, project)),
+        differing(own("functions-plan", app.name), functions.then((names) => names.plan)),
+        differing(own("storage-account", app.name), functions.then((names) => names.storage)),
+      ]);
+
+      return { ...app, ...(appIdentity !== undefined && { identity: appIdentity }), ...(functionPlan !== undefined && { functionPlan }), ...(storageAccount !== undefined && { storageAccount }) };
+    }),
+  );
+
+  const { preview } = link.stages;
+
+  return {
+    ...link,
+    apps,
+    stages: {
+      ...link.stages,
+      production: { ...link.stages.production, ...(logAnalytics !== undefined && { logAnalytics }), ...(vnet !== undefined && { vnet }) },
+      ...(preview !== undefined && { preview: { ...preview, ...(identity !== undefined && { identity }), ...(envHolder !== undefined && { envHolder }) } }),
+    },
+  };
+}
+
+/** `link` with the names of what CI's setup made that their conventions don't give (`CiNames`); the Previews' only once a Preview group is linked. */
+export async function withCiNames(link: Link, names: { production: string; preview: string; previewIdentity: string }): Promise<Link> {
+  const naming = namingOf(link);
+
+  if (naming.older) return link;
+
+  const [production, preview, identity] = await Promise.all([ciIdentityChoice(naming, "production"), ciIdentityChoice(naming, "preview"), previewIdentityChoice(naming)]);
+  const { stages } = link;
+
+  return {
+    ...link,
+    stages: {
+      ...stages,
+      production: { ...stages.production, ...(names.production !== production.name && { ciIdentity: names.production }) },
+      ...(stages.preview !== undefined && { preview: { ...stages.preview, ...(names.previewIdentity !== identity.name && { identity: names.previewIdentity }), ...(names.preview !== preview.name && { ciIdentity: names.preview }) } }),
+    },
+  };
+}
+
+/** How the resources of a Project not deployed yet are named: by `conventions`, this machine's, nothing saved. `region`: where it goes, once that is settled. */
+export function newNaming(projectId: string, project: string, conventions: NamingConventions, region: string | undefined): Naming {
+  return { projectId, project, older: false, region, conventions, saved: {}, apps: [] };
+}
+
+/** `naming` with the Apps a deploy adds to the Project, after those it has. */
+export function withNewApps(naming: Naming, apps: readonly { name: string; job: boolean; functionApp: boolean }[]): Naming {
+  const added = apps.filter((app) => !naming.apps.some((entry) => entry.name === app.name));
+
+  return { ...naming, apps: [...naming.apps, ...added.map((app) => ({ ...app, saved: {} }))] };
+}
+
+/**
+ * The Project's Preview group, in production's subscription: the one
+ * azine.json links, else `named` (`--preview-group`), else the one named by
+ * its convention, or with the hash when another Project has that one.
+ */
+export async function projectPreviewGroup(arm: ArmClient, naming: Naming, production: { subscription: string; resourceGroup: string }, named?: string): Promise<PreviewGroup> {
+  if (named !== undefined) return previewGroupNamed(production.subscription, named);
+
+  const id = await settledId(arm, await previewGroupChoice(naming, production.resourceGroup), {
+    idOf: (name) => previewGroupNamed(production.subscription, name).id,
+    apiVersion: apiVersions.resourceGroup,
+    projectId: naming.projectId,
+    // One with no azine tag is the platform team's, made for the Previews.
+    usable: () => Promise.resolve(true),
+  });
+
+  return previewGroupNamed(production.subscription, nameOf(id));
+}
+
+/** The Preview group's name before Azure is read, for a question or a refusal ahead of the login: the one azine.json links, else `asked`, else its convention's. */
+export async function previewGroupToRead(link: Link, asked?: string): Promise<string> {
+  return link.stages.preview?.resourceGroup ?? asked ?? (await previewGroupChoice(namingOf(link), link.stages.production.resourceGroup)).name;
+}
+
+/** The Preview group of a Link's Project (`projectPreviewGroup`): the one it links, else `asked` (`--preview-group`), else by its name. */
+export function linkedPreviewGroup(arm: ArmClient, link: Link, asked?: string): Promise<PreviewGroup> {
+  return projectPreviewGroup(arm, namingOf(link), link.stages.production, link.stages.preview?.resourceGroup ?? asked);
 }
 
 /** The Project a Link names, as the login it deployed with is remembered by; null for a folder not linked yet. */

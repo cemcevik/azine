@@ -41,6 +41,15 @@ process.exitCode = await run(process.argv.slice(2), {
   clock: { now: () => Date.now(), sleep, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone },
   findDocker: () => lookUpDocker(process.env),
   configFolder: configFolder(process.env, { home: homedir(), platform: process.platform }),
+  onCrash: (print) => {
+    const ended = (fault: string) => {
+      print(fault);
+      process.exit(1);
+    };
+
+    process.on("uncaughtException", (fault) => ended(Bun.inspect(fault)));
+    process.on("unhandledRejection", (fault) => ended(Bun.inspect(fault)));
+  },
   atExit: (task) => process.on("exit", task),
   formats: releaseFormats,
   processes: hostProcesses(),

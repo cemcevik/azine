@@ -2,14 +2,11 @@
 // (packages/cli/skill/SKILL.md) with the azine version filled in, and
 // `references/`, selected user docs pages copied in. One builder makes both
 // copies: the one this binary embeds, at its own version, and the repo's
-// copy under skills/azine/ for `npx skills add`, at the repo's version
-// (`bun run docs` writes it; `bun run docs --check` fails when it is stale).
+// copy under skills/azine/ for `npx skills add`, at the repo's version.
 //
-// The binary embeds the pages from that committed copy, skills/azine/references/,
-// not from content/docs/: the public tree carries skills/ and no content/, and
-// must build on its own. `bun run docs` regenerates the references from
-// content/docs/ and `docs --check` keeps them equal, so the embedded pages are
-// the docs pages with their links rewritten, as buildSkill makes them.
+// The binary embeds the pages from that committed copy, skills/azine/references/:
+// the pages of azine.dev/docs with their links rewritten, as buildSkill makes
+// them.
 
 import ci from "../../../skills/azine/references/ci.md" with { type: "text" };
 import concepts from "../../../skills/azine/references/concepts.md" with { type: "text" };
@@ -26,7 +23,7 @@ export const skillFolder = "skills/azine";
 /** The template's path from the repo's root. */
 const skillTemplate = "packages/cli/skill/SKILL.md";
 
-/** The docs pages the skill carries in `references/` (the concepts, the error codes, Previews, env, CI; and telemetry, for a person who asks what azine sends or to turn it off), by their path from the repo's root, and each one's name there. */
+/** The docs pages the skill carries in `references/` (the concepts, the error codes, Previews, env, CI; and telemetry, for a person who asks what azine sends or to turn it off), by the source of each, and its name there. */
 export const skillReferences = [
   { source: "content/docs/concepts.md", name: "concepts.md" },
   { source: "content/docs/reference/errors.md", name: "errors.md" },

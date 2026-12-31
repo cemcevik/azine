@@ -1,14 +1,15 @@
-import { appendFile, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 
-import { AzineError, GitHubClient, mergedPullRequest, prCommentAuthor, prFailedRow, prRowsOf, upsertPrComment } from "@azine/engine";
+import { AzineError, GitHubClient, mergedPullRequest, prCommentAuthor, prFailedRow, prCommentStateSchema, prRowsOf, upsertPrComment, withoutSignInIds } from "@azine/engine";
 import { z } from "zod";
 
+import { writeRunnerFile } from "./ci-hiding.ts";
 import { ciRunOf } from "./ci-run.ts";
 import { githubClient } from "./deps.ts";
 
-import type { Invocation } from "./cli.ts";
+import type { Invocation, Io } from "./cli.ts";
 import type { DeployNotice, DeployResult } from "./deploy-state.ts";
-import type { GitHubRepoName, PrCommentChange, PrRow, PrSignIn } from "@azine/engine";
+import type { GitHubRepoName, PrCommentChange, PrCommentState, PrRow, PrSignIn } from "@azine/engine";
 
 // The pull request comment from a CI run: a Preview deploy sets its Apps
 // to 🔄 before the Plan
@@ -203,7 +204,14 @@ export class PrComment {
 
     this.#number = number;
 
-    await upsertPrComment(client, { repository, number, branch: this.#branch, commit: this.#commit }, change, { create, author: () => this.#author(client) });
+    await upsertPrComment(client, { repository, number, branch: this.#branch, commit: this.#commit }, change, { create, author: () => this.#author(client), shown: (state) => this.#shown(state) });
+  }
+
+  /** The comment as this run may show it: a Template's without IDs and the names of resources, in the state its marker carries too. */
+  #shown(state: PrCommentState): PrCommentState {
+    const { hiding } = this.#invocation.io;
+
+    return hiding === undefined ? state : prCommentStateSchema.parse(hiding.json(withoutSignInIds(state)));
   }
 
   /** The login the token's comments carry, lowercased, asked once a run. */
@@ -234,11 +242,10 @@ function firstUrl(result: DeployResult): string | null {
  * "Workflow commands", setting an output parameter). The
  * first App with an address gives it.
  */
-export async function writePreviewOutput(env: Record<string, string | undefined>, result: DeployResult): Promise<void> {
-  const file = env.GITHUB_OUTPUT ?? "";
+export async function writePreviewOutput(io: Pick<Io, "env" | "hiding">, result: DeployResult): Promise<void> {
   const url = firstUrl(result);
 
-  if (ciRunOf(env) === null || file === "" || url === null || /[\r\n]/.test(url)) return;
+  if (ciRunOf(io.env) === null || url === null || /[\r\n]/.test(url)) return;
 
-  await appendFile(file, `url=${url}\n`);
+  await writeRunnerFile(io, "GITHUB_OUTPUT", `url=${url}`);
 }

@@ -2,8 +2,8 @@
 // values, send the change as the Target writes it, then wait until the App
 // runs the new values: a new revision when the App's env vars changed (keys
 // added or removed), else a restart of the revision that serves (only values
-// changed). Nothing changed → nothing sent. The CLI's env commands and later
-// the dashboard call it; it never reads files or the terminal.
+// changed). Nothing changed → nothing sent. The CLI's env commands call it; it
+// never reads files or the terminal.
 
 import { z } from "zod";
 
@@ -19,8 +19,8 @@ import type { ErrorExtra } from "./errors.ts";
 import type { AzureEnv, EnvChange, EnvChangeSummary, EnvListed } from "./env-change.ts";
 import type { EnvRead, Target, TargetName } from "./target.ts";
 
-/** The App an env command works on: the Target it runs on, its own resource's ID (from the Target's `appId`) and name, and the App's name in `azine.json`. */
-export type DeployedApp = { target: TargetName; id: string; name: string; app: string };
+/** The App an env command works on: the Target it runs on, its own resource's ID (from the Target's `appId`) and name, the App's name in `azine.json`, and its Project's ID, which the resource's tags must name. */
+export type DeployedApp = { target: TargetName; id: string; name: string; app: string; projectId: string };
 
 /**
  * The Target an env command reaches the App through: a job's when its own
@@ -52,6 +52,11 @@ type ApplyDeps = Pick<EngineDeps, "clock" | "fetch" | "logger">;
  */
 export async function readDeployedEnv(arm: ArmClient, app: DeployedApp): Promise<AzureEnv> {
   return (await readWithoutValues(arm, app)).values();
+}
+
+/** The names of the keys the App has in Azure, read without their values where the Target can; none when the App isn't there. */
+export async function readDeployedNames(arm: ArmClient, app: DeployedApp): Promise<string[]> {
+  return (await targetOfApp(app).env.read(arm, app))?.names ?? [];
 }
 
 /**
@@ -139,7 +144,7 @@ export async function readDeployedListing(arm: ArmClient, app: DeployedApp): Pro
 /**
  * Sends `change` in one PUT and waits until the App runs it: a template
  * change until its new revision is the latest ready one and the URL
- * answers, as a deploy waits; a secret-only change until every replica of
+ * answers (an App with a public one), as a deploy waits; a secret-only change until every replica of
  * the restarted revision was made after the restart and runs.
  */
 export async function writeEnvChange(arm: ArmClient, deps: ApplyDeps, cloud: CloudProfile, app: DeployedApp, azure: AzureEnv, change: EnvChange): Promise<EnvApplied> {
@@ -151,9 +156,10 @@ export async function writeEnvChange(arm: ArmClient, deps: ApplyDeps, cloud: Clo
 
   if (!change.templateChanged) return { ...summary, applied: "restart", revision: await target.env.restart(arm, deps, cloud, app) };
 
-  const { revision, fqdn } = await target.waitHealthy(arm, deps, cloud, app, { firstDeploy: false });
+  const { revision, fqdn, internal } = await target.waitHealthy(arm, deps, cloud, app, { firstDeploy: false });
 
-  if (fqdn !== null) await target.urlAnswers(deps, cloud, fqdn, { revision, previousImage: azure.image });
+  // An App only its Environment's other Apps reach can't be asked from here.
+  if (fqdn !== null && internal !== true) await target.urlAnswers(deps, cloud, fqdn, { revision, previousImage: azure.image });
 
   return { ...summary, applied: "revision", revision };
 }

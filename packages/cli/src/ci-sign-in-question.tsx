@@ -1,10 +1,9 @@
 import { plain, redirectRoleName } from "@azine/engine";
 
-import { Cancelled } from "./tui/look.tsx";
-import { AnswerLine, choose } from "./tui/questions.tsx";
+import { AnswerLine } from "./tui/questions.tsx";
 
 import type { SignIn, SignInRead } from "@azine/engine";
-import type { Io } from "./cli.ts";
+
 import type { Option } from "./tui/choose.tsx";
 import type { ReactNode } from "react";
 
@@ -28,8 +27,8 @@ const answeredAs: Record<SignIn, string> = {
 };
 
 /** The question's `✓` row, its label in the history's label column like every other answer. */
-function SignInLine({ mode }: { mode: SignIn }) {
-  return <AnswerLine label="Preview sign-in" value={answeredAs[mode]} />;
+function SignInLine({ mode, from }: { mode: SignIn; from?: string | undefined }) {
+  return <AnswerLine label="Preview sign-in" value={answeredAs[mode]} note={from} />;
 }
 
 /** "web uses a login", "web, admin use a login". */
@@ -64,14 +63,9 @@ function signInOptions(read: SignInRead, line: string | null, identity: string, 
   return [...kept, { value: "per-preview", label: labels["per-preview"], detail: `gives ${plain(identity)}:`, more: grant }];
 }
 
-/** The question as it is put: its title, subtitle, answers, and the `✓` line of an answer (a first deploy puts it in its question flow). */
+/** The question as it is put: its title, subtitle, answers, and the `✓` line of an answer (for a question flow), with where it came from when nobody was asked. */
 export function signInChoices(read: SignInRead, line: string | null, identity: string, apps: string[], withProduction = true) {
-  return { title, subtitle: `(${usesLogin(apps)})`, options: signInOptions(read, line, identity, withProduction), answered: (mode: SignIn): ReactNode => <SignInLine mode={mode} /> };
+  return { title, subtitle: `(${usesLogin(apps)})`, options: signInOptions(read, line, identity, withProduction), answered: (mode: SignIn, from?: string): ReactNode => <SignInLine mode={mode} from={from} /> };
 }
 
-/** Asks how Previews sign in; ctrl+c leaves with nothing changed. */
-export async function askSignIn(io: Io, read: SignInRead, line: string | null, identity: string, apps: string[], withProduction = true): Promise<SignIn> {
-  const { options, answered, ...put } = signInChoices(read, line, identity, apps, withProduction);
 
-  return choose<SignIn>(io, { ...put, options, start: 0, answered }, new Cancelled("Aborted.", "Nothing was changed."));
-}

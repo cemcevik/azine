@@ -1,6 +1,6 @@
 // Env scopes as people give them: `--scope`, the scope flags, and the
-// notice of keys gone to Production alone. The scope rules themselves are
-// the engine's (`env-scoped.ts`), so the dashboard applies the same ones.
+// notice of keys gone to Production alone. The scope rules themselves are the
+// engine's (`env-scoped.ts`).
 
 import { AzineError, envScopes, scopeNames, scopeWords } from "@azine/engine";
 

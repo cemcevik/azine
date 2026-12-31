@@ -1,12 +1,12 @@
 import { printJson } from "./json-print.ts";
 import { useEffect, useState } from "react";
 
-import { ArmClient, AzineError, appObject, jobRunLogs, jobToRun, plain, portalLink, productionStage, projectOf, readJobRun, runFailure, stagePlace, startJobRun, waitJobRun, appResourceId } from "@azine/engine";
+import { appObject, ArmClient, AzineError, jobRunLogs, jobToRun, plain, portalLink, projectOf, readJobRun, runFailure, startJobRun, waitJobRun } from "@azine/engine";
 import { Text } from "ink";
 
 import { armDeps } from "./deps.ts";
 import { namedJob } from "./job.tsx";
-import { findLink, groupIdAt } from "./link.ts";
+import { deployedAppOf, findLink } from "./link.ts";
 import { loginForSubscription } from "./login/project.ts";
 import { logsBlock, logsRows } from "./logs-block.ts";
 import { inMargin, whileWorking } from "./tui/look.tsx";
@@ -86,11 +86,11 @@ export async function jobRun(invocation: Invocation): Promise<number> {
 
   const { link } = found;
   const entry = namedJob(link, name, notAJobToRun(name));
-  const stage = stagePlace(link, productionStage);
+  const stage = link.stages.production;
   const login = await loginForSubscription(invocation, projectOf(link), stage.subscription);
   const arm = new ArmClient(armDeps(invocation, login.credential), invocation.cloud);
-  const id = appResourceId(entry, groupIdAt(stage));
-  const job = await jobToRun(arm, id, name);
+  const job = await jobToRun(arm, await deployedAppOf(arm, link, entry));
+  const { id } = job;
   const startedAt = io.clock.now();
   const execution = await startJobRun(arm, job);
   const portal = portalLink(invocation.cloud, id);

@@ -5,24 +5,22 @@
 // vertex that failed gets an excerpt as a `------` block (` > <name>:`, its
 // last lines with their time prefixes). A failed build ends with
 // `ERROR: failed to solve`; a vertex can fail without failing the build
-// (`importing cache manifest …` on a cold cache). Recorded 2026-11-16 from
-// docker 27's CLI driving the pinned BuildKit in a container on this
-// machine, as the task's build step does, and seen in ACR Tasks' run logs.
-// Each change is a
+// (`importing cache manifest …` on a cold cache). Observed 2026-11-16 with
+// docker 27's CLI driving the pinned BuildKit in a container, as the task's
+// build step does, and seen in ACR Tasks' run logs. Each change is a
 // `build.step` entry in the deploy log, a failure's excerpt a
-// `build.excerpt`, so the checklist, `azine status` and the dashboard read
-// the steps without a BuildKit parser of their own. The build module
-// shares it; only the build in Azure uses it (local builds keep their one
-// tail line).
+// `build.excerpt`, so the checklist and `azine status` read the steps without a
+// BuildKit parser of their own. The build module shares it; only the build in
+// Azure uses it (local builds keep their one tail line).
 //
 // A Railpack App's build in Azure has a `recipe` sub-step too: the task's `prepare` step, from the
 // agent's `Executing step ID: prepare` to its `Executing step ID: build`,
 // its detail read from the plan `railpack prepare` prints (`Packages`
-// rows, `Using npm package manager`, `Detected Node`; seen 2026-11-16 with
-// Railpack 0.42.0 on this machine and in the docker CLI image). That plan's
-// `Steps` name each step's commands (`▸ install`, `$ npm install`), which
-// are the names Railpack's frontend gives BuildKit's vertices
-// (`#19 npm install`): such a vertex is a sub-step labelled by its step.
+// rows, `Using npm package manager`, `Detected Node`; observed 2026-11-16 with
+// Railpack 0.42.0). That plan's `Steps` name each step's commands (`▸ install`,
+// `$ npm install`), which are the names Railpack's frontend gives BuildKit's
+// vertices (`#19 npm install`): such a vertex is a sub-step labelled by its
+// step.
 import { tailLines } from "./local.ts";
 import { fetchFailure } from "./railpack-tool.ts";
 import { prepareMarkers } from "./task.ts";

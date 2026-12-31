@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 
-import { windowsProgram } from "./command.ts";
+import { childEnv, windowsProgram } from "./command.ts";
 import { driverCommand } from "./deploy-state.ts";
 
 import type { Processes, Running } from "./cli.ts";
@@ -41,7 +41,7 @@ export function tasklistImage(output: string): string | null {
  */
 async function runningOnWindows(pid: number, ownImage: string): Promise<Running | null> {
   try {
-    const child = Bun.spawn([windowsProgram(process.env, "tasklist.exe"), "/FI", `PID eq ${String(pid)}`, "/FO", "CSV", "/NH"], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true });
+    const child = Bun.spawn([windowsProgram(process.env, "tasklist.exe"), "/FI", `PID eq ${String(pid)}`, "/FO", "CSV", "/NH"], { env: childEnv(process.env), stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true });
     const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 
     if (exitCode !== 0) return "unknown";
@@ -53,6 +53,32 @@ async function runningOnWindows(pid: number, ownImage: string): Promise<Running 
     return image.toLowerCase() === ownImage.toLowerCase() ? "unknown" : null;
   } catch {
     return "unknown";
+  }
+}
+
+/** How often a command line still empty is read, 5 ms apart: a second in all. */
+const emptyReads = 200;
+
+/**
+ * A process's `/proc/<pid>/cmdline` (`read` reads a file of that folder);
+ * null when there is none. Linux shows an empty one for a process that
+ * exited but isn't reaped yet (state Z in `stat`), and also for one that is
+ * still starting its program, for up to 15 ms on a busy machine (observed
+ * 2026-12-28): that one is alive, and is read again until its command line
+ * is there.
+ */
+export async function commandLine(read: (name: "cmdline" | "stat") => Promise<string | null>): Promise<string | null> {
+  for (let left = emptyReads; ; left -= 1) {
+    const cmdline = await read("cmdline");
+
+    if (cmdline !== "" || left === 0) return cmdline;
+
+    // The state follows the program's name, which is in parentheses and may hold any character.
+    const state = /\) (\S)[^)]*$/.exec((await read("stat")) ?? "")?.[1];
+
+    if (state === undefined || state === "Z" || state === "X") return cmdline;
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
 
@@ -69,6 +95,7 @@ export function hostProcesses(platform: NodeJS.Platform = process.platform): Pro
     startDriver: (input, deployId) => {
       const [command, ...args] = selfCommand(process.argv, process.execPath);
       // Its own session (detached), so a closed terminal's hangup doesn't reach it; nothing of this process's terminal is kept.
+      // The whole environment, as it is azine itself: it reads a Template's local file from there.
       const child = spawn(command, [...args, driverCommand, deployId], { cwd: process.cwd(), env: process.env, detached: true, windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
 
       child.stdin?.end(input);
@@ -87,7 +114,7 @@ export function hostProcesses(platform: NodeJS.Platform = process.platform): Pro
 
       if (platform === "win32") return runningOnWindows(pid, basename(process.execPath));
 
-      const cmdline = await readFile(`/proc/${String(pid)}/cmdline`, "utf8").catch(() => null);
+      const cmdline = await commandLine((name) => readFile(`/proc/${String(pid)}/${name}`, "utf8").catch(() => null));
 
       // Only Linux has /proc: there a process without an entry is gone; elsewhere what it runs can't be told.
       if (cmdline === null) return platform === "linux" ? null : "unknown";
@@ -113,6 +140,23 @@ export function hostProcesses(platform: NodeJS.Platform = process.platform): Pro
         process.off("SIGTERM", cancel);
         process.off("SIGINT", cancel);
         process.off("SIGHUP", ignore);
+      };
+    },
+    onStop: (say) => {
+      const stopped = (code: number) => () => {
+        say();
+        process.exit(code);
+      };
+
+      // As a shell reports a process a signal ended: 128 and the signal's number.
+      const [interrupted, terminated] = [stopped(130), stopped(143)];
+
+      process.on("SIGINT", interrupted);
+      process.on("SIGTERM", terminated);
+
+      return () => {
+        process.off("SIGINT", interrupted);
+        process.off("SIGTERM", terminated);
       };
     },
   };

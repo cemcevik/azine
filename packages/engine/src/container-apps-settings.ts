@@ -52,7 +52,7 @@ export function containerAt(containers: readonly { name?: string | null | undefi
  * other field kept as Azure has it: replicas on `scale` (its rules kept;
  * scale rules stay in Azure), CPU and memory on azine's container, always
  * together. A container's `ephemeralStorage` is left out when CPU changes:
- * on the Consumption plan Azure sizes it from the CPU itself (a guess, not
+ * on the Consumption plan Azure sizes it from the CPU itself (assumed, not
  * observed).
  */
 export function sizedTemplate(template: Template, container: string, settings: AppSettings): Record<string, Json> {

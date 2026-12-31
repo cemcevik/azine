@@ -1,16 +1,20 @@
 import { join } from "node:path";
-import { ArmClient, AzineError, checkName, defaultTarget, nameRules, previewStage, productionStage, projectOf, stagePlace, targetNamed, isJob } from "@azine/engine";
+import { appNameProblem, appNameRule, ArmClient, AzineError, checkName, defaultTarget, nameRules, previewStage, productionStage, projectOf, targetNamed, isJob, previewPlace, previewGroupToRead } from "@azine/engine";
 import { detectBuild } from "./build/detect.ts";
 import { decideBuild } from "./build/choice.ts";
 import { appEntry, buildMethodOf, commandsFor, detectNone, missingCommands, routeTo, targetFlagOf, targetRefusal, versionRefusal, workspaceBuildOf, workspaceTargetRefusal } from "./build/route.ts";
 import { tasksRefusalAt } from "./build/no-tasks.ts";
 import { checkCiPin } from "./ci-pin.tsx";
 import { appRequired } from "./app-choice.tsx";
-import { appsAskedOf, checkAppNames, checkPreviewApps, firstDeployApps, librarySkippedNotice, linkedApps, settleApps, targetsHere } from "./deploy-apps.ts";
+import { copiedNetwork, isCopy, printCopyAlert } from "./deploy-copy.tsx";
+import { appsAskedOf, checkAppNames, checkCopyName, checkPreviewApps, firstDeployApps, librarySkippedNotice, linkedApps, settleApps, targetsHere } from "./deploy-apps.ts";
+import { EarlyQuestions } from "./deploy-early.ts";
 import { DeployLog, homeRelative, logFileOf } from "./deploy-log.ts";
 import { accessFlagOf, appRegistrationFlagOf } from "./deploy-logins.tsx";
 import { previewAccessFlag, previewRegistrationFlag } from "./preview-access.tsx";
-import { askAboutRunning, askStage, printCancelledDeploy, printLinked, printLoginsLine, printDefaultBranchStage, usableLogins } from "./deploy-screens.tsx";
+import { previewPeopleFlag } from "./preview-people.tsx";
+import { askAboutRunning, askStage, linkedNames, printCancelledDeploy, printLinked, printLoginsLine, printDefaultBranchStage, usableLogins } from "./deploy-screens.tsx";
+import { deployTags } from "./deploy-tags.tsx";
 import { givenNetwork, networkFlagsOf, networkOf, refuseContainerAppsFlags } from "./deploy-network.ts";
 import { givenCommands, settleMove, nameWithoutMove, settleRoute, lockfileToAsk, askedLockfileTarget } from "./deploy-route.ts";
 import { inProgress, lastStopped, readDeploy, runningDeploy, runningStep, stoppedStep } from "./deploy-state.ts";
@@ -20,22 +24,29 @@ import { checkCiRightsFor } from "./ci-run.ts";
 import { chosenEnvFiles, envChoiceOf, findEnvFiles } from "./env-files.ts";
 import { scopeFlag } from "./env-scopes.ts";
 import { stringValue } from "./flag-values.ts";
-import { findLink, readLink } from "./link.ts";
+import { runsInCi } from "./env-flags.ts";
+import { findProjectFiles, notDeployedHere, readLink } from "./link.ts";
+import { stopWhenUnsure, withLocalDetails } from "./local-details.tsx";
 import { currentBranch, defaultBranch, namedOrCurrentBranch, noBranchReason } from "./git.ts";
+import { onceBy } from "./once.ts";
 import { hasLoginFlags } from "./login/login.ts";
 import { listLogins } from "./login/logins.ts";
-import { loginForSubscription } from "./login/project.ts";
-import { readState, rememberedBuild } from "./machine-state.ts";
+import { loginForSubscription, loginsSeeing } from "./login/project.ts";
+import { mintedProjectId, readState, rememberedBuild } from "./machine-state.ts";
+import { visibilityForDeploy } from "./public-repo.tsx";
+import { printAzineVersion, azineVersionNotice, withRecordedAzine } from "./recorded-azine.tsx";
 import { envCommandInProgress, envCommandRunning } from "./project-lock.ts";
 import { printContinuing } from "./run-in-driver.ts";
 import { followAtTerminal } from "./status.ts";
 import { endedApps, PrComment } from "./pr-comment.ts";
 import { whileWorking } from "./tui/look.tsx";
+import { keepStanding } from "./tui/standing.ts";
 import { checkEnvironmentSubscription, isGuid, plain } from "@azine/engine";
 import { ago } from "./tui/time.ts";
 import { answersOf, linkedEnvironment } from "./deploy-answers.ts";
 import { planAndApply } from "./deploy-apply.ts";
 import { envFilesOf } from "./deploy-env.ts";
+import { skippedEnvOf } from "./deploy-env-values.tsx";
 
 import type { BuildDecision } from "./build/choice.ts";
 import type { Detected } from "./build/detect.ts";
@@ -45,8 +56,11 @@ import type { Invocation } from "./cli.ts";
 import type { CommandsGiven } from "./change-app.tsx";
 import type { RoutedApp, SettledRoute } from "./deploy-route.ts";
 import type { DeployNotice } from "./deploy-state.ts";
+import type { Login } from "./login/logins.ts";
+import type { Visibility } from "./public-repo.tsx";
 import type { BuildLocation } from "./machine-state.ts";
 import type { Link, Stage } from "@azine/engine";
+import type { ChosenApp } from "./deploy-apps.ts";
 import type { DeployApp } from "./deploy-settled.ts";
 
 /**
@@ -60,7 +74,7 @@ import type { DeployApp } from "./deploy-settled.ts";
  * branch to name (PREVIEW_NEEDS_BRANCH), and a Preview of a Project never
  * deployed (NOT_DEPLOYED), in words that fit its Apps' Targets.
  */
-async function stageOf(invocation: Invocation, link: Link | null, root: string, previewGroup: string | undefined): Promise<{ stage: Stage; notice: DeployNotice | null }> {
+async function stageOf(invocation: Invocation, link: Link | null, root: string, previewGroup: string | undefined, early: EarlyQuestions): Promise<{ stage: Stage; notice: DeployNotice | null }> {
   const { io, values } = invocation;
   const named = stringValue(values, "branch");
   const production = { stage: productionStage, notice: null };
@@ -93,7 +107,9 @@ async function stageOf(invocation: Invocation, link: Link | null, root: string, 
 
     if (!invocation.interactive) return { stage, notice: { kind: "preview-default", message: `Deploying ${plain(current.branch)}'s Preview: no terminal to ask. --prod deploys production instead.` } };
 
-    return (await askStage(invocation, current.branch, stagePlace(link, stage, previewGroup).resourceGroup)) === "preview" ? { stage, notice: null } : production;
+    const group = await previewGroupToRead(link, previewGroup);
+
+    return (await early.turns.ask(early.stage, (turn) => askStage(invocation, current.branch, group, turn))) === "preview" ? { stage, notice: null } : production;
   }
 
   const read = await namedOrCurrentBranch(named, root, io.env);
@@ -164,28 +180,85 @@ export function previewGroupOf(invocation: Invocation, link: Link | null, comman
  * for a Plan that creates or deletes, writes azine.json before the first
  * write, then applies the Plan: infrastructure, image, Container App, URL.
  * At a repo's root with no azine.json, every App root detection finds is
- * deployed as one Project.
+ * deployed as one Project. A person going back to a question asked before
+ * the Plan is worked out has it run again from here, the answers before
+ * that question standing: up to the yes to the Plan it changes nothing.
  */
 export async function deploy(invocation: Invocation): Promise<number | void> {
+  const { io } = invocation;
+
+  // Going back may have to draw again what stands above.
+  if (invocation.interactive) keepStanding(io);
+
+  // Before a copy's first question comes the one on restoring its local file, answered no.
+  const early = new EarlyQuestions(io, invocation.declinedRestore === true);
+
+  const reads: DeployReads = {
+    // With the lines they print, written again each time.
+    login: ({ link, subscription }) => early.logins.of(subscription ?? "").answer(io, undefined, () => loginForSubscription(invocation, projectOf(link), subscription)),
+    localDetails: ({ login, link }) => early.localDetails.answer(io, undefined, () => withLocalDetails(invocation, login, link)),
+    linkedNames: onceBy(({ subscription }) => subscription, ({ login, subscription }) => linkedNames(new ArmClient(armDeps(invocation, login.credential), invocation.cloud), subscription)),
+    visibility: onceBy((root) => root, (root) => visibilityForDeploy(invocation, root)),
+  };
+
+  try {
+    return await early.turns.untilAnswered(() => deployAsking(invocation, early, reads));
+  } catch (error) {
+    // Once its driver runs, a deploy's failure has it already.
+    if (!(error instanceof AzineError) || error.details?.["deployId"] !== undefined) throw error;
+
+    throw await withRecordedAzine(error, [error], io.cwd, io.env);
+  }
+}
+
+/** What a deploy reads before its Plan, each made once however often a person goes back. */
+type DeployReads = {
+  login: (of: { link: Link | null; subscription: string | undefined }) => Promise<Login>;
+  localDetails: (of: { login: Login; link: Link }) => ReturnType<typeof withLocalDetails>;
+  linkedNames: (of: { login: Login; subscription: string }) => ReturnType<typeof linkedNames>;
+  visibility: (root: string) => Promise<Visibility>;
+};
+
+async function deployAsking(invocation: Invocation, early: EarlyQuestions, reads: DeployReads): Promise<number | void> {
   const { io, values } = invocation;
+
   // Which Apps the command line names: --app, --all, or a folder; checked before anything else.
   const asked = await appsAskedOf(invocation);
   // The folder the deploy is about: the one named, else where it runs.
   const here = asked.folder ?? io.cwd;
   // azine.json sits at the Project's root, found from here up.
-  const located = await findLink(here, io);
-  const link = located?.link ?? null;
+  // A new copy where azine kept the folder's lost local file: by --new-copy, or a person's no to restoring it.
+  const newCopy = values["new-copy"] === true || invocation.declinedRestore === true;
+  const located = await findProjectFiles(here, io, { lost: newCopy ? "pass" : "stop" });
+  const saved = located?.read.link ?? null;
+  // A Template's folder without its local file: a copy, whose first deploy starts from what azine.json says.
+  const template = saved === null ? (located?.read.template ?? null) : null;
   const root = located?.root ?? here;
+
+  // The folder's own Project would be deployed in place of the new one asked for.
+  if (values["new-copy"] === true && saved !== null) {
+    throw new AzineError("INVALID_ARGUMENTS", `This folder already deploys the Project ${saved.name}, in the group ${saved.stages.production.resourceGroup}; --new-copy would not make another`, {
+      hint: "run azine deploy again without --new-copy to deploy that Project. For a new copy, clone the repository into another folder and run azine deploy there",
+    });
+  }
+
+  // In CI the Project is deployed and its file is what's missing: never a first deploy, whatever the flags.
+  if (template !== null && runsInCi(io.env)) throw notDeployedHere(io.env);
+
+  const copied = isCopy(template) ? template : null;
   // The Stage the deploy deploys: production, or with --preview the Preview of the branch git or --branch names, before any read of Azure.
-  const previewGroup = previewGroupOf(invocation, link);
-  const { stage, notice: stageNotice } = await stageOf(invocation, link, root, previewGroup);
+  const previewGroup = previewGroupOf(invocation, saved);
+  const { stage, notice: stageNotice } = await stageOf(invocation, saved, root, previewGroup, early);
 
   // --scope checked before any read of Azure.
   scopeFlag(invocation.values);
-  const place = link === null ? null : stagePlace(link, stage, previewGroup);
-  const answers = answersOf(invocation, place);
+  // And --skip-env, against the keys azine.json names.
+  const skippedEnv = skippedEnvOf(values, { template: template !== null || saved?.template === true, apps: (saved ?? template)?.apps ?? [] }, stage.kind === "preview");
+  const placeIn = async (at: Link) => (stage.kind === "production" ? at.stages.production : previewPlace(at, await previewGroupToRead(at, previewGroup)));
+  const savedPlace = saved === null ? null : await placeIn(saved);
+  const savedAnswers = answersOf(invocation, savedPlace, stage);
   const regionFlag = stringValue(values, "region");
-  const linkedRegion = place?.region;
+  const linkedRegion = savedPlace?.region;
 
   if (regionFlag !== undefined && linkedRegion !== undefined && regionFlag.toLowerCase() !== linkedRegion.toLowerCase()) {
     throw new AzineError("INVALID_ARGUMENTS", `This folder is linked to region ${linkedRegion} in azine.json; --region ${regionFlag} would move the Project`, {
@@ -195,31 +268,38 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
 
   // Checked with the other arguments, before a login: a wrong one is refused with or without one.
   const given = givenNetwork(invocation);
-  const network = networkOf(given, link, stringValue(values, "registry"));
-  const networkFlags = networkFlagsOf(given, network);
-  await checkAppNames(asked, link, root);
-  checkPreviewApps(asked, link, stage.kind === "preview");
+  networkOf(given, saved, stringValue(values, "registry"));
+  const { tags, notices: tagNotices } = deployTags(invocation, saved?.tags, stage.kind);
+  await checkAppNames(asked, saved, root);
+  checkPreviewApps(asked, saved, stage.kind === "preview");
   const accessFlag = accessFlagOf(invocation);
   appRegistrationFlagOf(invocation);
   // Checked before any read, as ci init would after the deploy.
   previewAccessFlag(invocation, "azine deploy");
   previewRegistrationFlag(invocation, "azine deploy");
+  previewPeopleFlag(invocation, "azine deploy");
   const targetFlag = targetFlagOf(stringValue(values, "target"));
   const newName = stringValue(values, "name");
 
-  // --name names the new App of a Target change; a first deploy has no App to move.
-  if (newName !== undefined && link === null) throw nameWithoutMove();
+  const projectName = projectNameFlag(invocation, saved);
 
-  for (const choice of ["resource-group", "environment", "registry"] as const) {
-    const value = answers[choice];
+  if (copied !== null) checkCopyName(newName, copied.apps);
 
-    if (value !== undefined && link === null) checkName(choice, value);
+  // --name names a first deploy's one App, or later the new App of a Target change.
+  if (newName !== undefined && saved === null && appNameProblem(newName) !== null) {
+    throw new AzineError("INVALID_ARGUMENTS", `--name ${newName} is not a valid App name: ${appNameRule}`, { hint: `run azine deploy again with --name set to a name of ${appNameRule}` });
   }
 
-  // An Environment named by its ID in another subscription, before a login when --subscription is given.
-  if (answers.environment !== undefined && answers.subscription !== undefined) checkEnvironmentSubscription(answers.environment, answers.subscription);
+  for (const choice of ["resource-group", "environment", "registry"] as const) {
+    const value = savedAnswers[choice];
 
-  const projectIdFlag = projectIdOf(invocation, link);
+    if (value !== undefined && saved === null) checkName(choice, value);
+  }
+
+  // An Environment named by its ID in another subscription, before a login when --subscription is given. A person's first deploy asks for another instead.
+  if (!(invocation.interactive && saved === null && values.yes !== true) && savedAnswers.environment !== undefined && savedAnswers.subscription !== undefined) checkEnvironmentSubscription(savedAnswers.environment, savedAnswers.subscription);
+
+  const projectIdFlag = projectIdOf(invocation, saved);
   const flag = buildFlagOf(invocation);
 
   // The env files --env-file names are read before anything else happens: one that isn't there is refused at once.
@@ -227,10 +307,10 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
   const named = envChoice === null ? null : await chosenEnvFiles(io.cwd, envChoice);
 
   // One deploy of a Project at a time on this machine: a person watches the running one, or cancels it and goes on.
-  const knownProjectId = link?.projectId ?? projectIdFlag ?? (await readState(io.configFolder)).unlinkedProjects?.[io.cwd];
+  const knownProjectId = saved?.projectId ?? projectIdFlag ?? (await mintedProjectId(io.configFolder, io.cwd, template !== null));
 
   if (knownProjectId !== undefined) {
-    const watched = await oneAtATime(invocation, knownProjectId);
+    const watched = await oneAtATime(invocation, knownProjectId, early);
 
     if (watched !== null) return watched;
   }
@@ -238,38 +318,66 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
   // Where the Project's last deploy stopped, if it did: the deploy's opening line.
   const continues = knownProjectId === undefined ? null : await lastStopped(io, knownProjectId, "deploy");
 
+  // Before anything is asked.
+  if (copied !== null && invocation.interactive) printCopyAlert(invocation);
+
+  const otherAzine = await azineVersionNotice(root, io.env);
+
+  printAzineVersion(invocation, otherAzine);
   printContinuing(invocation, "deploy", continues);
 
+  // The deploy that writes a new azine.json asks GitHub who will be able to read it, beside its other reads.
+  const seen = saved === null && template === null ? reads.visibility(root) : null;
+
   // The CI-pin check before any write and the deploy's own question: azine.json, the resources' tags and the env records.
-  const ciBump = await checkCiPin(invocation, { command: "deploy", root, writes: ["azine.json", "tag", "env-record"] });
+  // Not in a Template without CI of its own: a workflow there is the original's, which never runs in a copy.
+  const othersCi = template !== null || (saved?.template === true && saved.ci === undefined);
+  const ciBump = othersCi ? null : await checkCiPin(invocation, { command: "deploy", root, writes: ["azine.json", "tag", "env-record"] }, undefined, early);
 
   // A person's first deploy with several logins and none named asks which one, after the Detected summary.
-  const loginChoice =
-    invocation.interactive && link === null && !hasLoginFlags(invocation) && stringValue(values, "account") === undefined
+  const usable =
+    invocation.interactive && saved === null && !hasLoginFlags(invocation) && stringValue(values, "account") === undefined
       ? usableLogins(await listLogins(invocation), await readState(io.configFolder))
       : { logins: [], inUse: undefined };
 
-  // Only once the arguments hold: a wrong one is refused with or without a login.
-  const login = loginChoice.logins.length > 1 ? null : await loginForSubscription(invocation, projectOf(link), answers.subscription);
+  // With --subscription, only the logins that see it are asked between; with fewer than two, the login order's is checked against it as in a later deploy.
+  const loginChoice = savedAnswers.subscription === undefined || usable.logins.length < 2 ? usable : { ...usable, logins: await loginsSeeing(invocation, usable.logins, savedAnswers.subscription) };
 
-  if (login === null) printLoginsLine(invocation, loginChoice.logins.length);
+  // Only once the arguments hold: a wrong one is refused with or without a login.
+  const login = loginChoice.logins.length > 1 ? null : await reads.login({ link: saved, subscription: savedAnswers.subscription });
+
+  if (login === null) printLoginsLine(invocation, loginChoice.logins.length, savedAnswers.subscription !== undefined);
 
   // In CI, its role and assignment checked against this version's before anything is read for the Plan.
-  if (login !== null && link !== null && place !== null) await checkCiRightsFor(invocation, login, link, place, stage.kind);
+  if (login !== null && saved !== null && savedPlace !== null) await checkCiRightsFor(invocation, login, saved, savedPlace, stage.kind);
+
+  // A Template's local file that is older than its azine.json gets what it lacks from Azure; from here on the Link is that one. A copy has none yet, so nothing is looked for.
+  const completed = login === null || saved === null ? null : await reads.localDetails({ login, link: saved });
+  const link = completed?.link ?? saved;
+  const place = link === null ? null : await placeIn(link);
+  const answers = answersOf(invocation, place, stage);
+  const network = networkOf(given, link, stringValue(values, "registry"));
+  const networkFlags = networkFlagsOf(given, network, copied === null ? undefined : copiedNetwork(copied));
+  // The Apps azine.json lists; null where root detection finds them.
+  const listed = link ?? copied;
 
   // Which Apps, what each folder is and where it goes, from their files alone: a folder nothing builds is DETECT_NONE before Railpack runs or Azure is read for the Plan.
   // After the login, so a deploy without one is AUTH_REQUIRED wherever it runs.
   // A workspace's package chosen without the Apps question to leave it out is WORKSPACE_APP_UNSUPPORTED here, before anything is written; in a linked Project, once its Apps are settled.
-  const firstFound = link === null ? await firstDeployApps(here, asked, invocation.interactive && values.yes !== true, commandsFor(givenCommands(values), undefined, true)) : null;
-  const selection = link === null ? { apps: firstFound?.apps ?? [], ask: false, unlisted: [] } : await linkedApps(invocation, here, link, root, asked);
-  // The workspace libraries a first deploy skipped: a line each under Detected, a notice each for an agent; a later deploy says nothing of them.
-  const libraries = (firstFound?.libraries ?? []).map((library) => library.path);
+  const firstFound = listed === null ? await firstDeployApps(here, asked, invocation.interactive && values.yes !== true, commandsFor(givenCommands(values), undefined, true)) : null;
+  // A copy takes them all, wherever none is named: the setup is the author's whole one.
+  const asksWhich = copied === null || here !== root || asked.names.length > 0 ? asked : { ...asked, all: true };
+  const selection = listed === null ? { apps: namedByFlag(firstFound?.apps ?? [], { name: newName, app: asked.names[0], projectName }), ask: false, unlisted: [] } : await linkedApps(invocation, here, listed, root, asksWhich);
+  // The libraries a first deploy skipped: a line each under Detected, a notice each for an agent; a later deploy says nothing of them.
+  const libraries = firstFound?.libraries ?? [];
 
   // A later deploy at a terminal: where azine.json points, before the Apps question, the saved-Route question and the one-line Detected.
-  if (place !== null && invocation.interactive && login !== null) await printLinked(invocation, new ArmClient(armDeps(invocation, login.credential), invocation.cloud), place);
+  if (place !== null && invocation.interactive && login !== null) await printLinked(invocation, reads.linkedNames({ login, subscription: place.subscription }), place);
 
   // At the root of a Project of several, a person picks the Apps, then is asked about each folder azine.json doesn't list; elsewhere such a folder is a notice.
-  const { chosen, commands: changed, notices: listedNotices } = link === null ? { chosen: selection.apps, commands: new Map<string, CommandsGiven>(), notices: [] } : await settleApps(invocation, link, root, selection);
+  const { chosen, commands: changed, notices: listedNotices } = listed === null ? { chosen: selection.apps, commands: new Map<string, CommandsGiven>(), notices: [] } : await settleApps(invocation, listed, root, selection, early, copied === null);
+
+  if (completed !== null) stopWhenUnsure(invocation, completed, chosen.map((app) => app.name), stage.kind);
 
   // --access says who may visit the Apps the deploy names: at the root of several with no terminal, it names none.
   if (accessFlag !== undefined && !invocation.interactive && chosen.length > 1 && asked.names.length === 0 && !asked.all) throw appRequired(chosen, "deploy");
@@ -285,7 +393,7 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
     const given = changed.get(chosenApp.name) ?? {};
     // The Target asked for: the Hosted on row's pick, else --target; once chosen, the lockfile question doesn't ask it again.
     const target = given.target ?? targetFlag;
-    const routed = await settleRoute(invocation, chosenApp.name, chosenApp.found, chosenApp.linked, await findEnvFiles(join(root, chosenApp.path)), given, target);
+    const routed = await settleRoute(invocation, chosenApp.name, chosenApp.found, chosenApp.linked, await findEnvFiles(join(root, chosenApp.path)), given, target, copied !== null, early);
     // A Target the App can't run on, asked for or saved, is refused before anything is written.
     const refused = targetRefusal(chosenApp, routed.route);
 
@@ -305,7 +413,7 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
     };
 
     // A deployed App sent to another Target: a new App beside it, or (No) the App kept where it is.
-    const moved = await settleMove(invocation, chosenApp, routed, link, newName);
+    const moved = await settleMove(invocation, chosenApp, routed, link, newName, early);
 
     // No: the App stays on the Target azine.json saves, with the commands it has there; the saved-Route answer stands.
     if (moved === "kept") {
@@ -327,7 +435,7 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
       if (lockfile !== null) lockfiles.set(app.path, lockfile);
     }
 
-    const answered = target === undefined && link !== null ? await askedLockfileTarget(invocation, app, join(root, app.path), routed, chosen.length === 1) : { routed, shown: false };
+    const answered = target === undefined && link !== null ? await askedLockfileTarget(invocation, app, join(root, app.path), routed, chosen.length === 1, early) : { routed, shown: false };
 
     if (answered.shown) detectedShown = true;
 
@@ -335,8 +443,8 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
     routedApps.push({ ...app, routed: answered.routed, how: buildMethodOf(answered.routed.route, answered.routed.commands, inWorkspace), inWorkspace });
   }
 
-  // --name only beside a Target change: an App this deploy moves from the Target azine.json saves.
-  if (newName !== undefined && !routedApps.some((app) => app.movedFrom !== undefined)) throw nameWithoutMove();
+  // In a linked Project, --name only beside a Target change: an App this deploy moves from the Target azine.json saves.
+  if (newName !== undefined && link !== null && !routedApps.some((app) => app.movedFrom !== undefined)) throw nameWithoutMove();
 
   const functionApp = routedApps.find((app) => app.how.method === "azure");
   // A workspace's package on Functions: built on this machine into a flat folder, so where it builds matters.
@@ -400,10 +508,10 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
   if (localBuildIgnored !== undefined && invocation.interactive) io.stdout(`  ${localBuildIgnoredWords}\n`);
 
   const ignoredNotices: DeployNotice[] = localBuildIgnored === undefined || invocation.interactive ? [] : [{ kind: "local-build-ignored", app: localBuildIgnored.name, message: localBuildIgnoredWords }];
-  const notices: DeployNotice[] = [...(stageNotice === null ? [] : [stageNotice]), ...(firstFound?.libraries ?? []).map((library) => librarySkippedNotice(library)), ...listedNotices, ...ignoredNotices];
+  const notices: DeployNotice[] = [...(otherAzine === null ? [] : [otherAzine]), ...(stageNotice === null ? [] : [stageNotice]), ...(firstFound?.libraries ?? []).map((library) => librarySkippedNotice(library)), ...(completed?.notices ?? []), ...listedNotices, ...ignoredNotices, ...tagNotices];
 
   try {
-    const envs = await envFilesOf(io.cwd, root, chosen, envChoice, named);
+    const envs = await envFilesOf(io.cwd, root, chosen, envChoice, named, template !== null || link?.template === true, { command: "azine deploy", names: asked.names });
 
     const apps = routedApps.map((app, index): DeployApp => {
       const folder = join(root, app.path);
@@ -417,6 +525,7 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
       if (found.recipe.method === "railpack" && found.recipe.planFile !== null) preparedHere.set(JSON.stringify(found.recipe.commands), Promise.resolve());
 
       return {
+        askedAs: app.name,
         detected: { app: app.name, docker, location, recipe: found.recipe, route: app.routed.route, ...(app.path !== "." && { path: app.path }) },
         folder,
         env: envs[index] ?? { choice: null, found: { read: [], local: null, examples: [] }, folder, from: app.path, files: null, cwd: io.cwd },
@@ -463,7 +572,7 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
     if (stage.kind === "preview") await comment?.deploying(commented);
 
     try {
-      return await planAndApply(invocation, { link, stage, previewGroup, functionsOnly, root, answers, network, networkFlags, regionFlag, linkedRegion, projectIdFlag, build, containerAppsBuild, lockfiles, recipeHere, appsKept: { ticked: null, changes: {}, at: 0 }, login, loginChoice, detected: { ...first.detected, ...(libraries.length > 0 && { libraries }) }, detectedShown, apps, env: first.env, log: new DeployLog(invocation), continues, notices, accessFlag, comment, ciBump });
+      return await planAndApply({ ...invocation, ...(early.turns.leave !== undefined && { askedBefore: true as const }) }, { link, template, seen, listed: listed?.apps ?? [], stage, previewGroup, functionsOnly, root, answers, network, networkFlags, tags, regionFlag, linkedRegion, projectIdFlag, projectName, build, containerAppsBuild, lockfiles, recipeHere, appsKept: early.appsKept, login, loginChoice, detected: { ...first.detected, ...(libraries.length > 0 && { libraries }) }, detectedShown, apps, env: first.env, log: new DeployLog(invocation), continues, notices, accessFlag, comment, ciBump, skippedEnv }, early);
     } catch (error) {
       if (comment !== null) {
         await (stage.kind === "preview" ? comment.deployFailed(commented, error instanceof AzineError ? endedApps.safeParse(error.details?.["apps"]).data : undefined) : comment.production(null));
@@ -484,7 +593,7 @@ export async function deploy(invocation: Invocation): Promise<number | void> {
  * `DEPLOY_IN_PROGRESS`; a person watches it (returns the exit status) or
  * cancels it and goes on (returns null). Null too when none runs.
  */
-async function oneAtATime(invocation: Invocation, projectId: string): Promise<number | null> {
+async function oneAtATime(invocation: Invocation, projectId: string, early: EarlyQuestions): Promise<number | null> {
   const { io } = invocation;
   // An env command runs in the foreground for a minute at most: nothing to watch or cancel from here.
   const holder = await envCommandRunning(io, projectId);
@@ -498,7 +607,7 @@ async function oneAtATime(invocation: Invocation, projectId: string): Promise<nu
   if (!invocation.interactive) throw inProgress(running, "deploy");
 
   const step = runningStep(running) ?? "starting";
-  const answer = await askAboutRunning(invocation, { operation: running.operation, app: running.app, step, started: ago(running.startedAt, io.clock.now()) });
+  const answer = await askAboutRunning(invocation, { operation: running.operation, app: running.app, step, started: ago(running.startedAt, io.clock.now()) }, early.turns.leave);
 
   if (answer === "watch") return followAtTerminal(invocation, running);
 
@@ -537,6 +646,47 @@ function projectIdOf(invocation: Invocation, link: Link | null): string | undefi
   }
 
   return value.toLowerCase();
+}
+
+/**
+ * `--project-name`: a new Project's name, checked against the rules of what
+ * is named after it (its one App's are the strictest); undefined without it.
+ * A linked Project's name is azine.json's, and its resources are named after
+ * it: another one is refused.
+ */
+export function projectNameFlag(invocation: Invocation, link: Link | null): string | undefined {
+  const name = stringValue(invocation.values, "project-name");
+
+  if (name === undefined || link?.name === name) return undefined;
+
+  if (link !== null) {
+    throw new AzineError("INVALID_ARGUMENTS", `This folder is linked to the Project ${link.name} in azine.json; --project-name ${name} would rename it`, {
+      hint: "run azine deploy again without --project-name; renaming a Project is azine destroy, then azine deploy --project-name",
+    });
+  }
+
+  if (appNameProblem(name) !== null) {
+    throw new AzineError("INVALID_ARGUMENTS", `--project-name ${name} is not a valid Project name: ${appNameRule}`, { hint: `run azine deploy again with --project-name set to a name of ${appNameRule}` });
+  }
+
+  return name;
+}
+
+/**
+ * A first deploy's Apps by the names its flags give: one App by `--name`,
+ * else `--app`, else the Project's name. Several keep the names azine
+ * detected, and `--name` is refused, as it could name any of them.
+ */
+function namedByFlag(apps: ChosenApp[], flags: { name: string | undefined; app: string | undefined; projectName: string | undefined }): ChosenApp[] {
+  const [only] = apps;
+
+  if (apps.length === 1 && only !== undefined) return [{ ...only, name: flags.name ?? flags.app ?? flags.projectName ?? only.name }];
+
+  if (flags.name === undefined) return apps;
+
+  throw new AzineError("INVALID_ARGUMENTS", `--name ${flags.name} names a first deploy's one App, and this deploy has ${String(apps.length)}: ${apps.map((app) => app.name).join(", ")}`, {
+    hint: "run azine deploy again without --name, or with --app <name> to deploy one of them",
+  });
 }
 
 /**

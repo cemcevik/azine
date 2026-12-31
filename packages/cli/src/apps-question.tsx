@@ -566,7 +566,7 @@ export function AppsPicker({
 }
 
 /** A command typed in place: ⏎ saves it, an empty one goes back to the default `empty` names; esc goes back without saving. */
-function CommandAsk({ title, empty, initial, back, save }: { title: string; empty: string; initial: string; back: () => void; save: (command: string) => void }) {
+export function CommandAsk({ title, empty, initial, back, save }: { title: string; empty: string; initial: string; back: () => void; save: (command: string) => void }) {
   const [field, setField] = useState<TextField>({ text: initial, cursor: initial.length });
 
   useInput((input, key) => {

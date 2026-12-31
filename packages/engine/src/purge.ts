@@ -8,15 +8,18 @@ import { builtInRole } from "./roles.ts";
 import { grantRefused, roleRefused } from "./role-refusal.ts";
 import { AzineError } from "./errors.ts";
 import { apiVersions } from "./api-versions.ts";
-import { shortHash, stableGuid } from "./names.ts";
+import { stableGuid } from "./names.ts";
 import { appTags } from "./plan.ts";
+import { tagsOn } from "./project-tags.ts";
 import { allows, rightsAt } from "./rights.ts";
 import { endedStates, executionRead, startExecution } from "./job-runs.ts";
+import { purgeJobName } from "./resource-names.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { EngineDeps } from "./deps.ts";
 import type { DestroyItem } from "./destroy.ts";
-import type { AppIdentity } from "./plan.ts";
+import type { AppIdentity, Tags } from "./plan.ts";
+import type { ProjectTags } from "./project-tags.ts";
 import type { Json } from "./http/send.ts";
 import type { RoleGrant } from "./role-refusal.ts";
 
@@ -39,11 +42,6 @@ const purgeTimeoutSeconds = 600;
 
 /** The rights the destroy needs on the registry to purge: give the Job's identity AcrDelete, then take it back. */
 export const purgeRights = ["Microsoft.Authorization/roleAssignments/write", "Microsoft.Authorization/roleAssignments/delete"] as const;
-
-/** The Job's name: `azine-purge-` and 8 hex of the Project and App, within Container Apps' 32 characters. */
-export async function purgeJobName(project: AppIdentity): Promise<string> {
-  return `azine-purge-${await shortHash(`${project.projectId}|${project.app}`, 8)}`;
-}
 
 /** The Job's resource ID, in the Project's own resource group. */
 async function purgeJobId(subscription: string, resourceGroup: string, project: AppIdentity): Promise<string> {
@@ -77,8 +75,8 @@ async function purgeRefusedBy(arm: ArmClient, registryId: string): Promise<{ mis
 /** Why a private registry's images can't be purged: a right the login lacks on the registry, or the Project's Environment is gone. */
 type PurgeRefusal = { missing: string } | "environment-gone";
 
-/** Whether a private registry's images can be purged: the Job and its Environment, or why not. */
-export type PurgePlan = { job: string; environment: string; location?: string } | { refused: PurgeRefusal };
+/** Whether a private registry's images can be purged: the Job, its Environment and the Project's own tags for it, or why not. */
+export type PurgePlan = { job: string; environment: string; location?: string; tags?: Tags } | { refused: PurgeRefusal };
 
 /**
  * Whether the destroy can purge the Project's images from a private
@@ -86,7 +84,7 @@ export type PurgePlan = { job: string; environment: string; location?: string } 
  * run in (null when it is gone), and the right to give its Job's identity
  * AcrDelete on the registry and take it back.
  */
-export async function planPurge(arm: ArmClient, at: { registryId: string; environment: string | null; subscription: string; resourceGroup: string; project: AppIdentity; location?: string }): Promise<PurgePlan> {
+export async function planPurge(arm: ArmClient, at: { registryId: string; environment: string | null; subscription: string; resourceGroup: string; project: AppIdentity; location?: string; tags?: ProjectTags | undefined }): Promise<PurgePlan> {
   if (at.environment === null) return { refused: "environment-gone" };
 
   const refused = await purgeRefusedBy(arm, at.registryId);
@@ -95,7 +93,9 @@ export async function planPurge(arm: ArmClient, at: { registryId: string; enviro
 
   const job = await purgeJobId(at.subscription, at.resourceGroup, at.project);
 
-  return at.location === undefined ? { job, environment: at.environment } : { job, environment: at.environment, location: at.location };
+  const tags = tagsOn(at.tags ?? {}, at.project.stage.kind);
+
+  return { job, environment: at.environment, ...(at.location !== undefined && { location: at.location }), ...(Object.keys(tags).length > 0 && { tags }) };
 }
 
 /**
@@ -114,10 +114,9 @@ export function privateImagesItem(registry: { id: string; name: string }, purge:
 
 /**
  * Why the Project's images in a private registry that survives are kept:
- * its data plane is out of reach from here, and the purge can't run (the
- * user, 2026-11-16): the login lacks a right it needs on the registry, or
- * the Project's Environment is gone, when azine can't tell whether an
- * earlier destroy purged them.
+ * its data plane is out of reach from here, and the purge can't run: the login
+ * lacks a right it needs on the registry, or the Project's Environment is gone,
+ * when azine can't tell whether an earlier destroy purged them.
  */
 function privateImagesReason(registryName: string, why: PurgeRefusal): string {
   const reached = `in the private registry ${registryName}, which only its network reaches`;
@@ -174,10 +173,10 @@ export function purgeScript(registryName: string, repositories: string[]): strin
 }
 
 /** The Job's ARM body (defined by its body, not CLI flags, which mis-parse `-c`). */
-function purgeJobBody(at: { location: string; environmentId: string; registryName: string; repositories: string[]; project: AppIdentity }): Json {
+function purgeJobBody(at: { location: string; environmentId: string; registryName: string; repositories: string[]; project: AppIdentity; tags?: Tags | undefined }): Json {
   return {
     location: at.location,
-    tags: appTags(at.project),
+    tags: { ...at.tags, ...appTags(at.project) },
     identity: { type: "SystemAssigned" },
     properties: {
       environmentId: at.environmentId,
@@ -205,6 +204,8 @@ type PurgeAt = {
   repositories?: string[];
   jobId: string;
   environmentId: string;
+  /** The Project's own tags, which the organisation may require on the Job. */
+  tags?: Tags | undefined;
   /** `abac` from the destroy Plan, read with the registry: no second read here. */
   registry: { id: string; name: string; abac?: boolean };
   /**
@@ -248,7 +249,7 @@ export async function runPurge(arm: ArmClient, at: PurgeAt, deps: Pick<EngineDep
 
   try {
     const location = at.location ?? (await environmentLocation());
-    const made = await arm.put(at.jobId, apiVersions.job, purgeJobBody({ location, environmentId: at.environmentId, registryName: at.registry.name, repositories, project: at.project }), jobRead);
+    const made = await arm.put(at.jobId, apiVersions.job, purgeJobBody({ location, environmentId: at.environmentId, registryName: at.registry.name, repositories, project: at.project, tags: at.tags }), jobRead);
     const principalId = made.identity?.principalId ?? (await arm.get(at.jobId, apiVersions.job, jobRead))?.identity?.principalId;
 
     if (principalId === undefined || principalId === null) throw new AzineError("AZURE_OPERATION_FAILED", `The Job ${job} has no identity`);
@@ -389,8 +390,8 @@ function executionLogQuery(execution: string): string {
  * properties" (while a query unioning `ContainerAppSystemLogs_CL` too was
  * warned "Failed to resolve table expression named
  * 'ContainerAppConsoleLogs_CL'"). Matched on the status alone: the query
- * is azine's own fixed text, and the 400's Azure code wasn't kept (a
- * guess). Any other refusal throws.
+ * is azine's own fixed text, and the Azure code a 400 carries isn't known. Any
+ * other refusal throws.
  *
  * A workspace a few minutes old answers 204 with no body (observed on real
  * Azure, 2026-11-28): no lines yet, read again. The ARM client reads an
@@ -407,7 +408,7 @@ async function queryLines(arm: ArmClient, workspaceId: string, execution: string
   }
 }
 
-/** How often the workspace is asked, and for how long (12 reads, 15 s apart): Container Apps' logs reach it minutes after they're written (the 4 minutes tests on real Azure allow, less a minute: the destroy waits on it). Counted in reads, not timed, so a slow answer still gets its reads. */
+/** How often the workspace is asked, and for how long (12 reads, 15 s apart): Container Apps' logs reach it minutes after they're written, and the destroy waits on it, so no longer than 3 minutes. Counted in reads, not timed, so a slow answer still gets its reads. */
 const logPollMs = 15_000;
 const logWaitMs = 180_000;
 

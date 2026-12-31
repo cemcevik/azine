@@ -13,7 +13,7 @@ const accessDetails: readonly Section[] = [
     body: [
       "The list holds the assignments on the enterprise app of the App's own Entra registration. azine reads and changes it through Microsoft Graph, with your login's token.",
       "The App's deploy puts the person who deployed it on the list. A service principal's deploy puts no one on it.",
-      "If the App has no sign-in, or anyone in the tenant can sign in to it, the command fails with `INVALID_ARGUMENTS`.",
+      "If the App has no sign-in (it is public, or only the Project's other Apps reach it), or anyone in the tenant can sign in to it, the command fails with `INVALID_ARGUMENTS`.",
     ],
   },
   {
@@ -28,7 +28,7 @@ const accessDetails: readonly Section[] = [
   {
     heading: "Previews",
     body: [
-      "With `--previews`, the command acts on the list of the App's Previews. That list is on the App's own registration. If `ci.previewRegistration` is `separate`, it is on the Previews' own registration, `azine-<project>-previews`.",
+      "With `--previews`, the command acts on the list of the App's Previews. That list is on the registration that the App's Previews have to themselves, `azine-<project>-<app>-previews`, so access to one App's Previews gives no access to another's. If `ci.previewRegistration` is `shared`, the list is production's.",
       "If the App's Previews are not set to `people`, the command fails with `INVALID_ARGUMENTS`.",
     ],
   },

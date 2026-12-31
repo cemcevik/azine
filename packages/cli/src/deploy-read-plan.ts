@@ -1,34 +1,42 @@
 // Reading Azure for a deploy's Plan: each App's plan, its image source and the infrastructure choices.
 
 import { basename } from "node:path";
-import { ArmClient, AzineError, appName, appObject, buildValuesOf, checkPreviewGroup, defaultRegion, defaultTarget, deployOrder, envHash, imageKey, imageParts, imageSources, jobArgs, jobSettingsOf, planProject, previewResourceName, projectRegistryName, readAppEnv, refuseGroupDeleting, settingsOf, sharesKind, stagePlace, targetNamed, targetOf, isJob, nameOf } from "@azine/engine";
+import { appName, appObject, ArmClient, AzineError, buildValuesOf, checkPreviewGroup, defaultRegion, defaultTarget, deployOrder, environmentIdOf, envHash, imageKey, imageParts, imageSources, isDotnetWebOnNet8, isInternal, isJob, jobArgs, jobSettingsOf, linkedPreviewGroup, nameOf, namingKinds, namingOf, networkOfNew, newNaming, planProject, previewResourceName, readAppEnv, refuseGroupDeleting, regionToName, registryChoice, registryIdParts, settingsOf, settledRegistryName, sharesKind, targetNamed, targetOf, usesRegion, withNewApps } from "@azine/engine";
 import { remoteBuildPlan } from "./build/build-tools.ts";
-import { buildFolderOf, detectBuild } from "./build/detect.ts";
+import { buildFolderOf, detectBuild, folderFiles } from "./build/detect.ts";
 import { buildMethodOf, routeTo, workspaceTargetRefusal } from "./build/route.ts";
 import { tasksRefusalAt } from "./build/no-tasks.ts";
 import { imageSourceHash } from "./build/source-hash.ts";
 import { listChoices } from "./choices.ts";
 import { deployableLink, jobsInPreview } from "./deploy-apps.ts";
+import { copiedNetwork, isCopy } from "./deploy-copy.tsx";
 import { answeredTarget, planNames } from "./deploy-screens.tsx";
 import { askedNetwork } from "./deploy-network.ts";
 import { settledByFlag } from "./deploy-conflicts.tsx";
 import { armDeps } from "./deps.ts";
 import { listEnvFiles, needsEnvChoice } from "./env-files.ts";
-import { linkFile } from "./link.ts";
-import { lastUsed, unlinkedProjectId } from "./machine-state.ts";
+import { envStoreOf } from "./deploy-env.ts";
+import { missingValue, missingValueWords, wantedKeys } from "./deploy-env-values.tsx";
+import { projectFiles } from "./link.ts";
+import { lastUsed, machineConventions, unlinkedProjectId } from "./machine-state.ts";
+import { addressedApps, deployAddresses } from "./deploy-addresses.tsx";
 import { heldBuildEnv } from "./preview-env.ts";
 import { inCiMode } from "./login/github-actions.ts";
-import { checkEnvironmentSubscription } from "@azine/engine";
+import { checkEnvironmentSubscription, parseEnvFiles, planTags, portIsAzines, refuseBrokenAddresses, requiredTags, withAddresses } from "@azine/engine";
 import { startingSchedule } from "./apps-question.tsx";
+import { tagsToAsk, tagsWithoutAsking } from "./deploy-tags.tsx";
 import { describeMissing, linkedEnvironment, missingEnv, neededChoices, outsideEnvironment, regionNearTimeZone, regionWithoutAzure } from "./deploy-answers.ts";
 
 import type { ChosenBuild } from "./build/choice.ts";
+import type { RailpackCommands } from "./build/detect.ts";
 import type { Invocation } from "./cli.ts";
-import type { DetectedBuild, FirstDeployAnswers } from "./deploy-screens.tsx";
-import type { AppEntry, AppSettings, Link } from "@azine/engine";
+import type { DetectedBuild, FirstDeployAnswers, ProjectAnswers } from "./deploy-screens.tsx";
+import type { AppEntry, AppSettings, AssignmentsRead, Naming } from "@azine/engine";
+import type { TagToAsk } from "./deploy-tags.tsx";
 import type { Login } from "./login/logins.ts";
 import type { AppSort, AppToPlan, AzureEnv, EnvValue, InfrastructureChoices, JobPlan, Plan, TargetName } from "@azine/engine";
 import type { DeployApp, Settled } from "./deploy-settled.ts";
+import type { WantedKey } from "./deploy-env-values.tsx";
 import type { Answers } from "./deploy-answers.ts";
 
 /** One App of the Plan: what was detected, with its name as the person kept or changed it and where it builds, and its folder, env files and azine.json entry. */
@@ -59,7 +67,7 @@ function jobPlanOf(entry: AppEntry | undefined, build: DetectedBuild["recipe"]["
  * write, in its key order (name, path, kind, schedule, trigger, command);
  * undefined for a new web App.
  */
-export function savedOf(app: Pick<DeployApp, "linked" | "job" | "detected">): AppEntry | undefined {
+export function savedOf(app: Pick<DeployApp, "linked" | "job"> & { detected: Pick<DetectedBuild, "app" | "path"> }): AppEntry | undefined {
   if (app.linked !== undefined || app.job === undefined) return app.linked;
 
   const { schedule, trigger, command } = app.job;
@@ -73,6 +81,8 @@ export type Planned = {
   /** The subscription's and region's names for a person's Plan; null off a terminal. */
   names: { subscriptionName: string; regionName: string } | null;
   projectId: string;
+  /** How the Project's resources are named, the Apps this deploy adds among them. */
+  naming: Naming;
   choices: InfrastructureChoices;
   /** What azine detected of the first App, with the App's name as the person kept or changed it. */
   detected: DetectedBuild;
@@ -82,6 +92,10 @@ export type Planned = {
   appEnvOf: (on: AppOn, id: string, app: string) => Promise<AzureEnv | null>;
   /** A Preview deploy's: the values each App's new Preview starts with, from the env holder, read once; null for production. */
   heldEnvOf: ((app: string) => Promise<EnvValue[]>) | null;
+  /** The tags the organisation requires that the Project has no usable value for, with the values to offer: a person is asked them; none off a terminal, where they are refused. */
+  tagsToAsk: TagToAsk[];
+  /** The policy assignments the Plan's own reads found, for the tags of what joins the Plan later. */
+  assignments: AssignmentsRead | undefined;
   /** Where the image is built, and whether that is remembered once the Plan is confirmed. */
   build: ChosenBuild;
   /** Every App goes to Functions, after the questions: no Environment or registry. */
@@ -136,6 +150,27 @@ async function rerouted(invocation: Invocation, app: DeployApp, asked: FirstDepl
   };
 }
 
+/** What the answers say of one App: its name, its commands where they were asked, and the job made of it. */
+type AnsweredApp = { name: string; commands: RailpackCommands | undefined; job: DeployApp["job"] };
+
+/**
+ * An App as the answers have it: the name kept or changed, the commands
+ * "Change…" set or an Nx or Rush package's own questions named (undefined
+ * for none), and the job Change… made of the folder: its schedule (the Apps
+ * question asked one for every job ticked) or trigger, and its command.
+ */
+export function answeredApp(app: { name: string; path: string; commands: RailpackCommands }, asked: ProjectAnswers | null, several: boolean): AnsweredApp {
+  const change = asked?.changes?.[app.path];
+  const named = asked?.packageCommands?.[app.path];
+  const when = change?.job?.runs === "azure" ? { trigger: "azure" as const } : { schedule: change?.job?.schedule ?? startingSchedule };
+
+  return {
+    name: change?.name ?? (!several && asked?.app !== undefined ? asked.app : app.name),
+    commands: change?.commands ?? (named === undefined ? undefined : { ...app.commands, ...named }),
+    job: change?.job === undefined ? undefined : { ...when, ...(change.job.command !== undefined && { command: change.job.command }) },
+  };
+}
+
 /**
  * Reads Azure for the Plan from the answers so far (flags, the Link, and
  * a person's `asked`): CHOICE_REQUIRED for every choice still missing, an
@@ -144,8 +179,8 @@ async function rerouted(invocation: Invocation, app: DeployApp, asked: FirstDepl
  */
 export async function readPlan(invocation: Invocation, settled: Settled, login: Login, asked: FirstDeployAnswers | null, build: ChosenBuild): Promise<Planned> {
   const { io, values } = invocation;
-  const { link, regionFlag, linkedRegion, projectIdFlag, log } = settled;
-  const place = link === null ? null : stagePlace(link, settled.stage, settled.previewGroup);
+  const { link, template, regionFlag, linkedRegion, projectIdFlag, log } = settled;
+  const place = link === null ? null : link.stages.production;
   const answers: Answers = { ...settled.answers, ...asked?.choices };
 
   const region: InfrastructureChoices["region"] = {};
@@ -164,21 +199,14 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
   const ticked = asked?.ticked === undefined ? settled.apps : settled.apps.filter((app) => asked.ticked?.includes(app.detected.path ?? ".") === true);
 
   const named = ticked.map((app): DeployApp => {
-    const change = asked?.changes?.[app.detected.path ?? "."];
-    const name = change?.name ?? (settled.apps.length <= 1 && asked?.app !== undefined ? asked.app : app.detected.app);
-    // An Nx or Rush package's commands its own questions named, with no Apps question.
-    const named = asked?.packageCommands?.[app.detected.path ?? "."];
-    const commands = change?.commands ?? (named === undefined ? undefined : { ...app.routed.commands, ...named });
+    const { name, commands, job } = answeredApp({ name: app.detected.app, path: app.detected.path ?? ".", commands: app.routed.commands }, asked, settled.apps.length > 1);
     const recipe = commands === undefined || app.detected.recipe.method !== "railpack" ? app.detected.recipe : { ...app.detected.recipe, commands };
-
-    // A job Change… made of the folder: its schedule (the Apps question asked one for every job ticked) or trigger, and its command.
-    const job = change?.job === undefined ? undefined : change.job.runs === "azure" ? { trigger: "azure" as const } : { schedule: change.job.schedule ?? startingSchedule };
 
     return {
       ...app,
       detected: { ...app.detected, app: name, recipe, location: build.choice.location },
       ...(commands !== undefined && { routed: { ...app.routed, commands } }),
-      ...(job !== undefined && { job: { ...job, ...(change?.job?.command !== undefined && { command: change.job.command }) } }),
+      ...(job !== undefined && { job }),
     };
   });
 
@@ -223,40 +251,62 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
 
   if (remembered.region !== undefined) region.lastUsed = remembered.region;
 
+  const projectId = link?.projectId ?? projectIdFlag ?? (await unlinkedProjectId(io.configFolder, io.cwd, settled.template !== null));
+  // How its resources are named: as azine.json says, or by azine's conventions for a new Project; the Apps this deploy adds among them.
+  const deploying = apps.map((app) => ({ name: app.detected.app, job: isJob(savedOf(app)), functionApp: targetNamed(app.detected.route.target).ownKinds.includes("storage-account") }));
+  // A new Project's name: as the person gave or kept it, else --project-name, else azine's own.
+  const projectName = asked?.project ?? proposedProjectName(settled, apps.map((app) => app.detected.app));
+  const begun = link === null ? newNaming(projectId, projectName, await machineConventions(io.configFolder), region.given?.value) : namingOf(link);
+  const network = { ...settled.network, ...askedNetwork(asked) };
+  const subnet = network.subnet ?? network.functionsSubnet;
+  const at = { resourceGroup: answers["resource-group"] ?? "", environment: functionsOnly ? "" : (answers.environment ?? ""), region, ...(subnet !== undefined && { subnet }), ...(withFunctions && { withFunctions: true as const }) };
+  // A name with the region in it is needed before the Plan settles where the Project goes: worked out as the Plan will.
+  const regionNeeded = begun.region === undefined && answers.subscription !== undefined && namingKinds.some((kind) => usesRegion(begun.conventions, kind));
+  const naming = withNewApps(regionNeeded ? { ...begun, region: await regionToName(arm, { ...at, subscription: answers.subscription ?? "" }) } : begun, deploying);
+
   const missing = neededChoices(functionsOnly).filter((choice) => answers[choice] === undefined);
   // An unlinked folder's deploy is a first one: an agent's env choice is asked for with the rest. A linked one's is known only once the Plan says the App is new.
   // A person is asked at the terminal instead, once the Plan says the App is new.
   const envChoiceMissing = !invocation.interactive && link === null && apps.some((app) => needsEnvChoice(app.env.choice, app.env.found));
 
-  if (missing.length > 0 || envChoiceMissing) {
-    const flags = [...missing.map((choice) => `--${choice}`), ...(envChoiceMissing ? ["--env-file or --no-env"] : [])];
+  // The env values a copy lacks too; a linked Template's are known once the Plan says which App is new.
+  const valuesMissing = !invocation.interactive && isCopy(template) ? (await Promise.all(apps.map((app) => copyWants(app, settled.skippedEnv)))).flat() : [];
+
+  if (missing.length > 0 || envChoiceMissing || valuesMissing.length > 0) {
+    const flags = [...missing.map((choice) => `--${choice}`), ...(envChoiceMissing ? ["--env-file or --no-env"] : []), ...(valuesMissing.length > 0 ? [missingValueWords(valuesMissing)] : [])];
 
     throw new AzineError("CHOICE_REQUIRED", `azine deploy needs ${flags.join(", ")}`, {
       details: {
-        missing: [...(await Promise.all(missing.map((choice) => describeMissing(arm, choice, answers, remembered.subscription)))), ...(envChoiceMissing ? [missingEnv] : [])],
+        missing: [...(await Promise.all(missing.map((choice) => describeMissing(arm, choice, answers, { naming, lastSubscription: remembered.subscription })))), ...(envChoiceMissing ? [missingEnv] : []), ...valuesMissing.map(missingValue)],
         // With a subscription, the default is checked against where the Apps run (Container Apps, and Flex Consumption with a Function App) and what the policy allows.
         region: answers.subscription === undefined ? regionWithoutAzure(region) : await defaultRegion(arm, answers.subscription, region, answers["resource-group"] ?? null, withFunctions),
         ...(envChoiceMissing && { env: { files: listedEnvFiles(apps) } }),
-        // What azine settled alone, for the agent to put to its user with the choices: each App's name (--app renames a first deploy's one App) and the one subscription the login sees.
+        // What azine settled alone, for the agent to put to its user with the choices: a new Project's name (--project-name), each App's (--name renames a first deploy's one App) and the one subscription the login sees.
+        ...(link === null && { project: { name: naming.project } }),
+        ...(isCopy(template) && { copy: true }),
         apps: apps.map((app) => ({ name: app.detected.app, path: app.detected.path ?? "." })),
         ...(tookSubscription !== undefined && { subscription: tookSubscription }),
       },
     });
   }
 
-  const { subscription = "", "resource-group": resourceGroup = "" } = answers;
+  const { subscription = "", "resource-group": answeredGroup = "" } = answers;
+  // A Preview goes in the Preview group by the name that holds in Azure.
+  const resourceGroup = settled.stage.kind === "preview" && link !== null ? (await linkedPreviewGroup(arm, link, settled.previewGroup)).name : answeredGroup;
 
   // The subscription picked at a terminal or remembered: an Environment ID in another one is refused before the Plan reads anything.
   if (answers.environment !== undefined) checkEnvironmentSubscription(answers.environment, subscription);
-  const projectId = link?.projectId ?? projectIdFlag ?? (await unlinkedProjectId(io.configFolder, io.cwd));
   // A Project of Function Apps alone uses neither, whatever a flag names; they join a linked Environment's VNet.
   // A workspace Function App built in Azure gets the Project's registry: the one azine.json or --registry names, else one azine names after the Project.
-  const { environment = "", registry = "" } = functionsOnly ? { environment: linkedEnvironment(place) ?? "", ...(registryBuild && { registry: answers.registry ?? projectRegistryName(projectId) }) } : answers;
+  const registryNamed = functionsOnly && registryBuild ? (answers.registry ?? (await settledRegistryName(arm, await registryChoice(naming), { projectId, subscription, resourceGroup }))) : "";
+  const { environment = "", registry = "" } = functionsOnly ? { environment: linkedEnvironment(place) ?? "", ...(registryBuild && { registry: registryNamed }) } : answers;
   // What a notice names when a first Container App's existing Environment is outside the Project's VNet.
   const functionApps = outsideEnvironment(link?.apps ?? []);
   // A Preview runs in production's Environment, in production's group: named by its full ID, as the Preview group is another.
   const stagedEnvironment = settled.stage.kind === "preview" ? (place?.environment ?? environment) : environment;
-  const choices: InfrastructureChoices = { subscription, resourceGroup, environment: stagedEnvironment, registry, region, ...settled.network, ...askedNetwork(asked), ...(functionApps.length > 0 && { functionApps }), ...(withFunctions && { withFunctions: true as const }), ...driftColumn(settled.stage, io.env) };
+  // A copy's new Environment is on the network its azine.json asks for, where nothing chose another.
+  const inherited = isCopy(template) && network.network === undefined && registryIdParts(registry) === null ? await networkOfNew(arm, copiedNetwork(template), functionsOnly ? null : environmentIdOf(subscription, resourceGroup, environment)) : undefined;
+  const choices: InfrastructureChoices = { ...(settled.tags !== undefined && { tags: settled.tags }), subscription, resourceGroup, environment: stagedEnvironment, registry, region, ...network, ...(inherited !== undefined && { network: inherited }), ...(functionApps.length > 0 && { functionApps }), ...(withFunctions && { withFunctions: true as const }), ...driftColumn(settled.stage, io.env) };
   const picked = place?.existing;
 
   if (picked !== undefined) choices.existing = picked;
@@ -282,7 +332,12 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
   };
 
   // A new Preview builds with what it starts with, the env holder's values for it, as its image key says.
-  const heldEnvOf = settled.stage.kind === "preview" ? heldBuildEnv(arm, { subscription, previewGroup: resourceGroup, projectId, branch: settled.stage.branch }) : null;
+  const heldOf = settled.stage.kind === "preview" ? heldBuildEnv(arm, { subscription, previewGroup: resourceGroup, naming, branch: settled.stage.branch }) : null;
+  const heldEnvOf = heldOf === null ? null : async (app: string) => (await heldOf(app)).values;
+  // The Project's Apps as this deploy leaves them, for the keys that stand for another App's address.
+  const addressed = addressedApps(settled.listed, apps.map((app) => ({ ...savedOf(app), name: app.detected.app, target: app.detected.route.target, addresses: app.linked?.addresses ?? app.movedFrom?.addresses, movedFrom: app.movedFrom?.name })));
+
+  refuseBrokenAddresses(addressed, apps.map((app) => app.detected.app));
 
   // A read of the Apps that failed in a group Azure is deleting is the Plan's refusal: Azure still answers for an App there, not for all it holds.
   const orGroupDeleting = async (error: Error): Promise<never> => {
@@ -300,7 +355,7 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
   const eachAlone = await Promise.all(
     apps.map(async (app): Promise<PlannedApp> => {
       // A Preview's App is named for its branch, whatever production's is.
-      const containerApp = settled.stage.kind === "preview" ? previewResourceName(settled.stage, app.detected.app) : app.linked?.containerApp;
+      const containerApp = settled.stage.kind === "preview" ? await previewResourceName(naming, settled.stage, app.detected.app) : app.linked?.containerApp;
       const name = app.detected.app;
       const { target } = app.detected.route;
       // A job a first deploy's Change… made of the folder reads as the entry `job add` would write.
@@ -311,7 +366,13 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
       // A job's schedule or trigger and its command, as its image's entrypoint takes it.
       const job = jobPlanOf(saved, (from ?? app).detected.recipe.method);
       // The port its build serves on, which its forced target port and probes follow; a job serves none.
-      const own = { app: name, target, ...(job !== undefined && { job }), ...sizingOf(link, name), ...(job === undefined && targetOf(on).serves && { port: app.detected.recipe.port }) };
+      const groupId = `/subscriptions/${subscription}/resourceGroups/${resourceGroup}`;
+      const addresses = await deployAddresses({ naming, stage: settled.stage, apps: addressed }, { name, addresses: saved?.addresses }, async () => (containerApp === undefined ? null : appEnvOf(on, targetOf(on).appId(groupId, containerApp), name)), async () => (heldOf === null ? [] : (await heldOf(name)).own));
+      // Its access as known before the Plan; a new App's is answered after it (`withInternalApps`).
+      const access = settled.stage.kind === "preview" ? app.linked?.access : (settled.accessFlag ?? app.linked?.access ?? app.movedFrom?.access);
+      // A folder that can't be read tells nothing, as for its access.
+      const keepsKeys = job === undefined && targetOf(on).kind === "container-app" && (await isDotnetWebOnNet8(folderFiles(app.folder)).catch(() => false));
+      const own = { app: name, target, ...(job !== undefined && { job }), ...(job === undefined && isInternal(access) && { internal: true as const }), ...(keepsKeys && { keepsKeys: true as const }), ...sizingOf(settled.listed, name), ...(job === undefined && targetOf(on).serves && { port: app.detected.recipe.port }), ...(addresses.length > 0 && { addresses }) };
 
       // A Function App has no image: its code goes up on every deploy. A workspace's package built in Azure plans the registry its build runs in.
       const inRegistry = registryBuild && app.detected.recipe.method === "azure" && app.detected.recipe.prebuilt !== null;
@@ -322,18 +383,26 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
 
       const appId = targetOf(on).appId(`/subscriptions/${subscription}/resourceGroups/${resourceGroup}`, containerApp);
       const how = buildMethodOf(app.detected.route, app.routed.commands, app.inWorkspace);
-      const [sourceHash, appEnv] = await Promise.all([imageSourceHash(buildFolderOf(app.folder, how), how, linkFile(settled.root), io.env), appEnvOf(on, appId, name)]);
+      const [sourceHash, appEnv] = await Promise.all([imageSourceHash(buildFolderOf(app.folder, how), how, projectFiles(settled.root), io.env), appEnvOf(on, appId, name)]);
 
-      return { ...app, plan: { ...own, containerApp, imageTag: imageKey(sourceHash, await envHash(appEnv === null ? ((await heldEnvOf?.(name)) ?? []) : buildValuesOf(appEnv))) } };
+      return { ...app, plan: { ...own, containerApp, imageTag: imageKey(sourceHash, await envHash(withAddresses(appEnv === null ? ((await heldEnvOf?.(name)) ?? []) : buildValuesOf(appEnv), addresses))) } };
     }),
   ).catch(orGroupDeleting);
 
   // Each App's image as it ends the deploy: one build for the Apps sharing a folder, a `--from` job on its App's.
   // In the order the deploy goes through them, so the Plan, the checklist and the driver agree: a `--from` job after its App.
-  const planned = inDeployOrder(link, await withImageSources(arm, link, eachAlone, `/subscriptions/${subscription}/resourceGroups/${resourceGroup}`).catch(orGroupDeleting));
+  const planned = inDeployOrder(settled.listed, await withImageSources(arm, settled.listed, eachAlone, { groupId: `/subscriptions/${subscription}/resourceGroups/${resourceGroup}`, projectId }).catch(orGroupDeleting));
+
+  // The policy assignments the Plan reads for its regions, which its tags are read from too.
+  let assigned: AssignmentsRead | undefined;
 
   // A build in Azure: the subscription's offer and the login's Tasks rights checked, the build tools a registry lacks copied into it.
-  const plan = await planProject(arm, { projectId, stage: settled.stage }, planned.map((app) => app.plan), choices, build.choice.location === "remote" && (!functionsOnly || registryBuild) ? remoteBuildPlan({ arm, cloud: invocation.cloud, credential: login.credential, fetch: io.fetch }) : {}).catch(
+  const plan = await planProject(arm, { projectId, stage: settled.stage, naming }, planned.map((app) => app.plan), choices, {
+    ...(build.choice.location === "remote" && (!functionsOnly || registryBuild) && remoteBuildPlan({ arm, cloud: invocation.cloud, credential: login.credential, fetch: io.fetch })),
+    onAssignments: (read) => {
+      assigned = read;
+    },
+  }).catch(
     async (error: Error) => {
       // An offer that runs no Tasks, found before any write: remembered, so `azine settings build` greys Azure out too.
       if (error instanceof AzineError && error.code === "REMOTE_BUILD_UNSUPPORTED") await tasksRefusalAt(io.configFolder, arm, subscription).catch(() => null);
@@ -342,19 +411,45 @@ export async function readPlan(invocation: Invocation, settled: Settled, login: 
     },
   );
 
+  // The tags the organisation requires on what this Plan makes or has, before anything is written.
+  const required = await requiredTags(arm, plan, assigned);
+  const tags = invocation.interactive ? settled.tags : tagsWithoutAsking(required, settled.tags);
   const names = invocation.interactive ? await planNames(arm, subscription, plan.region.value, { subscriptionName: asked?.subscriptionName, regionNames: asked?.regionNames ?? new Map() }) : null;
 
   // --prefer-file / --prefer-azure settle every conflict before the Plan shows.
-  return { plan: settledByFlag(plan, values), names, projectId, choices, detected, apps: planned, appEnvOf, heldEnvOf, build, functionsOnly, leftOut };
+  return {
+    plan: await planTags(arm, settledByFlag(plan, values), tags),
+    names,
+    projectId,
+    naming,
+    choices: { ...choices, ...(tags !== undefined && { tags }) },
+    detected,
+    apps: planned,
+    appEnvOf,
+    heldEnvOf,
+    tagsToAsk: invocation.interactive ? await tagsToAsk(io.configFolder, arm, subscription, required, tags) : [],
+    assignments: assigned,
+    build,
+    functionsOnly,
+    leftOut,
+  };
 }
 
-/** The Apps of the Plan in the order the deploy goes through them: each after the App whose image it runs; a first deploy has no `--from` job. */
-function inDeployOrder(link: Link | null, apps: PlannedApp[]): PlannedApp[] {
-  if (link === null) return apps;
+/** The keys a copy's App lacks a value for, from the env files the flags or azine.json chose. */
+function copyWants(app: DeployApp, skipped: Settled["skippedEnv"]): Promise<WantedKey[]> {
+  const store = envStoreOf(app);
+  const { keys } = parseEnvFiles(app.env.files ?? [], { keepPort: !portIsAzines(store) });
+
+  return wantedKeys({ app: app.detected.app, askedAs: app.askedAs, store, env: app.env, scopes: app.linked?.env ?? {}, uploaded: keys, addresses: app.linked?.addresses ?? {} }, skipped);
+}
+
+/** The Apps of the Plan in the order the deploy goes through them: each after the App whose image it runs; only Apps azine.json lists have a `--from` job. */
+function inDeployOrder(listed: Settled["listed"], apps: PlannedApp[]): PlannedApp[] {
+  if (listed.length === 0) return apps;
 
   const order = deployOrder(
     apps.map((app) => app.detected.app),
-    imageSources(deployableLink(link).apps),
+    imageSources(deployableLink({ apps: [...listed] }).apps),
   );
 
   return order.flatMap((name) => apps.filter((app) => app.detected.app === name));
@@ -367,10 +462,10 @@ function inDeployOrder(link: Link | null, apps: PlannedApp[]): PlannedApp[] {
  * App's, the image the App ends this deploy with, or else the one it runs
  * now, read from Azure (NOT_DEPLOYED when it never ran one).
  */
-async function withImageSources(arm: ArmClient, link: Link | null, apps: PlannedApp[], groupId: string): Promise<PlannedApp[]> {
-  if (link === null) return apps;
+async function withImageSources(arm: ArmClient, listed: Settled["listed"], apps: PlannedApp[], at: { groupId: string; projectId: string }): Promise<PlannedApp[]> {
+  if (listed.length === 0) return apps;
 
-  const sources = imageSources(deployableLink(link).apps);
+  const sources = imageSources(deployableLink({ apps: [...listed] }).apps);
 
   return Promise.all(
     apps.map(async (app): Promise<PlannedApp> => {
@@ -387,7 +482,7 @@ async function withImageSources(arm: ArmClient, link: Link | null, apps: Planned
       // The Apps sharing a build are deployed together (`withCompanionApps`): only a `--from` job goes without its App.
       if (source.why === "folder") return app;
 
-      const ran = await runningImage(arm, link, { from: source.runs, job: name }, groupId);
+      const ran = await runningImage(arm, listed, { from: source.runs, job: name }, at);
 
       return { ...app, plan: { ...plan, imageTag: ran.tag }, imageFrom: ran };
     }),
@@ -399,12 +494,12 @@ async function withImageSources(arm: ArmClient, link: Link | null, apps: Planned
  * its serving revision's, as a registry names it; NOT_DEPLOYED
  * when the App never ran an image azine built.
  */
-async function runningImage(arm: ArmClient, link: Link, names: { from: string; job: string }, groupId: string): Promise<{ repository: string; tag: string; digest: string | null }> {
+async function runningImage(arm: ArmClient, listed: Settled["listed"], names: { from: string; job: string }, at: { groupId: string; projectId: string }): Promise<{ repository: string; tag: string; digest: string | null }> {
   const { from, job } = names;
-  const entry = link.apps.find((app) => app.name === from);
+  const entry = listed.find((app) => app.name === from);
   const target = targetOf({ target: entry?.target ?? defaultTarget });
-  const id = target.appId(groupId, entry?.containerApp ?? from);
-  const served = entry?.containerApp === undefined ? null : await target.servedImage(arm, { id });
+  const id = target.appId(at.groupId, entry?.containerApp ?? from);
+  const served = entry?.containerApp === undefined ? null : await target.servedImage(arm, { id, projectId: at.projectId });
   const parts = served === null ? null : imageParts(served);
 
   if (parts === null) {
@@ -430,14 +525,21 @@ function driftColumn(stage: Settled["stage"], env: Record<string, string | undef
 }
 
 /** The sizing azine.json holds for the App `name`, as its driver takes it: none for an App it doesn't list yet, or one with none. */
-export function sizingOf(link: Link | null, name: string): { settings?: AppSettings } {
-  const entry = link?.apps.find((app) => app.name === name);
+export function sizingOf(listed: readonly AppEntry[], name: string): { settings?: AppSettings } {
+  const entry = listed.find((app) => app.name === name);
   const settings = entry === undefined ? {} : settingsOf(entry);
 
   return Object.keys(settings).length === 0 ? {} : { settings };
 }
 
-/** The name a first deploy gives its Project: its one App's, or with several the repo's, as an App name. */
-export function newProjectName(root: string, planned: Pick<Planned, "apps" | "detected">): string {
-  return planned.apps.length > 1 ? appName(basename(root)) : planned.detected.app;
+/** The name a new Project starts from: --project-name's, else the one a Template's azine.json suggests, else azine's own. */
+export function proposedProjectName(settled: Pick<Settled, "projectName" | "template" | "root">, apps: readonly string[]): string {
+  return settled.projectName ?? settled.template?.name ?? projectNameOf(settled.root, apps);
+}
+
+/** The name azine proposes for a new Project of these Apps: its one App's, or with several the repo's, as an App name. */
+export function projectNameOf(root: string, apps: readonly string[]): string {
+  const [only] = apps;
+
+  return apps.length === 1 && only !== undefined ? only : appName(basename(root));
 }

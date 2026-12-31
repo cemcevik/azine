@@ -5,6 +5,7 @@ import { keptUriSchema, registrationDestroySchema, signInGrantDestroySchema } fr
 import { previewRepositories, projectRepositories, stageSchema } from "./stage.ts";
 
 import type { NextOwner, Tags } from "./plan.ts";
+import type { ProjectTags } from "./project-tags.ts";
 import type { PurgePlan } from "./purge.ts";
 import type { TargetName } from "./target.ts";
 import type { AppSort } from "./app-object.ts";
@@ -108,7 +109,7 @@ const destroyItemSchema = z.object({
   /** A private endpoint: the network interfaces Azure made for it, which go with it. */
   parts: z.array(z.string()).exactOptional(),
   /** For a private registry's `images`: the Job that deletes them from inside the Environment's network. */
-  purge: z.object({ job: z.string(), environment: z.string(), location: z.string().exactOptional() }).exactOptional(),
+  purge: z.object({ job: z.string(), environment: z.string(), location: z.string().exactOptional(), tags: z.record(z.string(), z.string()).exactOptional() }).exactOptional(),
   /** One App's own resource (its Container App, identity, AcrPull, Reader): the App it is of, so a Project with several Apps names each one's rows. */
   app: z.string().exactOptional(),
   /** A subnet's range, as its row shows it (the Function Apps' subnet). */
@@ -136,6 +137,8 @@ export type DestroyInput = {
   elsewhere?: number;
   /** For a registry: false once no tagged image is left under the Project's prefix (a destroy before wiped them), so there is nothing to wipe; for a private one, in its staging registry. */
   imagesLeft?: boolean;
+  /** For a registry: the Project's own Container Apps and Jobs that run an image of its Apps, a Preview's aside. One this destroy leaves, as azine.json doesn't list it, keeps the images. */
+  runsImages?: { id: string; name: string }[];
   /** For a registry, or the staging registry a private registry's builds in Azure run in: it holds azine's build tools (build-tools.ts), which go with it, or stay for whoever builds in it. */
   buildTools?: boolean;
   /** For a private registry: its staging registry's ID (null when it is gone), where an image of the Project's may be left (a delete that failed). */
@@ -209,6 +212,8 @@ export type DestroyedProject = {
   preview?: { resourceGroup: string; borrowed: boolean } | undefined;
   /** azine.json's `ci`, once `ci init` ran: `previews` false with `ci.previews: "off"`. A whole destroy removes the CI setup with or without it; with it, a piece missing is "already gone". */
   ci?: { previews: boolean } | undefined;
+  /** The Project's own tags, for the Job that purges a private registry. */
+  tags?: ProjectTags | undefined;
 };
 
 const registryRef = z.object({
@@ -239,6 +244,8 @@ export const destroyPlanSchema = z.object({
   deleting: z.object({ id: z.string(), name: z.string() }).exactOptional(),
   /** The Apps whose resources and images the destroy removes: every App of the Project, or the one `destroy --app` names. */
   apps: z.array(z.string()).exactOptional(),
+  /** The IDs of the Project's own Container Apps and Function Apps that a whole destroy leaves, as this checkout's azine.json doesn't list them: a registration one of them signs in with stays. */
+  staying: z.array(z.string()).exactOptional(),
   /** `destroy --app`: the one App removed; the rest of the Project is kept. */
   only: z.string().exactOptional(),
   /** The Entra registrations the Apps' logins sign in with: deleted, or their redirect URIs for the Apps removed. */
@@ -253,5 +260,5 @@ export type DestroyPlan = z.infer<typeof destroyPlanSchema>;
 
 /** Whether the destroy changes anything in Azure: deletes or hands over something. */
 export function destroyChangesAzure(plan: DestroyPlan): boolean {
-  return plan.items.some((entry) => entry.action !== "keep") || (plan.registrations ?? []).length > 0 || (plan.signInGrants ?? []).length > 0;
+  return plan.items.some((entry) => entry.action !== "keep") || (plan.registrations ?? []).some((row) => row.unproven === undefined) || (plan.signInGrants ?? []).length > 0;
 }

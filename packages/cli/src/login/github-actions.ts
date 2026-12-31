@@ -25,7 +25,7 @@ const githubAnswer = z.object({ value: z.string().min(1) });
 
 const subjectClaim = z.object({ sub: z.string() });
 
-/** Entra's answers for a GitHub token it won't exchange: no trust rule matches its subject, or the CI identity is gone (as for a deleted service principal, 2026-11-08). */
+/** Entra's answers for a GitHub token it won't exchange: no trust rule matches its subject, or the CI identity is gone (observed 2026-11-08 for a deleted service principal). */
 const refusedAs = new Map([
   ["AADSTS700213", "no trust rule on it matches that subject"],
   ["AADSTS700016", "Entra no longer has that identity"],
@@ -33,10 +33,7 @@ const refusedAs = new Map([
 
 const ciUpdateHint = "a Project group's Owner runs azine ci update, which makes the CI identities' trust rules again; a pull request's run never signs in as production's CI identity";
 
-/** Whether azine runs on a GitHub Actions runner: CI mode. */
-export function inCiMode(env: Record<string, string | undefined>): boolean {
-  return env.GITHUB_ACTIONS === "true";
-}
+export { inCiMode } from "../ci-mode.ts";
 
 /** The id the CI identity's login is found again under, in a deploy's driver. */
 function githubActionsId(tenant: string, clientId: string): string {

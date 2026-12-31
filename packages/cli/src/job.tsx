@@ -2,26 +2,28 @@ import { printJson } from "./json-print.ts";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { AzineError, appNameProblem, appNameRule, appObject, checkJobCommand, checkSchedule, fromSourceProblem, jobChoiceNames, jobSettingNames, jobSettingsProblem, jobTriggers, nextRun, plain, productionStage, scheduleHint, scheduleLine, scheduleProblem, setJobChoices, stagePlace, targetOf, unclosedQuote, withFields, writtenSettings, isJob, appResourceId } from "@azine/engine";
+import { appNameProblem, appNameRule, appObject, appResourceId, AzineError, checkJobCommand, checkSchedule, fromSourceProblem, groupIdAt, isJob, jobChoiceNames, jobSettingNames, jobSettingsProblem, jobTriggers, namingOf, nextRun, plain, scheduleHint, scheduleLine, scheduleProblem, setJobChoices, targetOf, unclosedQuote, withFields, writtenSettings } from "@azine/engine";
 import { Text } from "ink";
 
 import { checkCiPin, writeBump } from "./ci-pin.tsx";
 import { commandHelp } from "./help.ts";
 import { commands } from "./commands.ts";
 import { stringValue } from "./flag-values.ts";
-import { findLink, groupIdAt, projectPathOf, writeLink } from "./link.ts";
+import { findLink, projectPathOf, writeLink } from "./link.ts";
+import { printLinkNotices } from "./link-notices-printed.tsx";
 import { Cancelled, printLines } from "./tui/look.tsx";
 import { AnswerLine, askQuestions } from "./tui/questions.tsx";
 
 import type { Invocation } from "./cli.ts";
 import type { Question } from "./tui/questions.tsx";
 import type { AppEntry, JobChoiceName, JobChoices, JobChoicesStore, JobSettings, Link } from "@azine/engine";
+import type { LinkNotice } from "./link-notices.ts";
 
 // The job family: `job add`
 // writes a job into azine.json and nothing else; the next `azine deploy`
 // builds it and makes its Container Apps Job. A job is built from
 // its own folder (`--path`) or runs a web App's image (`--from`);
-// `job run` (11) runs it once and `job set` (12) changes it in azine.json.
+// `job run` runs it once and `job set` changes it in azine.json.
 
 /**
  * What `job add` settles before it writes: the job's folder from the
@@ -37,11 +39,11 @@ type JobAnswers = { path: string | undefined; from: string | undefined; schedule
  * `name`, `kind` and `containerApp` are in `app`), and when it runs next,
  * UTC: null for a trigger set in Azure, or a cron that never runs.
  */
-function jobJson(link: Link, entry: AppEntry, now: number) {
-  const stage = stagePlace(link, productionStage);
+async function jobJson(link: Link, entry: AppEntry, now: number) {
+  const stage = link.stages.production;
   const target = targetOf(entry);
   const { name, kind: _kind, containerApp: _containerApp, path, target: _target, ...fields } = entry;
-  const id = appResourceId(entry, groupIdAt(stage));
+  const id = await appResourceId(namingOf({ ...link, apps: [entry] }), entry, groupIdAt(stage));
 
   return {
     app: appObject(name, id, "job"),
@@ -122,14 +124,14 @@ export async function jobAdd(invocation: Invocation): Promise<void> {
 
   const bump = await checkCiPin(invocation, { command: "job add", root, writes: ["azine.json"] });
 
-  await writeLink(root, { ...link, apps: [...link.apps, entry] }, io.formats);
+  const { notices } = await writeLink(root, { ...link, apps: [...link.apps, entry] }, io);
   // The answered bump goes with azine.json, once it is written.
   await writeBump(invocation, bump);
 
   const shown = { now: io.clock.now(), timeZone: io.clock.timeZone };
 
   if (invocation.json) {
-    printJson(io, "job add", jobJson(link, entry, shown.now));
+    printJson(io, "job add", { ...(await jobJson(link, entry, shown.now)), ...(notices.length > 0 && { notices }) });
 
     return;
   }
@@ -138,6 +140,7 @@ export async function jobAdd(invocation: Invocation): Promise<void> {
   const when = entry.schedule === undefined ? "trigger set in Azure" : scheduleLine(entry.schedule, shown);
 
   printLines(io, <Text>{`Added ${plain(name)} · ${plain(when)} · run azine deploy to create it`}</Text>);
+  printLinkNotices(invocation, notices);
 }
 
 /** INVALID_ARGUMENTS for a name that isn't one, or one azine.json already has: Apps and jobs share one set of names. */
@@ -514,11 +517,11 @@ function changedParts(entry: AppEntry, changed: readonly JobChoiceName[], shown:
  * `azine job set <name>`: changes any of `job add`'s choices but the
  * folder: when it runs (`--schedule` or `--trigger
  * azure`), its `--command` (`""` for its image's own), and its settings.
- * Through the engine function the dashboard calls (`setJobChoices`), which
+ * Through the engine's `setJobChoices`, which
  * checks each before azine.json is touched and saves through the store
  * `job set` gives it; azine.json alone is written, and the next deploy
- * applies it (the Plan updates the Job for it).
- * it). `--json` prints the entry as written.
+ * applies it (the Plan updates the Job for it). `--json` prints the entry as
+ * written.
  */
 export async function jobSet(invocation: Invocation): Promise<void> {
   const { io, values } = invocation;
@@ -537,13 +540,17 @@ export async function jobSet(invocation: Invocation): Promise<void> {
   const settings = settingsOfFlags(invocation, "set");
 
   // azine.json is this machine's copy of the Project's settings: the engine checks the change and saves the job's choices through it.
+  const notices: LinkNotice[] = [];
+
   const store: JobChoicesStore = {
     saved: choicesOf(entry),
     // The CI-pin check once the change is checked, before azine.json is written.
     save: async (choices) => {
       const bump = await checkCiPin(invocation, { command: "job set", root, writes: ["azine.json"] });
 
-      await writeLink(root, { ...link, apps: link.apps.map((other) => (other.name === name ? withChoices(entry, choices) : other)) }, io.formats);
+      const written = await writeLink(root, { ...link, apps: link.apps.map((other) => (other.name === name ? withChoices(entry, choices) : other)) }, io);
+
+      notices.push(...written.notices);
       // The answered bump goes with azine.json, once it is written.
       await writeBump(invocation, bump);
     },
@@ -556,10 +563,11 @@ export async function jobSet(invocation: Invocation): Promise<void> {
   const shown = { now: io.clock.now(), timeZone: io.clock.timeZone };
 
   if (invocation.json) {
-    printJson(io, "job set", jobJson(link, updated, shown.now));
+    printJson(io, "job set", { ...(await jobJson(link, updated, shown.now)), ...(notices.length > 0 && { notices }) });
 
     return;
   }
 
   printLines(io, <Text>{changed.length === 0 ? `Nothing to change: azine.json already gives ${plain(name)} these settings` : `Changed ${plain(name)} · ${changedParts(updated, changed, shown).map(plain).join(" · ")} · run azine deploy to apply it`}</Text>);
+  printLinkNotices(invocation, notices);
 }

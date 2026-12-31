@@ -290,12 +290,10 @@ function inside(path: string, folder: string): boolean {
 
 /**
  * Writes each link as a copy of what it leads to (on Windows a link needs
- * Developer Mode, and the zip stores a link's file
- * on Windows a link needs Developer Mode, and the zip stores a link's file
- * anyway). A link is copied once what it leads to is there and holds no
- * link still to copy, so a link to a link, or to a folder holding one,
- * copies whole; one that leads nowhere, or into a folder it is in, is left
- * out, as a link leading outside the folder is.
+ * Developer Mode, and the zip stores a link's file anyway). A link is copied
+ * once what it leads to is there and holds no link still to copy, so a link to
+ * a link, or to a folder holding one, copies whole; one that leads nowhere, or
+ * into a folder it is in, is left out, as a link leading outside the folder is.
  */
 export async function copiedLinks(links: readonly HeldLink[], logger: Logger): Promise<void> {
   let pending = [...links];

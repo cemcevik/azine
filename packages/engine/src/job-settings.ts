@@ -2,7 +2,7 @@
 // `retries` (`replicaRetryLimit`), `parallelism` (the schedule's
 // `parallelism` and `replicaCompletionCount`), and its container's `cpu`
 // and `memory`. Each is absent from azine.json
-// unless someone wrote it (`azine job set`, the planned dashboard): absent,
+// unless someone wrote it (`azine job set`): absent,
 // azine's default when it creates the Job and afterwards whatever Azure has;
 // present, set on every write. A scheduled job's trigger is azine's, so a
 // schedule changed in the portal is put back by the next deploy; a

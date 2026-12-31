@@ -22,7 +22,7 @@
 // caller's), so the workflow sets PLATFORM_CALLED=true and the inputs are
 // read as a dispatch's.
 //
-// A checkout without the tests (the clean public repository holds none)
+// A checkout without the tests (cemcevik/azine holds none)
 // plans no tests job: its runs are the binary checks.
 
 import { existsSync } from "node:fs";
@@ -66,7 +66,7 @@ try {
   fail(error instanceof Error ? error.message : String(error));
 }
 
-const matrix = (runners: Plan["binary"]) => JSON.stringify({ include: runners });
+const matrix = (runners: Plan["binary"] | Plan["tests"]) => JSON.stringify({ include: runners });
 
 const outputs = [
   `source=${plan.source}`,
@@ -78,7 +78,7 @@ const outputs = [
   `refused=${plan.refused ?? ""}`,
 ];
 
-const lines = [`Platform tests: ${plan.refused ?? plan.summary}`, `- binary: ${plan.binary.map((each) => each.target).join(", ") || "none"}`, `- tests: ${plan.tests.map((each) => each.target).join(", ") || "none"}`];
+const lines = [`Platform tests: ${plan.refused ?? plan.summary}`, `- binary: ${plan.binary.map((each) => each.target).join(", ") || "none"}`, `- tests: ${plan.tests.map((each) => `${each.target} ${each.part}`).join(", ") || "none"}`];
 
 for (const line of lines) console.log(line);
 

@@ -2,19 +2,18 @@
 // shapes azine can say exactly (every N minutes, hourly at :MM, daily at
 // HH:MM, weekdays at HH:MM), then the next run in the person's own time zone,
 // with its abbreviation. The next run comes from azine's own small cron
-// evaluator (no package). One place for `job add`, `job set`, `status` and
-// the dashboard, each passing the time and zone it shows them in.
+// evaluator (no package). One place for `job add`, `job set` and `status`, each
+// passing the time and zone it shows them in.
 //
 // The cron is one `scheduleProblem` (job-spec.ts) took: five fields of
 // numbers, `*`, ranges, steps and lists, month and weekday names, weekdays
 // 0–6, evaluated in UTC (Learn, "Jobs in Azure Container Apps", read
 // 2026-11-16: "Cron expressions in scheduled jobs are evaluated in
 // Coordinated Universal Time (UTC)"). The day rule is standard cron's as
-// robfig/cron reads it (guess: Azure's scheduler is KEDA's and Kubernetes',
-// which use it; never told apart on Azure): when day-of-month and day-of-week
-// are both restricted, a day matching either runs; a field written `*` (not
-// `*\/2`) leaves the other alone to decide; `5/15` runs from 5 to the field's
-// end every 15.
+// robfig/cron reads it (assumed: Azure's scheduler is KEDA's and Kubernetes',
+// which use it): when day-of-month and day-of-week are both restricted, a day
+// matching either runs; a field written `*` (not `*\/2`) leaves the other alone
+// to decide; `5/15` runs from 5 to the field's end every 15.
 
 import { cronFields, cronValue, scheduleProblem } from "./job-spec.ts";
 

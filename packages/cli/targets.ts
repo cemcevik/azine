@@ -8,7 +8,7 @@ import { platformKey, programName } from "./src/build/host-platform.ts";
 
 import type { HostPlatform } from "./src/build/host-platform.ts";
 
-/** A Docker image the release runs a Linux build's `--help` in, on the platform Docker gives it (amd64 is emulated on the arm64 dev container). */
+/** A Docker image the release runs a Linux build's `--help` in, on the platform Docker gives it (amd64 is emulated on an arm64 machine). */
 export type LinuxMachine = { platform: "linux/amd64" | "linux/arm64"; image: string };
 
 export type ReleaseTarget = {

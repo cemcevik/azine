@@ -10,7 +10,7 @@ import { nameOf } from "./arm/resources.ts";
 import { parseEnvFiles, portKey } from "./env-files.ts";
 import { AzineError } from "./errors.ts";
 import { sha256 } from "./names.ts";
-import { jsonMarkOf, refuseNewerFormat, versionMark } from "./format-newer.ts";
+import { recordMarkOf, refuseNewerFormat, versionMark } from "./format-newer.ts";
 import { newestOf, releaseFormats, upgradedToNewest } from "./formats.ts";
 import { parseJson } from "./http/send.ts";
 import { bytesOf, maxSecretBytes, maxSecretsBytes, secretNameOf } from "./secret-store.ts";
@@ -41,7 +41,7 @@ export type Written = { at: string; by: EnvWriter };
  * this one writes the record back.
  */
 const recordedKeySchema = z.looseObject({
-  /** The secret the key's env var references; null for an empty value, a plain env var (Azure refuses an empty secret). */
+  /** The secret the key's env var references; null for a plain env var: an empty value (Azure refuses an empty secret), or another App's address. */
   secret: z.string().nullable(),
   /** The SHA-256 of the value azine wrote, hex. */
   hash: z.string(),
@@ -87,7 +87,7 @@ export function recordOf(text: string | null | undefined, resource: string, form
 
   const json = parseJson(text);
   // The version mark alone, read before the rest so a newer record is FORMAT_NEWER whatever its shape.
-  const found = jsonMarkOf(json);
+  const found = recordMarkOf(json);
 
   refuseNewerFormat({ store: "env-record", found, supported: newestOf(formats, "env-record"), resource });
 
@@ -138,9 +138,9 @@ export async function recordedKey(secret: string | null, value: string, written:
 /** A key as a Container App holds it: the secret its value is kept in (null for a plain value), and its env var. */
 export type KeyWrite = { secret: string | null; env: EnvVar };
 
-/** How a key is written to a Container App: a secret named from it (`names`), referenced by an env var of its own name; an empty value a plain env var, as Azure refuses an empty secret. */
-export function containerAppKeyWrite(name: string, value: string, names: ReadonlyMap<string, string>): KeyWrite {
-  const secret = value === "" ? null : (names.get(name) ?? null);
+/** How a key is written to a Container App: a secret named from it (`names`), referenced by an env var of its own name; an empty value a plain env var, as Azure refuses an empty secret, and so is a `plain` one, which is no secret. */
+export function containerAppKeyWrite({ name, value, plain }: EnvValue, names: ReadonlyMap<string, string>): KeyWrite {
+  const secret = value === "" || plain === true ? null : (names.get(name) ?? null);
 
   return { secret, env: secret === null ? { name, value } : { name, secretRef: secret } };
 }
@@ -152,7 +152,7 @@ export type EnvVar = { name: string; secretRef: string } | { name: string; value
 export type EnvWrite = { secrets: ContainerAppSecret[]; env: EnvVar[]; record: EnvRecord };
 
 /** A key to write, and the env file it comes from when one gave it, which a refusal's next step names. */
-type KeyToWrite = EnvValue & { file?: string };
+export type KeyToWrite = EnvValue & { file?: string };
 
 
 /** A key name, as the env files, stdin and the Azure env view take it: letters, digits, `_`, `.` and `-`. */
@@ -233,12 +233,11 @@ function appSettingProblem(name: string): EnvNameProblem | null {
 }
 
 /**
- * The env-name rule, in one place for the
- * Azure env view while a name is typed, the dashboard, and every write
- * path: outside the key-name rule or mapping to no valid secret name is
- * ENV_NAME_INVALID; PORT or a name mapping to azine's record secret is
- * ENV_NAME_RESERVED; a name mapping to the secret another env var uses,
- * or to the secret name another key (the App's, or one added alongside)
+ * The env-name rule, in one place for the Azure env view while a name is typed
+ * and for every write path: outside the key-name rule or mapping to no valid
+ * secret name is ENV_NAME_INVALID; PORT or a name mapping to azine's record
+ * secret is ENV_NAME_RESERVED; a name mapping to the secret another env var
+ * uses, or to the secret name another key (the App's, or one added alongside)
  * maps to, is ENV_NAME_COLLISION. A key is never checked against itself.
  * A Function App's app settings have a rule of their own
  * (`appSettingProblem`). Null when the name can be written.
@@ -345,8 +344,9 @@ export async function envWrite(keys: KeyToWrite[], written: Written): Promise<En
   const secrets: ContainerAppSecret[] = [];
   const env: EnvVar[] = [];
 
-  for (const { name, value } of keys) {
-    const write = containerAppKeyWrite(name, value, names);
+  for (const key of keys) {
+    const { name, value } = key;
+    const write = containerAppKeyWrite(key, names);
 
     record.keys[name] = await recordedKey(write.secret, value, written);
     env.push(write.env);
@@ -385,25 +385,38 @@ export function refusePushedPort(keys: { name: string; file?: string }[], store:
 }
 
 /**
- * A first deploy's env from the files it reads: the keys, checked now as
- * `envWrite` checks them so a key that can't be written stops the deploy
- * before anything is sent, and the Plan's summary of them. A Function
- * App's (`app-settings`) are checked by the app-settings rule, and keep a
- * `PORT` key.
+ * Checks a new App's env as its first deploy will write it, so a key that
+ * can't be written stops the deploy before anything is sent: as `envWrite`
+ * does for a Container App, by the app-settings rule for a Function App.
+ */
+export async function checkFirstEnv(keys: KeyToWrite[], store: EnvStore = "secrets"): Promise<void> {
+  if (store === "app-settings") {
+    checkAppSettingNames(keys);
+
+    return;
+  }
+
+  // A timestamp of the length the write's has, so the record's size is the one sent but for the writer's name; the write checks again.
+  await envWrite(keys, { at: new Date(0).toISOString(), by: { objectId: "00000000-0000-0000-0000-000000000000", name: "" } });
+}
+
+/**
+ * A first deploy's env from the files it reads: the keys, checked now
+ * (`checkFirstEnv`), and the Plan's summary of them. A Function App keeps
+ * a `PORT` key.
  */
 export async function firstDeployEnv(files: EnvFileText[], store: EnvStore = "secrets"): Promise<{ keys: EnvKey[]; summary: EnvSummary }> {
   if (store === "app-settings") {
     const { keys } = parseEnvFiles(files, { keepPort: true });
 
-    checkAppSettingNames(keys);
+    await checkFirstEnv(keys, store);
 
     return { keys, summary: { files: files.map((entry) => entry.file), add: keys.map((key) => key.name), change: [], remove: [] } };
   }
 
   const { keys, leftOut } = parseEnvFiles(files);
 
-  // A timestamp of the length the write's has, so the record's size is the one sent but for the writer's name; the write checks again.
-  await envWrite(keys, { at: new Date(0).toISOString(), by: { objectId: "00000000-0000-0000-0000-000000000000", name: "" } });
+  await checkFirstEnv(keys, store);
 
   const summary: EnvSummary = { files: files.map((entry) => entry.file), add: keys.map((key) => key.name), change: [], remove: [] };
 

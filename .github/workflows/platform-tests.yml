@@ -1,7 +1,6 @@
-# Platform tests: azine on the
-# OSes the dev container can't run, Windows x64, Windows on ARM, macOS on
-# Apple silicon and Intel macOS, with no Azure credentials and no secret but
-# the run's own token.
+# Platform tests: azine on the OSes a Linux machine can't run, Windows x64,
+# Windows on ARM, macOS on Apple silicon and Intel macOS, with no Azure
+# credentials and no secret but the run's own token.
 #
 # It runs only when someone with write access says so, since Windows and
 # macOS minutes cost money and anyone can open a pull request to a public
@@ -16,20 +15,18 @@
 #     release draft's own files, which it publishes only if this passes;
 #   - the release workflow (release.yml), through workflow_call with
 #     release: <tag>: the same on a public release's draft.
-# In the clean public repository, which holds no tests, the plan runs no
-# tests job (scripts/platform-plan.ts).
-# A pull request that changes nothing the binaries are built from
-# (scripts/platform-checks.ts binarySources) runs no Windows or macOS job;
-# one that does, without the label, fails `platform-tests` saying to add it.
-# A release's own pull request takes the label platform-tests-on-draft
-# instead: it runs none here, and passes, since the release workflow runs
-# them on the release's draft before it publishes anything. With both
-# labels on, they run here too.
-# (docs.github.com, "Events that trigger workflows": pull_request's
-# `labeled` and `synchronize` activity types, workflow_dispatch's inputs and
-# its ref; "Using conditions to control job execution": a job skipped by
-# its `if` reports success, so `platform-tests` runs always and fails on
-# its own; read 2026-12-07.)
+# In a repository that holds no tests, as cemcevik/azine, the plan runs no tests
+# job (scripts/platform-plan.ts). A pull request that changes nothing the
+# binaries are built from (scripts/platform-checks.ts binarySources) runs no
+# Windows or macOS job; one that does, without the label, fails `platform-tests`
+# saying to add it. A release's own pull request takes the label
+# platform-tests-on-draft instead: it runs none here, and passes, since the
+# release workflow runs them on the release's draft before it publishes
+# anything. With both labels on, they run here too. (docs.github.com, "Events
+# that trigger workflows": pull_request's `labeled` and `synchronize` activity
+# types, workflow_dispatch's inputs and its ref; "Using conditions to control
+# job execution": a job skipped by its `if` reports success, so `platform-tests`
+# runs always and fails on its own; read 2026-12-07.)
 #
 # The jobs:
 #   plan            reads the event and plans the run (scripts/platform-plan.ts);
@@ -41,13 +38,13 @@
 #   binary          on each of the four runners: the checksum, --help, the config
 #                   folder, azine.json's bytes, the Railpack download and prepare
 #                   (scripts/platform-tests.ts binary);
-#   tests           the unit, screen and tape tests on Windows x64 and macOS on
+#   tests           the unit and screen tests, and those of whole commands, on Windows x64 and macOS on
 #                   Apple silicon;
 #   platform-tests  every job's result as the one status a merge waits on (as
 #                   Vercel CLI's `Summary` job does, vercel/vercel
 #                   .github/workflows/test.yml, read 2026-12-06).
 #
-# The runners are the standard ones GitHub offers a private repository
+# The runners are GitHub's standard ones
 # (docs.github.com, "GitHub-hosted runners", read 2026-12-06). Actions are
 # pinned by commit; the comment names the release.
 name: Platform tests
@@ -68,7 +65,7 @@ on:
         default: all
         type: string
       tests:
-        description: "Run the unit, screen and tape tests too (on win32-x64 and darwin-arm64)"
+        description: "Run the product's tests too (on win32-x64 and darwin-arm64)"
         default: true
         type: boolean
       release:
@@ -244,7 +241,7 @@ jobs:
   tests:
     needs: plan
     if: needs.plan.outputs.run-tests == 'true'
-    name: tests ${{ matrix.target }}
+    name: tests ${{ matrix.target }} ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.tests) }}
@@ -267,27 +264,23 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      # azine's pinned Railpack for this runner, as ci.yml installs it on
-      # Linux: the deploy tape tests read its plan.
+      # azine's pinned Railpack for this runner: the deploy tests read its plan.
       - name: Install Railpack
         run: bun scripts/platform-tests.ts railpack "$RUNNER_TEMP/railpack" >> "$GITHUB_PATH"
 
-      # The tape tests find docker on PATH and never run it; macOS runners
+      # The deploy tests find docker on PATH and never run it; macOS runners
       # have none, so a stand-in answering the probes goes there instead.
       - name: Stand-in Docker
         run: bun scripts/platform-tests.ts docker "$RUNNER_TEMP/docker" >> "$GITHUB_PATH"
 
-      # The product's tests (packages/), as `bun run test` runs them; the
-      # repository's other tests need Linux alone (flock, Docker, Linux
-      # process groups; observed 2026-12-06).
-      # Each test gets bun run test's limit, testTimeoutMs in
-      # the tests' own limits file (30 s, 90 s on Windows), which the
-      # script reads, not bun's 5 s: a tape
-      # test's deploy runs Railpack's prepare twice, each a few seconds on a
-      # loaded windows-2025 runner (three runs, a different test past 5 s in
-      # each).
-      - name: Unit, screen and tape tests
-        run: bun scripts/platform-tests.ts tests
+      # The product's tests (packages/); the repository's other tests need Linux
+      # alone (flock, Docker, Linux process groups; observed 2026-12-06). Each
+      # test gets the limit of the tests' own limits file (30 s, 90 s on
+      # Windows), which the script reads, not bun's 5 s: a deploy test runs
+      # Railpack's prepare twice, each a few seconds on a loaded windows-2025
+      # runner (three runs, a different test past 5 s in each).
+      - name: The product's tests
+        run: bun scripts/platform-tests.ts tests --shard=${{ matrix.part }}
 
   platform-tests:
     needs: [plan, build, draft, binary, tests]

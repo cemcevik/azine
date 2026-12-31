@@ -5,31 +5,34 @@ import { targetOf } from "./target.ts";
 import { doorIds, zoneGroupName } from "./endpoints.ts";
 import { AzineError, whenRefused } from "./errors.ts";
 import { apiVersions } from "./api-versions.ts";
-import { checkRight, isDeletingGroup, projectResourceIds, runningIn, withoutGoing } from "./infrastructure.ts";
+import { checkRight, isDeletingGroup, environmentWorkspaceId, projectResourceIds, runningIn, withoutGoing } from "./infrastructure.ts";
 import { heldAssignment } from "./rights.ts";
-import { builtInRole } from "./roles.ts";
-import { grantId, grantRowName, isAbacRegistry, pullGrant } from "./registry-access.ts";
+import { builtInRole, pullRoles } from "./roles.ts";
+import { grantId, isAbacRegistry, pullGrant } from "./registry-access.ts";
 import { assignmentFound } from "./rights.ts";
 import { buildToolsPrefix } from "./build-tools.ts";
 import { isPrivateRegistry, stagingRegistryName } from "./import.ts";
 import { allows, groupDeleteAction, rightsAt } from "./rights.ts";
 import { registryIdParts, registryName } from "./names.ts";
-import { functionsSubnetName, projectVnetId, vnetIdFor, vnetOfSubnet } from "./network.ts";
-import { madeForProject, ownershipOf } from "./plan.ts";
+import { functionsSubnetName, vnetIds, vnetLeft, vnetOfSubnet } from "./network.ts";
+import { madeForProject, ownerOf, ownershipOf } from "./plan.ts";
 import { envHolderId, holderEnvironmentId, holderRead } from "./env-holder.ts";
 import { previewDestroyInputs } from "./preview-remove.ts";
 import { planPurge } from "./purge.ts";
 import { resourceUsers } from "./shared-use.ts";
-import { previewIdentityName, projectRepositories } from "./stage.ts";
+import { previewRepositories, projectRepositories } from "./stage.ts";
 import { madeEndpointSubnetName } from "./subnets.ts";
 import { appImagesPrefix } from "./destroy.ts";
 import { diffDestroy } from "./destroy-diff.ts";
 import { ciDestroyInputs } from "./ci-destroy.ts";
-import { ciRoleName } from "./ci-setup.ts";
+import { ciNames, ciRoleName } from "./ci-setup.ts";
+import { previewIdentityChoice } from "./resource-names.ts";
+import { settledIdentity } from "./settled-names.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { ContainerApp, ContainerAppJob, ResourceGroup } from "./arm/resources.ts";
-import type { AppIdentity, Tags } from "./plan.ts";
+import type { Tags } from "./plan.ts";
+import type { NamedApp, Naming } from "./resource-names.ts";
 import type { ResourceUsers } from "./shared-use.ts";
 import type { DestroyInput, Contained, DestroyedProject, DestroyPlan } from "./destroy.ts";
 import type { NextStep } from "./next-step.ts";
@@ -55,6 +58,20 @@ export function pullingFrom(pullers: (ContainerApp | ContainerAppJob)[], loginSe
   return pullers.flatMap((puller) =>
     (puller.properties?.configuration?.registries ?? []).some((entry) => entry.server.toLowerCase() === loginServer.toLowerCase()) ? [{ id: puller.id, name: puller.name, ...("tags" in puller && { tags: puller.tags }) }] : [],
   );
+}
+
+/** Of `pullers`, the Project's own that run an image of its production Apps from the registry at `loginServer`, told by the image's repository. `contents`: what its group holds, whose tags say which are its own. */
+function runningImagesOf(pullers: (ContainerApp | ContainerAppJob)[], loginServer: string | null, projectId: string, contents: Contained[]): NonNullable<DestroyInput["runsImages"]> {
+  const pulling = new Set(pullingFrom(pullers, loginServer).map((entry) => entry.id));
+  const own = (id: string) => contents.some((entry) => sameId(entry.id, id) && ownerOf(entry.tags ?? {}) === projectId);
+  const ours = (image: string) => image.includes(`/${projectRepositories(projectId)}`) && !image.includes(`/${previewRepositories(projectId)}`);
+
+  return pullers.flatMap(({ id, name, properties }) => (pulling.has(id) && own(id) && (properties?.template?.containers ?? []).some(({ image }) => ours(image)) ? [{ id, name }] : []));
+}
+
+/** The Project's own Container Apps and Function Apps among what the group holds that the Plan's `items` leave. */
+function appsStaying(contents: Contained[], items: DestroyPlan["items"], projectId: string): string[] {
+  return contents.flatMap(({ id, tags }) => (/\/(containerApps|sites)\/[^/]+$/i.test(id) && ownerOf(tags ?? {}) === projectId && !items.some((entry) => entry.action === "delete" && sameId(entry.id, id)) ? [id] : []));
 }
 
 /** Every Container Apps Job in the subscription, made by anyone: they hold an Environment and pull from registries too. */
@@ -87,7 +104,7 @@ export async function pullersOf(arm: ArmClient, subscription: string, registryId
  * Reads what the Project has in Azure and returns its destroy Plan. Only
  * reads: nothing is written before the Plan is confirmed.
  */
-export async function planDestroy(arm: ArmClient, project: AppIdentity, given: DestroyedProject, imagesLeft?: ImagesLeft): Promise<DestroyPlan> {
+export async function planDestroy(arm: ArmClient, project: NamedApp, given: DestroyedProject, imagesLeft?: ImagesLeft): Promise<DestroyPlan> {
   const { environment: environmentGiven, registry: registryGiven } = given;
 
   // With CI set up, before any read: CI's identities may read only their own group, so the refusal comes ahead of a read they can't make.
@@ -168,12 +185,12 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
   const [apps, allJobs, pullers] = [listedApps.filter(stays), listedJobs.filter(stays), listedPullers.filter(stays)];
   const jobs = environment === null ? [] : runningIn(allJobs, target.environment);
 
-  const ids = await projectResourceIds(project, { resourceGroup: group, environment: target.environment, registry: registryAt });
+  const ids = await projectResourceIds(arm, project, { groupExists: existingGroup !== null, resourceGroup: group, environment: target.environment, registry: registryAt });
 
-  const { registry: registryId, workspace: workspaceId } = ids;
+  const { registry: registryId } = ids;
   const environmentName = nameOf(target.environment);
 
-  // Each App in turn, in the Link's order: its rows come together, as a whole destroy's one App's did.
+  // Each App in turn, in the Link's order: its rows come together.
   const ownInputs: DestroyInput[] = [];
   const shared = { environment: environment === null ? null : target.environment, environmentId: target.environment, registryId, registry: existingRegistry?.id ?? null, registryAbac: isAbacRegistry(existingRegistry), environmentGoing };
 
@@ -181,7 +198,9 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
 
   // The Environment's VNet, wherever its subnet is; with the Environment gone, the one azine would have made beside it.
   const subnet = environment?.properties?.vnetConfiguration?.infrastructureSubnetId ?? null;
-  const vnetId = subnet === null ? vnetIdFor(target.environment) : vnetOfSubnet(subnet);
+  const vnets = await vnetIds(arm, project.naming, { groupId: group, environmentId: target.environment, exists: existingGroup !== null });
+  const environmentLeft = subnet === null && environment === null && !environmentGoing && existingGroup !== null;
+  const vnetId = subnet !== null ? vnetOfSubnet(subnet) : environmentLeft ? await vnetLeft(arm, project.naming, { named: vnets.beside, groupId: groupOf(target.environment) }) : vnets.beside;
 
   const privateRegistry = existingRegistry !== null && isPrivateRegistry(existingRegistry);
   const stagingName = target.stagingRegistry ?? stagingRegistryName(registryNamed);
@@ -211,8 +230,10 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
   // One going with its group is still read as it was: Azure answers GETs in a group it is deleting.
   const ownEnvironment = foundEnvironment === null || madeForProject(foundEnvironment.tags ?? {}, project.projectId);
 
+  const workspaceId = ownEnvironment ? await environmentWorkspaceId(arm, project, { environment: target.environment, found: foundEnvironment, groupExists: existingGroup !== null }) : null;
+
   const [logs, contents, registryUsers, environmentUsers, vnet, imagesInRegistry, buildToolsInRegistry, buildToolsInStaging] = await Promise.all([
-    environment === null || !ownEnvironment ? Promise.resolve(null) : arm.get(workspaceId, apiVersions.workspace, workspace),
+    environment === null || workspaceId === null ? Promise.resolve(null) : arm.get(workspaceId, apiVersions.workspace, workspace),
     existingGroup === null ? Promise.resolve([]) : arm.list(`${group}/resources`, apiVersions.resourceGroup, named),
     existingRegistry === null ? Promise.resolve(nobody) : resourceUsers(arm, target.subscription, existingRegistry.id),
     environment === null ? Promise.resolve(nobody) : resourceUsers(arm, target.subscription, target.environment),
@@ -256,18 +277,18 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
 
   // A Functions-only Project's VNet, which a first Container App may have stayed out of: the Project's to delete too,
   // looked for only by a whole destroy of a Project with a Function App.
-  const functionsVnetId = await projectVnetId(group, project.projectId);
+  const functionsVnetId = vnets.project;
   const joinsOwnSubnet = target.apps.some((entry) => targetOf(entry).subnet !== undefined);
   const functionsVnet = existingGroup === null || target.only !== undefined || !joinsOwnSubnet || sameId(functionsVnetId, vnetId) ? null : await arm.get(functionsVnetId, networkApiVersion, virtualNetwork);
 
   // Every Preview, the Preview identity and the Preview group go first, a whole destroy's alone: the Environment and registry then hold none of them.
-  const previews = target.only === undefined && target.preview !== undefined ? await previewInputs(arm, project.projectId, { subscription: target.subscription, preview: target.preview, registry: existingRegistry?.id ?? null, abac: isAbacRegistry(existingRegistry) }) : [];
+  const previews = target.only === undefined && target.preview !== undefined ? await previewInputs(arm, project.naming, { subscription: target.subscription, preview: target.preview, registry: existingRegistry?.id ?? null, abac: isAbacRegistry(existingRegistry) }) : [];
 
   // What ci init made, a whole destroy's alone: the diff puts its rows first.
   const stagingRegistry = target.stagingRegistry === undefined ? null : (staging?.id ?? `${groupOf(registryId)}/providers/Microsoft.ContainerRegistry/registries/${target.stagingRegistry}`);
   // The CI grants' IDs follow each registry's mode: one gone was azine's, so ABAC.
   const modes = { registryAbac: existingRegistry === null || isAbacRegistry(existingRegistry), stagingAbac: staging === null || isAbacRegistry(staging) };
-  const ci = target.only === undefined ? await ciDestroyInputs(arm, { ...ciPlaceOf(project, target), environment: target.environment, registry: registryId, stagingRegistry, ...modes }, target.ci ?? null) : [];
+  const ci = target.only === undefined ? await ciDestroyInputs(arm, { ...(await ciPlaceOf(arm, project, target)), environment: target.environment, registry: registryId, stagingRegistry, ...modes }, target.ci ?? null) : [];
 
   const inputs: DestroyInput[] = [
     ...ci,
@@ -281,6 +302,7 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
       existing: tagsOf(existingRegistry),
       contents: pullingFrom(pullers, loginServer),
       imagesLeft: imagesInRegistry,
+      runsImages: runningImagesOf(pullers, loginServer, project.projectId, contents),
       buildTools: buildToolsInRegistry,
       ...registryUsers,
     },
@@ -296,7 +318,7 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
       contents: [...runningIn(apps, target.environment).map(({ id, name, tags }) => ({ id, name, tags })), ...jobs.map(({ id, name }) => ({ id, name }))],
       ...environmentUsers,
     },
-    ...(ownEnvironment ? [{ kind: "log-analytics", id: workspaceId, name: `${environmentName}-logs`, existing: tagsOf(logs) } as const] : []),
+    ...(workspaceId !== null ? [{ kind: "log-analytics", id: workspaceId, name: nameOf(workspaceId), existing: tagsOf(logs) } as const] : []),
     ...(door?.inputs ?? []),
     ...(endpointSubnet === null ? [] : [{ kind: "subnet", id: endpointSubnet.id, name: endpointSubnet.name, existing: { tags: {} } } as const]),
     // Never "already gone" for a default-network Environment, which has none.
@@ -308,7 +330,7 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
   const registryInput = inputs.find((input) => input.kind === "registry");
 
   if (privateRegistry && registryInput !== undefined && existingRegistry !== null) {
-    const purge = await planPurge(arm, { registryId: existingRegistry.id, environment: environment === null ? null : target.environment, subscription: target.subscription, resourceGroup: target.resourceGroup, project });
+    const purge = await planPurge(arm, { registryId: existingRegistry.id, environment: environment === null ? null : target.environment, subscription: target.subscription, resourceGroup: target.resourceGroup, project, tags: target.tags });
 
     registryInput.private = { staging: staging?.id ?? null, purge };
   }
@@ -346,6 +368,10 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
     apps: target.only === undefined ? target.apps.map((entry) => entry.name) : [target.only],
   };
 
+  const staying = target.only === undefined ? appsStaying(contents, items, project.projectId) : [];
+
+  if (staying.length > 0) plan.staying = staying;
+
   if (target.only !== undefined) plan.only = target.only;
 
   if (privateRegistry) plan.staging = staging === null ? null : { id: staging.id, name: staging.name, loginServer: wipeServer, abac: isAbacRegistry(staging) };
@@ -360,22 +386,24 @@ export async function planDestroy(arm: ArmClient, project: AppIdentity, given: D
  * the Preview deploy gave them (`planPreviewInfrastructure`). A group that
  * is gone is "already gone", nothing in it read.
  */
-async function previewInputs(arm: ArmClient, projectId: string, at: { subscription: string; preview: NonNullable<DestroyedProject["preview"]>; registry: string | null; abac: boolean }): Promise<DestroyInput[]> {
+async function previewInputs(arm: ArmClient, naming: Naming, at: { subscription: string; preview: NonNullable<DestroyedProject["preview"]>; registry: string | null; abac: boolean }): Promise<DestroyInput[]> {
+  const { projectId } = naming;
   const groupId = `/subscriptions/${at.subscription}/resourceGroups/${at.preview.resourceGroup}`;
   const group = await arm.get(groupId, apiVersions.resourceGroup, resourceGroup);
   const place = { id: groupId, name: at.preview.resourceGroup, borrowed: at.preview.borrowed };
 
   if (group === null) return previewDestroyInputs(projectId, { group: { ...place, existing: null, contents: [] }, apps: [], holder: null, identity: null, acrPull: null });
 
-  const identityId = `${groupId}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${await previewIdentityName(projectId)}`;
+  const holderAt = { subscription: at.subscription, previewGroup: at.preview.resourceGroup };
+  const identityId = await settledIdentity(arm, await previewIdentityChoice(naming), { groupId, projectId, given: { on: at.registry ?? groupId, roles: pullRoles } });
 
   const [contents, apps, identity, holder, holderEnvironment] = await Promise.all([
     arm.list(`${groupId}/resources`, apiVersions.resourceGroup, named),
     arm.list(`${groupId}/providers/Microsoft.App/containerApps`, apiVersions.containerApp, containerApp),
     arm.get(identityId, apiVersions.identity, userAssignedIdentity),
-    arm.get(await envHolderId(at.subscription, at.preview.resourceGroup, projectId), apiVersions.job, holderRead),
+    arm.get(await envHolderId(arm, naming, holderAt), apiVersions.job, holderRead),
     // The holder Environment of a Project whose Apps all run on Functions.
-    arm.get(await holderEnvironmentId(at.subscription, at.preview.resourceGroup, projectId), apiVersions.environment, managedEnvironment),
+    arm.get(await holderEnvironmentId(arm, naming, holderAt), apiVersions.environment, managedEnvironment),
   ]);
 
   // By the registry's mode, as the Preview deploy gave it.
@@ -394,7 +422,7 @@ async function previewInputs(arm: ArmClient, projectId: string, at: { subscripti
     holder,
     holderEnvironment,
     identity,
-    acrPull: acrPull === null ? null : { id: acrPull.id, name: grantRowName(grant), ...(assignmentFound(acrPull, acrPullId)?.borrowed === true && { borrowed: true as const }) },
+    acrPull: acrPull === null ? null : { id: acrPull.id, name: grant.role.name, ...(assignmentFound(acrPull, acrPullId)?.borrowed === true && { borrowed: true as const }) },
   });
 }
 
@@ -412,7 +440,7 @@ type SharedFound = { environmentId: string; environment: string | null; registry
  */
 async function appInputs(
   arm: ArmClient,
-  project: AppIdentity,
+  project: NamedApp,
   at: { groupId: string; groupExists: boolean; entry: DestroyedProject["apps"][number]; only: string | undefined; listed: ContainerApp[]; shared: SharedFound | null },
 ): Promise<DestroyInput[]> {
   const { entry, shared } = at;
@@ -423,7 +451,7 @@ async function appInputs(
 
   if (at.only !== undefined && entry.name !== at.only) return inputs.slice(0, 1);
 
-  const ids = await projectResourceIds(appProject, { resourceGroup: at.groupId, environment: shared?.environmentId ?? at.groupId, registry: shared?.registryId ?? at.groupId });
+  const ids = await projectResourceIds(arm, appProject, { groupExists: at.groupExists, resourceGroup: at.groupId, environment: shared?.environmentId ?? at.groupId, registry: shared?.registryId ?? at.groupId });
   const identity = at.groupExists ? await arm.get(ids.identity, apiVersions.identity, userAssignedIdentity) : null;
   const principalId = identity?.properties.principalId ?? null;
   const roles: DestroyInput[] = [];
@@ -439,7 +467,7 @@ async function appInputs(
     ]);
 
     roles.push(
-      { kind: "pull-grant", id: acrPull?.id ?? acrPullId, name: grantRowName(grant), existing: assignmentFound(acrPull, acrPullId), app: entry.name },
+      { kind: "pull-grant", id: acrPull?.id ?? acrPullId, name: grant.role.name, existing: assignmentFound(acrPull, acrPullId), app: entry.name },
       // Only a Project using another Project's Environment has a Reader on it: one it never had isn't "already gone".
       // One on an Environment going with its group goes with it: already gone.
       ...(reader === null ? [] : [{ kind: "reader", id: reader.id, name: "Reader", existing: shared.environmentGoing === true ? null : assignmentFound(reader, ids.reader), app: entry.name } as const]),
@@ -456,13 +484,13 @@ async function appInputs(
  * `--functions-subnet` names, kept as someone else's; else the
  * `azine-functions` azine made in the Project's VNet (a Functions-only
  * Project's, else its Environment's, also in a VNet someone else made). A
- * whole destroy leaves the one in `vnet-<hash8>` to that VNet's own
- * delete. The Function Apps outside this destroy still joined to it keep
+ * whole destroy leaves the one in a Functions-only Project's VNet to that
+ * VNet's own delete. The Function Apps outside this destroy still joined to it keep
  * it: read from the group's list of sites, each
  * naming its subnet in `properties.virtualNetworkSubnetId` (observed
  * 2026-11-22). None found: no row.
  */
-async function releasedFunctionsSubnet(arm: ArmClient, project: AppIdentity, at: { groupId: string; groupExists: boolean; target: DestroyedProject; environmentSubnet: string | null; environmentGoing?: boolean }): Promise<DestroyInput[]> {
+async function releasedFunctionsSubnet(arm: ArmClient, project: NamedApp, at: { groupId: string; groupExists: boolean; target: DestroyedProject; environmentSubnet: string | null; environmentGoing?: boolean }): Promise<DestroyInput[]> {
   const { only } = at.target;
   // The Apps whose Target joins a subnet of its own: the Function Apps.
   const functionApps = at.target.apps.filter((entry) => targetOf(entry).subnet !== undefined);
@@ -482,7 +510,7 @@ async function releasedFunctionsSubnet(arm: ArmClient, project: AppIdentity, at:
     return named === null ? [] : [{ kind: "subnet", id: named.id, name: named.name, existing: { tags: {} }, borrowed: true }];
   }
 
-  const projectVnet = await projectVnetId(at.groupId, project.projectId);
+  const { project: projectVnet } = await vnetIds(arm, project.naming, { groupId: at.groupId, environmentId: null });
   // The Environment's VNet goes with its group when Azure is deleting it.
   const environmentSubnet = at.environmentGoing === true ? null : (at.environmentSubnet ?? at.target.subnet ?? null);
 
@@ -491,7 +519,7 @@ async function releasedFunctionsSubnet(arm: ArmClient, project: AppIdentity, at:
 
     if (found === null) continue;
 
-    if (only === undefined && sameId(vnet, projectVnet)) return [];
+    if (only === undefined && sameId(vnet, projectVnet) && !(environmentSubnet !== null && sameId(vnet, vnetOfSubnet(environmentSubnet)))) return [];
 
     const range = found.properties?.addressPrefix ?? null;
     const leaving = new Set(functionApps.filter((entry) => only === undefined || entry.name === only).map((entry) => entry.resourceName.toLowerCase()));
@@ -509,7 +537,7 @@ async function releasedFunctionsSubnet(arm: ArmClient, project: AppIdentity, at:
  * Environment or registry was ever made, so only each App's own resources
  * and the group are read.
  */
-async function planFunctionsDestroy(arm: ArmClient, project: AppIdentity, target: DestroyedProject): Promise<DestroyPlan> {
+async function planFunctionsDestroy(arm: ArmClient, project: NamedApp, target: DestroyedProject): Promise<DestroyPlan> {
   const subscription = `/subscriptions/${target.subscription}`;
   const group = `${subscription}/resourceGroups/${target.resourceGroup}`;
   const existingGroup = await arm.get(group, apiVersions.resourceGroup, resourceGroup);
@@ -524,14 +552,14 @@ async function planFunctionsDestroy(arm: ArmClient, project: AppIdentity, target
 
   const contents = existingGroup === null ? [] : await arm.list(`${group}/resources`, apiVersions.resourceGroup, named);
   // The Project's VNet, when it has one: deleted with the Project, its Function Apps' subnet with the last Function App.
-  const vnetId = await projectVnetId(group, project.projectId);
+  const { project: vnetId } = await vnetIds(arm, project.naming, { groupId: group, environmentId: null, exists: existingGroup !== null });
   const vnet = existingGroup === null ? null : await arm.get(vnetId, networkApiVersion, virtualNetwork);
 
   // Every Preview of the Function Apps and the Preview group go first, a whole destroy's alone, as in a Project on Container Apps.
-  const previews = target.only === undefined && target.preview !== undefined ? await previewInputs(arm, project.projectId, { subscription: target.subscription, preview: target.preview, registry: null, abac: false }) : [];
+  const previews = target.only === undefined && target.preview !== undefined ? await previewInputs(arm, project.naming, { subscription: target.subscription, preview: target.preview, registry: null, abac: false }) : [];
 
   // What ci init made: a Project of Function Apps alone has no Environment or registry, so no CI grants.
-  const ci = target.only === undefined ? await ciDestroyInputs(arm, ciPlaceOf(project, target), target.ci ?? null) : [];
+  const ci = target.only === undefined ? await ciDestroyInputs(arm, await ciPlaceOf(arm, project, target), target.ci ?? null) : [];
 
   const inputs: DestroyInput[] = [
     ...ci,
@@ -547,6 +575,9 @@ async function planFunctionsDestroy(arm: ArmClient, project: AppIdentity, target
   await checkCiRights(arm, items);
 
   const plan: DestroyPlan = { ...base, items, gone, apps: target.only === undefined ? target.apps.map((entry) => entry.name) : [target.only] };
+  const staying = target.only === undefined ? appsStaying(contents, items, project.projectId) : [];
+
+  if (staying.length > 0) plan.staying = staying;
 
   if (target.only !== undefined) plan.only = target.only;
 
@@ -554,8 +585,10 @@ async function planFunctionsDestroy(arm: ArmClient, project: AppIdentity, target
 }
 
 /** Where the Project's CI lives, as `ci init` placed it: its Preview group whatever azine.json's `ci.previews` says, so an identity made before `--previews off` is found too. */
-function ciPlaceOf(project: AppIdentity, target: DestroyedProject) {
-  return { projectId: project.projectId, subscription: target.subscription, productionGroup: target.resourceGroup, previewGroup: target.preview?.resourceGroup ?? null };
+async function ciPlaceOf(arm: ArmClient, project: NamedApp, target: DestroyedProject) {
+  const groups = { subscription: target.subscription, productionGroup: target.resourceGroup, previewGroup: target.preview?.resourceGroup ?? null };
+
+  return { projectId: project.projectId, ...groups, names: await ciNames(arm, project.naming, groups) };
 }
 
 const ciDestroyHint: NextStep = { kind: "ci-destroy-from-terminal" };

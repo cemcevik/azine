@@ -42,13 +42,9 @@ function stringAt(characters: string[], index: number): number {
 }
 
 /**
- * Splits what azine writes to the terminal into pieces. The tests' model
- * of a terminal keeps a reader of its own on purpose,
- * and the two differ: this one only measures the rows a frame takes, so a
- * CSI's bytes stay one parameter string and DCS and APC strings (ESC P,
- * ESC _) are skipped whole; the tests' model reads a terminal, reading a CSI's
- * private marker (`?` of a cursor show or hide) apart. Sharing one would
- * have the tests check azine's reading against itself.
+ * Splits what azine writes to the terminal into pieces. It only measures the
+ * rows a frame takes, so a CSI's bytes stay one parameter string, and DCS and
+ * APC strings (ESC P, ESC _) are skipped whole.
  */
 export function* piecesOf(text: string): Generator<Piece> {
   const characters = [...text];
@@ -142,8 +138,8 @@ class FrameRows {
  * xterm's XTERM_VERSION. Every other terminal is taken to reflow.
  *
  * Asking the terminal its name and version (XTVERSION) would be more robust
- * than the environment, and is the later option: Claude Code asks first and
- * falls back to the environment.
+ * than the environment: Claude Code asks first and falls back to the
+ * environment.
  */
 export function reflows(env: Io["env"]): boolean {
   if (env.TMUX !== undefined) return true;
@@ -172,9 +168,8 @@ function widthNow(stdout: Io["terminal"]["stdout"]): number {
  * Returns what stops it.
  *
  * On Windows the width is also checked before each frame goes out, in case
- * stdout's `resize` never comes there (whether Bun sends it on Windows
- * is unchecked).
- * A width already followed is not followed twice.
+ * stdout's `resize` never comes there (not known whether Bun sends it on
+ * Windows). A width already followed is not followed twice.
  */
 export function followReflow(io: Pick<Io, "tty" | "env" | "terminal">, platform: NodeJS.Platform = process.platform): () => void {
   const { stdout } = io.terminal;

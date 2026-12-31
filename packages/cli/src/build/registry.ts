@@ -262,7 +262,7 @@ export class RegistryClient {
    * (Learn, "Configure rules to access an Azure container registry behind a
    * firewall", read 2026-11-23: "When a client accesses image layers …, it
    * makes requests using a storage account endpoint provided by the
-   * registry"; the redirect's status is unconfirmed on Azure): followed
+   * registry"; it doesn't name the redirect's status): followed
    * without the registry's token, which is for the
    * registry alone. A redirect back to the registry keeps it. Bytes that
    * don't match name what came back in `details` (status, host, length,
@@ -330,7 +330,7 @@ export class RegistryClient {
    * examples/2021-07-01/GetRepositoryAttributes.json gives it (`lastUpdateTime`
    * `2018-09-07T16:30:46.6583219Z`); its scope `metadata_read`, the action
    * `metadata/read` behind `az acr repository show` (Learn, "Token-based
-   * repository permissions"). The 404 for a repository gone is a guess, as
+   * repository permissions"). The 404 for a repository gone is assumed, as
    * `DELETE /acr/v1/{name}` answers one (purge.ts).
    */
   async lastUpdated(repository: string): Promise<string | null> {

@@ -33,6 +33,22 @@ azine shows what differs between your files and Azure, and asks which variables 
 
 > **Good to know:** `azine env push` deletes a variable only when you ask it to. It lists the variables that azine wrote and your files no longer have; select one to delete it.
 
+## Give a copy its variables
+
+When you deploy a copy of someone else's project, its `azine.json` names the variables each app needs, but never their values. If your `.env` files don't have them all, `azine deploy` asks for the rest in one list, before it creates anything:
+
+```text
+  ? This Project needs 4 values:
+  ❯ web     STRIPE_KEY    › ▏
+            DATABASE_URL  ›
+    api     DATABASE_URL  ›
+    worker  DATABASE_URL  ›
+```
+
+What you type or paste stays hidden. If another app needs a variable that you already gave a value, the list offers that value, and you press Enter to use it. To skip a variable, press Enter on an empty row. At its end, the deploy lists the variables you skipped, with the command that sets them. azine asks only when a deploy creates the app in production. Every later deploy lists the variables that still have no value. Deploys of previews and deploys from GitHub Actions do this too.
+
+In a script, put the values in an env file, or skip a variable with `--skip-env <app>:<KEY>`. Without either, the deploy stops with `CHOICE_REQUIRED` and lists what is missing.
+
 ## Set a variable
 
 To add a variable or change its value, run:
@@ -59,9 +75,21 @@ azine env rm OLD_FLAG
 
 > **Good to know:** azine refuses a value passed as an argument (`azine env set API_KEY=secret`), because it would stay in your shell history and the process list.
 
+## Point a variable at another app
+
+If one of your apps calls another, a variable can hold the other app's address:
+
+```sh
+azine env set API_URL --address-of api --app web
+```
+
+azine works out the address on every deploy. In production it's the address of production's `api`, and in each preview it's the address of that preview's own `api`. The address isn't a secret, so azine stores it as a plain environment variable. `azine env push` and `azine env pull` leave the variable alone, so your `.env` file can keep its local address.
+
+To give the variable a value of its own again, run `azine env set API_URL --app web`. For an example, see Call one app from another.
+
 ## View your variables
 
-To see your variables without their values, run `azine env list`. Each variable's line names the login that last wrote the variable through azine. If someone changed the variable in Azure since then, the line says so instead.
+To see your variables without their values, run `azine env list`. Each variable's line names the login that last wrote the variable through azine. If someone changed the variable in Azure since then, the line says so instead. For a variable that holds another app's address, the line names that app: `api's address`.
 
 To view and change the variables in one place, run:
 
@@ -93,7 +121,7 @@ A variable can have a different value for production, for your previews, and for
 | `preview`, for one branch | `--preview <branch>` | That branch's preview |
 | `development` | `--development` | Your computer, through `azine env pull` |
 
-When you add a variable, azine asks which scopes it's for. It asks only once your project has a place to store `preview` and `development` values (see [Where the values are stored](#where-the-values-are-stored)). Until then, a new variable goes to production, and azine says so.
+When you add a variable, azine asks which scopes it's for. It asks only once your project has a place to store `preview` and `development` values (see [Where the values are stored](#where-the-values-are-stored)). Until then, a new variable goes to production, and azine says so. If you leave a variable with no scope selected, azine leaves it out: it writes nothing for that variable, and a value that's already in Azure stays as it is.
 
 To work with one scope's value, add its flag to one of these commands:
 
@@ -112,7 +140,7 @@ A branch's value wins over the value for all previews.
 
 ### Which values your previews get
 
-A preview only gets the variables that have a `preview` value. A deploy never copies production's values to a preview. If production has a variable that your previews don't, every preview deploy warns you and prints the command that sets it.
+A preview only gets the variables that have a `preview` value. A deploy never copies production's values to a preview. If production has a variable that your previews don't, every preview deploy warns you and prints the command that sets it. If your project is a [template](concepts.md#template), a preview deploy also lists the preview variables that `azine.json` names and that have no value yet.
 
 One command does copy production's values: `azine ci init`, when you turn on previews for pull requests. It asks which of production's variables your previews should start with. All of them are selected by default. It copies the values you leave selected, and only those.
 
@@ -148,6 +176,14 @@ To choose the files for the first deploy, pass each one with `--env-file`:
 azine deploy --env-file .env --env-file .env.production
 ```
 
+If several of your apps use the folder that the file is in, name each app that gets the file with `--app`:
+
+```sh
+azine deploy --app admin --app ops --env-file .env
+```
+
+Without `--app`, azine stops before it changes anything, so no app gets another app's secrets.
+
 To deploy without uploading any variables, use `azine deploy --no-env`.
 
 To push, pass the files with `--env-file` and upload every difference with `--all`:
@@ -167,6 +203,12 @@ printf 'API_URL=%s\n' "$API_URL" | azine env set --scope prod,preview,developmen
 ```
 
 Without `--scope`, a new variable gets `prod` only.
+
+`--scope` is for new variables. If a variable already has other scopes, azine changes nothing and says where it applies. To give one scope its own value, name that scope instead. This sets the development value and leaves production's as it is:
+
+```sh
+printf 'API_URL=%s\n' "$API_URL" | azine env set --development
+```
 
 To pull, select variables with `--keys` or `--all`. One of them is required:
 
@@ -192,9 +234,9 @@ At the project's root without `--app`, azine asks which app you mean.
 | --- | --- |
 | `prod`, on Azure Container Apps | Secrets on your production Container App |
 | `prod`, on Azure Functions | App settings on your production Function App |
-| `preview`, `development` | Secrets on a Container Apps job named `azine-env-<hash>` in the resource group that holds your previews |
+| `preview`, `development` | Secrets on a Container Apps job named `azine-env-<project>` in the resource group that holds your previews |
 
-azine uses this job only as a place to store the values: it has no schedule and azine never starts it. The `<hash>` in its name comes from your project's ID, so each project has a job of its own. azine creates the job:
+azine uses this job only as a place to store the values: it has no schedule and azine never starts it. Each project has a job of its own. azine creates the job:
 
 - on your first preview deploy
 - on an app's first deploy, when you give a variable from its `.env` files the `preview` or `development` scope

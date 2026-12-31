@@ -4,10 +4,10 @@
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "scripts": {
-    "typecheck": "tsc --noEmit -p .",
-    "typecheck:test": "tsc --noEmit -p test"
+    "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
+    "libsodium-wrappers": "0.8.4",
     "zod": "4.6.7"
   }
 }

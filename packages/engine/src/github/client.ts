@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { pause } from "../deps.ts";
 import { AzineError, issuesText } from "../errors.ts";
+import { sealedFor } from "./sealed.ts";
 import { backoff, fetchAnswer, lostToNetwork, networkRetry, parseJson, retryAfter } from "../http/send.ts";
 
 import type { EngineDeps } from "../deps.ts";
@@ -11,7 +12,9 @@ import type { Json, SentResponse } from "../http/send.ts";
 // engine, no `node:*`), the port beside ARM's and Graph's. It reads a
 // repository; lists, creates and edits a pull request's comments and finds
 // the pull requests a commit belongs to; and reads the token's own login,
-// the author of the comments it writes.
+// the author of the comments it writes. It lists a repository's Actions
+// secrets by name and time, saves them, each encrypted before it is sent, and deletes
+// them; and it reads a file of the default branch.
 // GitHub's REST docs quoted here are the github/docs sources under
 // content/rest/using-the-rest-api/, read 2026-11-28.
 
@@ -47,7 +50,10 @@ const installationRefusal = "Resource not accessible by integration";
  * A repository as `GET /repos/{owner}/{repo}` answers it, the fields azine
  * reads: its numeric `id`, its owner's `login` and numeric `id` (the OIDC
  * subject's IDs), whether it is
- * `private`, and its `default_branch` (REST reference, "Get a repository").
+ * `private`, its `default_branch`, and whether the login may `push`
+ * (REST reference, "Get a repository"). `permissions` comes with a login
+ * alone: `push` true on its own repository, false on a public one it can
+ * only read (observed 2026-12-31).
  */
 const repositoryBody = z.object({
   id: z.number(),
@@ -55,6 +61,7 @@ const repositoryBody = z.object({
   private: z.boolean(),
   default_branch: z.string(),
   owner: z.object({ login: z.string(), id: z.number() }),
+  permissions: z.object({ push: z.boolean() }).optional(),
 });
 
 /** A comment as "List issue comments" answers it: the fields azine reads ("Issue comments", REST reference; a pull request is an issue there). */
@@ -84,9 +91,10 @@ const maxPages = 30;
 
 /**
  * A repository as azine keeps it: its names and numeric IDs, whether it's
- * private, and its default branch.
+ * private, its default branch, and whether GitHub says the login that read
+ * it may push there (never without a login).
  */
-export type GitHubRepository = { owner: string; ownerId: number; name: string; id: number; private: boolean; defaultBranch: string };
+export type GitHubRepository = { owner: string; ownerId: number; name: string; id: number; private: boolean; defaultBranch: string; push: boolean };
 
 /** A repository by its owner's name and its own: `owner/name` in GitHub's URLs and `GITHUB_REPOSITORY`. */
 export type GitHubRepoName = Pick<GitHubRepository, "owner" | "name">;
@@ -99,7 +107,45 @@ export type GitHubOptions = {
   signal?: AbortSignal;
 };
 
-type Method = "GET" | "POST" | "PATCH";
+/**
+ * The most bytes a secret's value may have. GitHub documents "up to 48 KB"
+ * (https://docs.github.com/en/actions/reference/security/secrets) and counts
+ * 48,000 bytes of the encrypted value, which is 48 bytes longer than the
+ * value itself (observed 2026-12-31).
+ */
+const secretLimit = 48_000 - 48;
+
+/** "List repository secrets": the names and when each was last saved, at most 100 of them in a repository (https://docs.github.com/en/actions/reference/security/secrets), so one page. */
+const secretsBody = z.object({ secrets: z.array(z.object({ name: z.string(), updated_at: z.string() })) });
+
+/** A secret a repository has: its name, and when it was last saved, as GitHub writes the time. */
+export type GitHubSecretHeld = { name: string; updatedAt: string };
+
+/** "Get a repository public key": the key a secret is encrypted with, in base64, and its ID. */
+const publicKeyBody = z.object({ key_id: z.string(), key: z.string() });
+
+/** A secret of a repository to save: `what` names in words what it holds, for a refusal, which never quotes the value. */
+export type GitHubSecret = { name: string; value: string; what: string };
+
+/** `47,952`. */
+const bytes = (count: number) => count.toLocaleString("en-US");
+
+/** GITHUB_SECRETS_REFUSED for a secret over GitHub's limit, before anything is sent. */
+export function checkSecretSize({ owner, name }: GitHubRepoName, secret: GitHubSecret): void {
+  const size = new TextEncoder().encode(secret.value).length;
+
+  if (size <= secretLimit) return;
+
+  throw new AzineError("GITHUB_SECRETS_REFUSED", `${secret.what} is ${bytes(size)} bytes, and GitHub takes secrets of up to ${bytes(secretLimit)} bytes, so ${secret.name} can't be saved`, {
+    hint: "run azine template --undo to keep where the Project is deployed in azine.json, which has no such limit, then set CI up",
+    details: { repository: `${owner}/${name}`, secret: secret.name },
+  });
+}
+
+/** "Get repository content" of a file of up to 1 MB: its content in base64, in lines (https://docs.github.com/en/rest/repos/contents#get-repository-content). */
+const fileBody = z.object({ encoding: z.literal("base64"), content: z.string() });
+
+type Method = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
 
 /**
  * GitHub's REST API with one token, or none. A throttled request (403 or
@@ -141,7 +187,7 @@ export class GitHubClient {
 
     const read = this.#parsed("GET", path, answer, repositoryBody);
 
-    return { owner: read.owner.login, ownerId: read.owner.id, name: read.name, id: read.id, private: read.private, defaultBranch: read.default_branch };
+    return { owner: read.owner.login, ownerId: read.owner.id, name: read.name, id: read.id, private: read.private, defaultBranch: read.default_branch, push: read.permissions?.push === true };
   }
 
   /**
@@ -229,6 +275,85 @@ export class GitHubClient {
     return this.#parsed("GET", path, answer, z.array(pullBody)).map((pull) => ({ number: pull.number, mergedAt: pull.merged_at ?? null, mergeCommitSha: pull.merge_commit_sha ?? null }));
   }
 
+  /**
+   * The repository's Actions secrets ("List repository secrets": GitHub
+   * never gives a value back).
+   */
+  async secrets({ owner, name }: GitHubRepoName): Promise<GitHubSecretHeld[]> {
+    const path = `${repoPath(owner, name)}/actions/secrets?per_page=${perPage}`;
+    const answer = await this.#secretsAnswer("GET", path, { owner, name }, "This GitHub login can't save secrets");
+
+    return this.#parsed("GET", path, answer, secretsBody).secrets.map((secret) => ({ name: secret.name, updatedAt: secret.updated_at }));
+  }
+
+  /**
+   * Saves each of `secrets` in the repository, in order, one that is there
+   * replaced ("Create or update a repository secret": 201, or 204 for one
+   * that was there), each encrypted with the repository's public key.
+   */
+  async saveSecrets({ owner, name }: GitHubRepoName, secrets: readonly GitHubSecret[]): Promise<void> {
+    for (const secret of secrets) checkSecretSize({ owner, name }, secret);
+
+    const base = `${repoPath(owner, name)}/actions/secrets`;
+    const keyAnswer = await this.#secretsAnswer("GET", `${base}/public-key`, { owner, name }, "This GitHub login can't save secrets");
+    const { key, key_id } = this.#parsed("GET", `${base}/public-key`, keyAnswer, publicKeyBody);
+
+    for (const secret of secrets) {
+      await this.#secretsAnswer("PUT", `${base}/${encodeURIComponent(secret.name)}`, { owner, name }, `GitHub refused the secret ${secret.name}`, { encrypted_value: await sealedFor(key, secret.value), key_id });
+    }
+  }
+
+  /** Deletes the repository's secrets `names`, in order ("Delete a repository secret": 204); one that is gone already is no failure. */
+  async deleteSecrets({ owner, name }: GitHubRepoName, names: readonly string[]): Promise<void> {
+    for (const secret of names) await this.#secretsAnswer("DELETE", `${repoPath(owner, name)}/actions/secrets/${encodeURIComponent(secret)}`, { owner, name }, `GitHub refused to delete the secret ${secret}`, undefined, [404]);
+  }
+
+  /**
+   * The text of the file at `path` on the repository's default branch
+   * ("Get repository content"), or null when that branch has no such file.
+   * GitHub answers 404 too for what a login may not see, and for a
+   * repository without a commit, so a 404 counts as "no such file" only
+   * once the branch's root folder could be read; `"unread"` otherwise, and
+   * for a refusal.
+   */
+  async defaultBranchFile({ owner, name }: GitHubRepoName, path: string): Promise<string | null | "unread"> {
+    const base = `${repoPath(owner, name)}/contents`;
+    const at = `${base}/${path.split("/").map(encodeURIComponent).join("/")}`;
+    const answer = await this.#send("GET", at, undefined, [403]);
+
+    if (answer.status === 403) {
+      if (rateLimited(answer)) throw refusal("GET", at, answer, this.#origin);
+
+      return "unread";
+    }
+
+    if (answer.status !== 404) return new TextDecoder().decode(Uint8Array.from(atob(this.#parsed("GET", at, answer, fileBody).content.replaceAll(/\s/g, "")), (character) => character.charCodeAt(0)));
+
+    const root = await this.#send("GET", base, undefined, [403]);
+
+    return root.status === 200 ? null : "unread";
+  }
+
+  /**
+   * An answer of the secrets API, GITHUB_SECRETS_REFUSED for one that
+   * refuses the login (403, or 404, which GitHub answers too for what a
+   * token may not see) or the secret (422). A rate limit is still
+   * PERMISSION_DENIED, as everywhere else.
+   */
+  async #secretsAnswer(method: Method, path: string, { owner, name }: GitHubRepoName, refused: string, body?: Json, passed: readonly number[] = []): Promise<SentResponse> {
+    const answer = await this.#send(method, path, body, [403, 422]);
+
+    if (answer.status < 400 || passed.includes(answer.status)) return answer;
+
+    if (rateLimited(answer)) throw refusal(method, path, answer, this.#origin);
+
+    const error = errorBody.safeParse(parseJson(answer.text));
+
+    throw new AzineError("GITHUB_SECRETS_REFUSED", `${refused} in ${owner}/${name}: ${error.success ? error.data.message : `HTTP ${answer.status}`}`, {
+      details: { repository: `${owner}/${name}`, githubStatus: answer.status, ...(answer.headers.has("x-github-sso") && { githubSso: true }) },
+    });
+  }
+
   #parsed<T>(method: Method, path: string, answer: SentResponse, schema: z.ZodType<T>): T {
     const parsed = schema.safeParse(parseJson(answer.text));
 
@@ -246,8 +371,8 @@ export class GitHubClient {
     for (let redirects = 0, attempt = 1; ; ) {
       this.#signal?.throwIfAborted();
 
-      // A network error sends a GET or a PATCH (`updateComment` sets the body to a value) again; never a POST, which would leave a second comment.
-      const sent = await this.#fetchOnce(method, url, body).catch((error: Error) => lostToNetwork(error, method === "GET" || method === "PATCH", attempt, maxAttempts));
+      // A network error sends a GET, a PATCH (`updateComment` sets the body to a value), a PUT or a DELETE again; never a POST, which would leave a second comment.
+      const sent = await this.#fetchOnce(method, url, body).catch((error: Error) => lostToNetwork(error, method !== "POST", attempt, maxAttempts));
 
       if (sent instanceof AzineError) {
         await pause(this.#deps.clock, networkRetry(this.#deps, "github", { method, path }, attempt, sent), this.#signal);

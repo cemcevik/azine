@@ -7,8 +7,6 @@
 // summary route answers the maintainer behind a bearer token; a daily cron
 // rolls ended days into counts and deletes raw events after 30 days.
 //
-// Its answers are what the tests' stand-in imitates; this package's tests
-// settle them.
 
 import { isPublicVersion } from "@azine/engine";
 import { eventPath } from "@azine/telemetry-event";

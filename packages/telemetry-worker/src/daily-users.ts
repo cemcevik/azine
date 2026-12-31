@@ -19,7 +19,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import type { Env } from "./cloudflare.ts";
 
-/** A day, the salt window's default and its longest: a longer one waits for the launch's privacy review. */
+/** A day, the salt window's default and its longest: a machine can't be followed from one day to the next. */
 const maxWindowSeconds = 86_400;
 
 /** The salt window: `SALT_WINDOW_SECONDS` when it is a whole number from 1 to a day, else a day. */

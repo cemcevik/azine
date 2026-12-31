@@ -1,4 +1,4 @@
-import { within } from "./arm/resources.ts";
+import { nameOf, within } from "./arm/resources.ts";
 import { allows, approvalAction, groupDeleteAction, assignAction, importAction, joinAction, pushAction, subnetWriteAction, vnetJoinAction, writeActions, zoneJoinAction } from "./rights.ts";
 import { previewGroupTags, providerNamespaces } from "./infrastructure.ts";
 import { appKinds, kindAccessOf } from "./target.ts";
@@ -9,21 +9,30 @@ import { containerAppSecretsAt } from "./secret-store.ts";
 import { jobActions } from "./container-apps-job.ts";
 import { purgeRights } from "./purge.ts";
 import { remoteBuildActions } from "./remote-build.ts";
-import { previewIdentityName, previewRepositories, projectRepositories } from "./stage.ts";
-import { projectHash, shortHash, stableGuid } from "./names.ts";
+import { policyRestrictionsAction } from "./required-tags.ts";
+import { tagPolicyReads } from "./tag-policies.ts";
+import { tagsOn, withProjectTags } from "./project-tags.ts";
+import { previewRepositories, projectRepositories } from "./stage.ts";
+import { shortHash, stableGuid } from "./names.ts";
 import { grantCondition, grantId, listGrant, pullGrant, pushGrant, repositoryConditionVersion } from "./registry-access.ts";
-import { builtInRole } from "./roles.ts";
+import { builtInRole, pullRoles } from "./roles.ts";
+import { ciIdentityChoice, previewIdentityChoice } from "./resource-names.ts";
+import { settledIdentity } from "./settled-names.ts";
 
 import type { GitHubRepository } from "./github/client.ts";
 import type { Granted } from "./rights.ts";
+import type { ArmClient } from "./arm/client.ts";
 import type { Tags } from "./plan.ts";
+import type { NameChoice, Naming } from "./resource-names.ts";
 import type { RegistryGrant } from "./registry-access.ts";
 import type { BuiltInRole } from "./roles.ts";
+import type { GivenRoles } from "./settled-names.ts";
+import type { ProjectTags } from "./project-tags.ts";
 
 // What CI's setup on Azure looks like: two CI identities, each with one
 // trust rule, one CI role per Project, and its conditioned assignments.
-// Data and pure functions only: `ci init`, `ci update`, the CI rights check,
-// `destroy` and the dashboard all read the setup from here.
+// Data and pure functions only: `ci init`, `ci update`, the CI rights check and
+// `destroy` all read the setup from here.
 
 /** The issuer of GitHub Actions' OIDC tokens. */
 export const ciIssuer = "https://token.actions.githubusercontent.com";
@@ -31,8 +40,8 @@ export const ciIssuer = "https://token.actions.githubusercontent.com";
 /** The audience a trust rule names, Entra's for a token exchange. */
 export const ciAudience = "api://AzureADTokenExchange";
 
-/** The repository CI is set up for, as GitHub's API names it: whether it's private makes no difference to the setup. */
-export type CiRepo = Omit<GitHubRepository, "private" | "admin">;
+/** The repository CI is set up for, as GitHub's API names it: whether it's private, and who may push to it, make no difference to the setup. */
+export type CiRepo = Omit<GitHubRepository, "private" | "push">;
 
 /** Which CI identity: production's, trusting pushes to the default branch, or the Previews', trusting pull requests. */
 export type CiStage = "production" | "preview";
@@ -51,11 +60,6 @@ export function ciSubjects(repo: CiRepo): Record<CiStage, string> {
 
 /** The trust rules' names, one per CI identity. */
 export const ciTrustRuleNames: Record<CiStage, string> = { production: "github-production", preview: "github-pull-requests" };
-
-/** A CI identity's name: `id-ci-prod-<hash8>` or `id-ci-preview-<hash8>` of the Project ID, as the Preview identity is named. */
-export async function ciIdentityName(projectId: string, stage: CiStage): Promise<string> {
-  return `id-ci-${stage === "production" ? "prod" : "preview"}-${await projectHash(projectId)}`;
-}
 
 /** The CI role's name: `azine CI <Project ID>`, so two Projects never share one (role names are unique in a tenant). */
 export function ciRoleName(projectId: string): string {
@@ -148,6 +152,8 @@ export const ciRoleActions: readonly string[] = [
     "Microsoft.ManagedIdentity/userAssignedIdentities/read",
     "Microsoft.Network/virtualNetworks/read",
     "Microsoft.Authorization/policyAssignments/read",
+    policyRestrictionsAction,
+    ...tagPolicyReads,
     "Microsoft.Authorization/roleAssignments/read",
     "Microsoft.Authorization/roleDefinitions/read",
     "Microsoft.Resources/subscriptions/resourceGroups/read",
@@ -172,10 +178,10 @@ export const ciRoleDataActions: readonly string[] = [];
 /**
  * The namespaces the role takes action by action, never whole: their
  * whole service would let CI change who may do what, or make and delete
- * groups. Role assignments are taken whole, as the
- * condition is what limits them.
+ * groups, or read and change how the organisation's policies are followed.
+ * Role assignments are taken whole, as the condition is what limits them.
  */
-const narrowNamespaces = new Set(["microsoft.authorization", "microsoft.resources"]);
+const narrowNamespaces = new Set(["microsoft.authorization", "microsoft.resources", "microsoft.policyinsights"]);
 
 /** The CI role's not-actions: CI can't change its own trust, its own role, delete a group, or lock or unlock anything. */
 export const ciNotActions: readonly string[] = [
@@ -255,6 +261,8 @@ export function missingCiActions(existing: readonly FoundPermissions[], wanted: 
  */
 export type CiPlace = {
   projectId: string;
+  /** The names that hold for the CI identities and the Previews' own (`ciNames`). */
+  names: CiNames;
   subscription: string;
   productionGroup: string;
   previewGroup: string | null;
@@ -265,9 +273,35 @@ export type CiPlace = {
   /** Whether the registry and the staging registry are in ABAC mode: one not made yet is, as azine makes it. */
   registryAbac?: boolean | undefined;
   stagingAbac?: boolean | undefined;
+  /** The Project's own tags, on whatever the setup makes: production's values on its CI identity, the Previews' on the rest. */
+  tags?: ProjectTags | undefined;
   /** The Preview group whose Previews' CI identity goes as Previews go off; absent otherwise. */
   retiredPreviewGroup?: string | undefined;
 };
+
+/** The names of the CI identities, by Stage, and of the Preview identity CI makes. */
+export type CiNames = Record<CiStage, string> & { previewIdentity: string };
+
+/** The names that hold in Azure for what CI's setup makes: production's in its group, the Previews' in the Preview group, by convention alone while there is none. */
+export async function ciNames(arm: ArmClient, naming: Naming, at: { subscription: string; productionGroup: string; previewGroup: string | null; registry?: string | null | undefined }): Promise<CiNames> {
+  const ciRole = [await ciRoleGuid(naming.projectId)];
+
+  const settled = async (choice: NameChoice, group: string | null, given?: GivenRoles) => {
+    if (group === null) return choice.name;
+
+    const id = groupId(at.subscription, group);
+
+    return nameOf(await settledIdentity(arm, choice, { groupId: id, projectId: naming.projectId, given: given ?? { on: id, roles: ciRole } }));
+  };
+
+  const [production, preview, previewIdentity] = await Promise.all([
+    settled(await ciIdentityChoice(naming, "production"), at.productionGroup),
+    settled(await ciIdentityChoice(naming, "preview"), at.previewGroup),
+    settled(await previewIdentityChoice(naming), at.previewGroup, at.registry ? { on: at.registry, roles: pullRoles } : undefined),
+  ]);
+
+  return { production, preview, previewIdentity };
+}
 
 /** One CI identity as the setup wants it: in its group, tagged, with its trust rule and its assignment of the CI role on that group. */
 export type CiIdentitySetup = {
@@ -350,7 +384,7 @@ export async function ciSetup(place: CiPlace, repo: CiRepo): Promise<CiSetup> {
 
   const identities = await Promise.all(
     groups.map(async ([stage, group]): Promise<CiIdentitySetup> => {
-      const name = await ciIdentityName(place.projectId, stage);
+      const name = place.names[stage];
       const id = `${group}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${name}`;
       const ruleName = ciTrustRuleNames[stage];
 
@@ -360,7 +394,7 @@ export async function ciSetup(place: CiPlace, repo: CiRepo): Promise<CiSetup> {
         id,
         group,
         location: place.location,
-        tags: { ...ciTags(place.projectId, stage === "production" ? "production" : "preview"), [ciRoleTag]: roleHash },
+        tags: { ...(place.tags !== undefined && tagsOn(place.tags, stage)), ...ciTags(place.projectId, stage), [ciRoleTag]: roleHash },
         trustRule: { name: ruleName, id: `${id}/federatedIdentityCredentials/${ruleName}`, issuer: ciIssuer, subject: subjects[stage], audiences: [ciAudience] },
         assignment: { id: await ciAssignmentId(group, id, guid), scope: group, condition, conditionVersion: ciConditionVersion },
       };
@@ -503,9 +537,9 @@ async function ciGrants(place: CiPlace, identity: CiIdentitySetup): Promise<CiGr
 
 async function previewsSetup(place: CiPlace, previewGroup: string): Promise<CiPreviewsSetup> {
   const group = groupId(place.subscription, previewGroup);
-  const tags = previewGroupTags(place.projectId);
+  const tags = withProjectTags(previewGroupTags(place.projectId), place.tags, "preview");
   const registry = place.registry ?? null;
-  const identityName = await previewIdentityName(place.projectId);
+  const identityName = place.names.previewIdentity;
   const identity = registry === null ? null : { id: `${group}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${identityName}`, name: identityName, location: place.location, tags };
   // The pull right as a Preview deploy names it (infrastructure.ts, pullInput), so each finds the other's.
   const pull = pullGrant(place.registryAbac ?? true, place.projectId);

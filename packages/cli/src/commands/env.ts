@@ -2,7 +2,7 @@
 
 import { groupDeleteTime } from "@azine/engine";
 
-import { formatErrors, loginErrors, loginFlags, ownershipErrors, writeFormatErrors } from "./shared.ts";
+import { formatErrors, localFileNotices, loginErrors, loginFlags, ownershipErrors, writeFormatErrors } from "./shared.ts";
 
 import type { ErrorCode } from "@azine/engine";
 
@@ -48,6 +48,8 @@ const envWriteErrors = {
   ENV_NAME_RESERVED: "rename details.key, then run the same command again. azine keeps the name for itself: PORT, or a name that maps to azine-env-state",
   ENV_TOO_LARGE: "make the value of details.key smaller than 64 KiB, then run the same command again. All values together must be smaller than 512 KiB (details.totalBytes)",
   REGION_NOT_ALLOWED: "ask the owner of the location policy for an exemption, then run the same command again. The policy refused the change to the Container App",
+  TAG_REQUIRED: "run azine deploy with the flag of each tag in details.tags (allowed lists its values if the rule limits them), then run the same command again. The policy refused the change to the App",
+  POLICY_DENIED: "show your user details.policies (or the message, if it is empty). Ask the owner of the policy for an exemption, then run the same command again. The policy refused the change to the App",
   QUOTA_EXCEEDED: "free or raise the quota that the message names, then run the same command again",
   RESOURCE_GROUP_DELETING:
     `wait until the App's resource group details.resourceGroup is gone, then run azine deploy to create the App again. Azure deletes the group and the App with it, and the delete can take ${groupDeleteTime}. Until then, the env cannot change`,
@@ -105,6 +107,7 @@ export const envCommands = {
           "azine lists every key of production's App, except `PORT` on a Container App.",
           "`writtenAt` and `writtenBy` (`objectId`, `name`) give when and by whom azine last wrote the key. They are `null` for a key that azine never wrote, for example a key set in the portal.",
           "`changedInAzure` is `true` if the value changed in Azure since azine wrote it.",
+          "`addressOf` names the App whose address the key holds, for a key set with `azine env set KEY --address-of <app>`. At a terminal, the line says `api's address`.",
           "If your login cannot read the App's secret values, azine lists the names only. The other fields are `null`, and `secretsReadable` is `false`."
         ]
       },
@@ -113,6 +116,7 @@ export const envCommands = {
         "body": [
           "`--preview` lists the keys that every Preview gets, and `--development` lists the Development keys. Both come from the env holder.",
           "`--preview <branch>` lists what that branch's Preview gets. `own` is `true` for the branch's own keys.",
+          "A key that holds another App's address is in both Preview lists, although the env holder does not keep it. Each deploy works it out.",
           "In `--json`, `stage` is `{kind: production}`, the branch's Preview, or `null` for all Previews and for Development. `scope` names the scope."
         ]
       }
@@ -160,7 +164,8 @@ export const envCommands = {
           "- from `--scope`",
           "- else, at a terminal, from a grid. Until the env holder exists, there is nothing but Production to offer, so azine asks nothing and says that the key went to Production only.",
           "- else Production only, with the notice `env-scope-default`",
-          "`--prod`, `--preview [branch]` or `--development` writes only that scope, and adds the scope to the key."
+          "`--prod`, `--preview [branch]` or `--development` writes only that scope, and adds the scope to the key.",
+          "`--scope` never changes where a key applies. If a key already has other scopes, azine writes nothing and fails with `INVALID_ARGUMENTS` (`details.reason`: `key-has-scopes`). `details.keys` gives the scopes of each such key. A key that is on production's App but not in `azine.json` has the Production scope."
         ]
       },
       {
@@ -171,6 +176,16 @@ export const envCommands = {
           "- the branch has no Preview and no values of its own",
           "- the branch has the name of a key on stdin",
           "To set a key on every Preview, pipe it to `azine env set --preview` with no branch."
+        ]
+      },
+      {
+        "heading": "Another App's address",
+        "body": [
+          "`azine env set DOTNET_ACTIONS_URL --address-of api` makes the key hold the address of the Project's App `api`. In production, that is production's `api`. In each Preview, it is that Preview's own `api`.",
+          "azine writes the key to production's App and to every running Preview. `apps[].addresses` in `azine.json` records which App it is, and every deploy keeps the address right. This works without a terminal, and reads no stdin.",
+          "For an address with a path, add the path after the name: `--address-of api/v1`.",
+          "The other App must be a web App on Container Apps, not a Job or a Function App. A Function App cannot have such a key. azine also refuses a key that a framework puts in browser code, such as `NEXT_PUBLIC_API_URL`.",
+          "`azine env set KEY` with a value, or `azine env rm KEY`, ends the address, with the notice `address-ended`. `--prod` and `--preview` alone cannot change such a key. `--preview <branch>` gives one branch a value of its own, and `--development` sets the Development value."
         ]
       },
       {
@@ -186,22 +201,32 @@ export const envCommands = {
         "when": "Without a terminal and without `--scope`, keys with no scopes yet went to Production only. `keys` lists them."
       },
       {
+        "kind": "address-set",
+        "when": "With `--address-of`. `keys` now hold the address of `app`."
+      },
+      {
+        "kind": "address-ended",
+        "when": "Keys that held another App's address got a value, and no longer hold the address. `keys` gives each key and the App."
+      },
+      {
         "kind": "env-not-shell-name",
         "when": "azine wrote a key that is not a valid shell variable name. An app that starts through `sh` cannot read it."
       },
       {
         "kind": "build-env-next-deploy",
         "when": "Every time. A change to a key that your build reads takes effect at the next deploy."
-      }
+      },
+      ...localFileNotices,
     ],
     positionals: [{ name: "keys", description: "At a terminal, the keys to ask a value for", required: false, variadic: true }],
     flags: [
       ...envScopeFlags,
-      { name: "scope", value: "<scopes>", description: "Where keys with no scopes yet apply, the same for every such key: a comma list of `prod`, `preview` and `development`. A Job's keys take `prod` and `development` only. A key with scopes keeps them" },
+      { name: "address-of", value: "<app>", description: "Set the keys to the address of another App of the Project, which can have a path after it (`api/v1`). Each Preview gets its own App's address" },
+      { name: "scope", value: "<scopes>", description: "Where keys with no scopes yet apply, the same for every such key: a comma list of `prod`, `preview` and `development`. A Job's keys take `prod` and `development` only. azine refuses a key that has other scopes" },
       envAppFlag,
       ...loginFlags,
     ],
-    examples: ["printf 'API_KEY=%s\\n' \"$API_KEY\" | azine env set --json", "azine env set API_KEY", "azine env set API_URL --preview fix-login"],
+    examples: ["printf 'API_KEY=%s\\n' \"$API_KEY\" | azine env set --json", "azine env set API_KEY", "azine env set API_URL --preview fix-login", "azine env set DOTNET_ACTIONS_URL --address-of api --app web"],
     access: "writes",
     arm: "writes",
     errors: {
@@ -223,7 +248,8 @@ export const envCommands = {
           "`--env-file` names the files. `--keys` selects keys, and `--all` selects every difference. A push writes these differences:",
           "- keys that the files add",
           "- keys whose value changed",
-          "- with `--prune-env`, it deletes keys that azine wrote and the files no longer set"
+          "- with `--prune-env`, it deletes keys that azine wrote and the files no longer set",
+          "A push leaves out a key that holds another App's address (`azine env set KEY --address-of <app>`). If `--keys` names such a key, the push fails with `INVALID_ARGUMENTS` (`details.reason`: `key-is-address`)."
         ]
       },
       {
@@ -242,7 +268,10 @@ export const envCommands = {
           "- from `--scope`, the same for every such key",
           "- at a terminal, from the checklist of differences: a column per scope for each new key, all ticked. For keys that `--keys` or `--all` selects, a grid asks. Until the env holder exists, there are no columns, and azine says that the new keys went to Production only.",
           "- without a terminal, Production only, with the notice `env-scope-default`",
-          "A key with scopes keeps them. A Job's keys take `prod` and `development` only, because a Job runs in no Preview."
+          "A key with scopes keeps them. A Job's keys take `prod` and `development` only, because a Job runs in no Preview.",
+          "A push writes the keys that production has. In these cases azine writes nothing and fails with `INVALID_ARGUMENTS`, and `details.keys` gives each key's scopes:",
+          "- `--scope` differs from the scopes that a selected key has (`details.reason`: `key-has-scopes`)",
+          "- `--keys`, or `--all` with `--scope`, selects a key that does not apply to Production (`details.reason`: `not-on-production`). `azine env set` writes such a key."
         ]
       },
       {
@@ -268,7 +297,8 @@ export const envCommands = {
       {
         "kind": "build-env-next-deploy",
         "when": "Every time. A change to a key that your build reads takes effect at the next deploy."
-      }
+      },
+      ...localFileNotices,
     ],
     positionals: [],
     flags: [
@@ -346,6 +376,7 @@ export const envCommands = {
           "- `--prod` pulls the values that production's App runs with.",
           "- `--preview` pulls the values that every Preview gets.",
           "- `--preview <branch>` pulls what that branch's Preview gets: the values for every Preview, with the branch's own values over them.",
+          "A pull leaves out a key that holds another App's address, because the address works only in Azure. Your file keeps its own value.",
           "None of these needs git.",
           "Without the env holder, a Development or Preview pull fails with `NOT_DEPLOYED`. So does `--preview <branch>` for a branch with no Preview and no values of its own."
         ]
@@ -410,15 +441,21 @@ export const envCommands = {
           "- every running Preview, except the Previews of branches with their own value",
           "- `apps[].env` in `azine.json`",
           "`--prod`, `--preview` or `--development` deletes the key from that scope only, and takes that scope off the key.",
-          "`--preview <branch>` deletes the branch's own value. The branch's Preview then gets the value for every Preview again."
+          "`--preview <branch>` deletes the branch's own value. The branch's Preview then gets the value for every Preview again.",
+          "A key that holds another App's address is deleted everywhere, and `azine.json` no longer records the address (notice `address-ended`)."
         ]
       }
     ],
     notices: [
       {
+        "kind": "address-ended",
+        "when": "A deleted key held another App's address. `keys` gives each key and the App."
+      },
+      {
         "kind": "build-env-next-deploy",
         "when": "Every time. A change to a key that your build reads takes effect at the next deploy."
-      }
+      },
+      ...localFileNotices,
     ],
     positionals: [{ name: "keys", description: "The keys to delete", required: true, variadic: true }],
     flags: [...envScopeFlags, envAppFlag, ...loginFlags],

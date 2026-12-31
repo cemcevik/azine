@@ -261,10 +261,9 @@ function onThisMachine(url: string): boolean {
 
 /**
  * Why a real publish of `version` to `registry` is refused, or null. Below
- * 0.1.0, the public launch (the train's own versions are 0.0.N), and for
- * any prerelease (a prerelease is never public), nothing reaches a
- * registry but one on this machine: npm versions can't be reused, and the
- * names go public at the launch.
+ * 0.1.0, the first public version, and for any prerelease (a prerelease is
+ * never public), nothing reaches a registry but one on this machine: npm
+ * versions can't be reused.
  */
 export function publishRefusal(version: string, registry: NpmRegistry | undefined): string | null {
   if (isPublicVersion(version)) return null;

@@ -4,7 +4,7 @@
 import { AzineError, defaultTarget, groupDeleteTime, targetNamed } from "@azine/engine";
 
 import { previewLoginFlags } from "./ci.ts";
-import { ciRoleOutdatedHint, formatErrors, loginErrors, loginFlags, ownershipErrors, writeFormatErrors } from "./shared.ts";
+import { ciRoleOutdatedHint, formatErrors, localFileNotices, loginErrors, loginFlags, ownershipErrors, writeFormatErrors } from "./shared.ts";
 
 import type { ErrorDetails } from "@azine/engine";
 
@@ -51,7 +51,7 @@ export function deployConfirmHint(confirm: DeployConfirmCase): string {
 }
 
 /** What a deploy's CONFIRM_REQUIRED says of its Plan: the Apps gone from Azure it makes again on production, and those worded (goneFromAzure); its changes worded (`creates 1, updates 0, deletes 0`). */
-export type DeployConfirmPlan = { gone: string[]; goneWorded: string; changes: string };
+export type DeployConfirmPlan = { gone: string[]; goneWorded: string; changes: string; /** What the message starts with on a copy's first deploy: the alert a person sees at a terminal. */ alert?: string };
 
 /**
  * A deploy's CONFIRM_REQUIRED off a terminal, each case's message and details beside its hint. Production goes ahead only with --confirm-prod, whatever the
@@ -60,8 +60,9 @@ export type DeployConfirmPlan = { gone: string[]; goneWorded: string; changes: s
  */
 export function deployConfirmError(confirm: DeployConfirmCase, plan: DeployConfirmPlan, details: ErrorDetails): AzineError {
   const hint = deployConfirmHint(confirm);
+  const said = (message: string) => (plan.alert === undefined ? message : `${plan.alert} ${message}`);
 
-  if (confirm.missing === "yes") return new AzineError("CONFIRM_REQUIRED", `The Plan ${plan.changes}; azine deploy goes ahead only with --yes`, { hint, details });
+  if (confirm.missing === "yes") return new AzineError("CONFIRM_REQUIRED", said(`The Plan ${plan.changes}; azine deploy goes ahead only with --yes`), { hint, details });
 
   if (confirm.reason === "recreate") {
     return new AzineError("CONFIRM_REQUIRED", `${plan.goneWorded}; without a terminal azine deploy makes ${plan.gone.length === 1 ? "it" : "them"} again on production only with --confirm-prod`, {
@@ -70,7 +71,7 @@ export function deployConfirmError(confirm: DeployConfirmCase, plan: DeployConfi
     });
   }
 
-  return new AzineError("CONFIRM_REQUIRED", "This deploy goes to production; without a terminal azine deploy goes ahead only with --confirm-prod", {
+  return new AzineError("CONFIRM_REQUIRED", said("This deploy goes to production; without a terminal azine deploy goes ahead only with --confirm-prod"), {
     hint,
     details: { reason: confirm.reason, ...details },
   });
@@ -99,6 +100,7 @@ function nextStep(confirm: DeployConfirmCase): string {
  */
 const deployConfirmSummary =
   `${showPlan}, then run azine deploy again after they confirm. Keep the flags you gave. ` +
+  "If details.copy is true, show your user the message first: the deploy sets up a new copy in their Azure, and does not change the original. " +
   "Add --yes if there is no details.reason. " +
   "Add --confirm-prod if details.reason is production. " +
   "Add --confirm-prod if details.reason is recreate, and first show your user details.apps, the Apps gone from Azure that azine makes again on production. " +
@@ -128,7 +130,7 @@ export const deployCommands = {
         "heading": "Previews",
         "body": [
           "Each Container App gets its own Preview App, named `<app>-<branch-slug>-<hash4>`. It runs in production's Environment, pulls from production's registry, and scales to zero when nobody uses it.",
-          "Previews live in the Preview group, `<group>-preview`, which azine records in `stages.preview` in `azine.json`. If someone else made that group, azine uses it as it is and never deletes it. Otherwise the first Preview deploy creates it, together with the Preview identity and its AcrPull role. If the group does not exist and your login cannot create resource groups, the deploy fails with `PREVIEW_GROUP_MISSING`.",
+          "Previews live in the Preview group, `rg-<project>-preview` (`<group>-preview` if `azine.json` has `namingScheme: 1`), which azine records in `stages.preview` in `azine.json`. If someone else made that group, azine uses it as it is and never deletes it. Otherwise the first Preview deploy creates it, together with the Preview identity and its AcrPull role. If the group does not exist and your login cannot create resource groups, the deploy fails with `PREVIEW_GROUP_MISSING`.",
           "To use another name for the group, pass `--preview-group`. The first deploy with this flag saves the name in `stages.preview`. A Preview deploy then creates or finds the group, and so does a production deploy that has keys for Preview or Development. Any other production deploy only saves the name for the first Preview deploy to use.",
           "Once `azine.json` records a group, you cannot change its name: a different name fails with `INVALID_ARGUMENTS`. The same happens if you give the name of production's group.",
           "Previews have no Jobs. A Preview deploy skips any Job it would otherwise deploy. If you name a Job with `--app`, the deploy fails with `INVALID_ARGUMENTS`.",
@@ -145,8 +147,35 @@ export const deployCommands = {
           "- every App, with `--all`",
           "At the root of a Project with more than one App, azine asks at a terminal which Apps to deploy, with all of them selected. Without a terminal, it stops with `APP_REQUIRED` before it changes anything.",
           "If a folder looks like an App but `azine.json` does not list it, azine asks about it at a terminal. Without a terminal, azine prints its path. `--all` never adds such a folder. To add it, run `azine deploy <folder>`, or pass its folder name to `--app`.",
-          "In a JS workspace, a package with no start script, no Dockerfile, no `host.json` and no framework is a library, not an App. The first deploy skips libraries. If you name a library, the deploy fails with `INVALID_ARGUMENTS`.",
+          "A library is not an App. The first deploy skips libraries. If you name a library, the deploy fails with `INVALID_ARGUMENTS`. A folder with no Dockerfile and no `host.json` is a library if it is one of these:",
+          "- a package of a JS workspace with no start script and no framework",
+          "- a JS package with no start script whose framework is only in `peerDependencies` or `devDependencies`, with none of the framework's config files or folders",
+          "- a .NET project that builds a library",
           "If one App fails to build or update, the Apps already deployed stay deployed, and azine exits with a non-zero code. The error's `details.apps` says what happened to each App: `deployed`, `failed` or `skipped`."
+        ]
+      },
+      {
+        "heading": "Names",
+        "body": [
+          "The first deploy names the Project and, if it has one App, the App. azine names the resources it creates after them: `rg-<project>`, `cae-<project>` and `cr<project>` for the resource group, the Environment and the registry. At a terminal, azine asks for these names and fills in its own proposal. Without a terminal, use `--project-name` and `--name`.",
+          "If a name is taken, azine adds a short hash to it. A name that you type instead applies to that resource only.",
+          "With more than one App, each App keeps the name that azine detected."
+        ]
+      },
+      {
+        "heading": "A copy of someone else's Project",
+        "body": [
+          "A Template is a Project whose `azine.json` says what to deploy but not where. If you clone one and `azine.local.json` is not in the folder, `azine deploy` sets up a new copy in your Azure. It never touches the original. azine says so before it asks anything.",
+          "The copy gets every App and Job in `azine.json`, with the access, scaling, commands and schedule written there. azine does not ask what `azine.json` answers. A flag still wins over it.",
+          "An App that only chosen people may visit starts with you as its only visitor. `azine access add` adds others.",
+          "`azine.json` names the env keys of each App, never their values. azine asks for every value that production needs and your env files do not give, in one list for all Apps, before the Plan. What you type stays hidden. Press Enter on an empty row to skip a key.",
+          "The list offers a value from an env file of the App, or the value you gave another App for the same key. azine never takes one until you press Enter on it.",
+          "Without a terminal, the deploy stops with `CHOICE_REQUIRED` and lists the keys by App. Give the values in an env file, or skip a key with `--skip-env <app>:<KEY>`. Never put a value in a flag.",
+          "At its end, the deploy names each key without a value, with the command that sets it.",
+          "`azine.json` never names a VNet, DNS zones or a private registry that someone else made for the original, so the copy gets azine's own instead. If your copy's network can differ from the original's, the Plan says so.",
+          "The deploy writes `azine.local.json`, which says where your copy is, and adds it to `.gitignore`. Keep a second copy of the file somewhere safe.",
+          "If this folder deployed the original before and its `azine.local.json` is gone, azine offers to restore the file first. Without a terminal, the deploy fails with `LOCAL_FILE_MISSING`. Run `azine template --restore` to bring the file back, or add `--new-copy` to set up a new copy. In a git worktree without the file, azine uses the file of the main checkout. A new copy that you set up from a git worktree belongs to that worktree alone: its `azine.local.json` stays there, and the main checkout and the other worktrees do not deploy it. If that file is then gone, azine offers to restore it, or fails with `LOCAL_FILE_MISSING` without a terminal. It never deploys the main checkout's Project instead, unless you choose that one.",
+          "In CI, a Template without its `azine.local.json` fails with `LOCAL_FILE_MISSING` before azine changes anything, whatever flags you give."
         ]
       },
       {
@@ -185,9 +214,9 @@ export const deployCommands = {
         "body": [
           "For an App with sign-in, azine adds the App's callback to its app registration, with your login's own rights.",
           "Graph may refuse your login, for example a CI identity or a platform team's service principal. Even a registration's owner cannot always read it. The deploy then continues. azine takes the client ID from `azine.json` (`madeAppRegistration`, else `appRegistration`) and writes the Easy Auth config. A production deploy that creates or reads azine's own registration saves it as `madeAppRegistration`.",
-          "The deploy that first sets up sign-in prints the line the registration's owner must add: the wildcard `https://*.<Environment's default domain>/.auth/login/aad/callback`. It covers production and every Preview on that Environment. A Function App needs its own callback instead. If the registration already has the wildcard, azine treats that as the App's callback.",
+          "The deploy that first sets up sign-in prints the line the registration's owner must add: the App's own callback. Only where Previews sign in through the wildcard `https://*.<Environment's default domain>/.auth/login/aad/callback` on that same registration, the line is the wildcard. If the registration already has the wildcard, azine treats that as the App's callback.",
           "`ci.signIn` in `azine.json` sets how Previews sign in, and `azine ci init` asks for it:",
-          "- `wildcard` (default): the registration's owner adds the wildcard line once. It covers production and every Preview on the Environment, but it also makes every App on that Environment a valid redirect for the registration.",
+          "- `wildcard` (default): the registration that Previews sign in with gets the wildcard line once. It covers every Preview on the Environment, but it also makes every App on that Environment a valid redirect for the registration.",
           "- `production`: Preview deploys leave the registration alone and print nothing about it.",
           "- `per-preview`: azine adds each Preview's callback, and `azine preview rm` removes it. If Graph refuses your login, the notice gives that callback.",
           "With `production` and `per-preview`, production's notice gives production's own callback."
@@ -216,20 +245,52 @@ export const deployCommands = {
         "when": "azine turned off the timer functions of a Function App's Preview. `functions` lists them, and is empty if the App has none."
       },
       {
+        "kind": "tag-replaced",
+        "when": "`--tag` also replaced the saved value of the Stage that this deploy is not for. `stage` had `from` and now gets `to`. To keep a value for each Stage, use `--tag` with `--preview-tag`."
+      },
+      {
+        "kind": "tags-not-set",
+        "when": "Resources of the project lack a tag from `azine.json`, or have another value, and this login may not change their tags. The deploy goes on. `resources` lists each with the tags it should have."
+      },
+      {
         "kind": "preview-group-saved",
         "when": "A production deploy saved the `--preview-group` name. The first Preview deploy creates the group."
       },
       {
         "kind": "preview-keys-missing",
-        "when": "A Preview deploy found keys that production has and the Previews do not. azine never copies production's values."
+        "when": "A Preview deploy found keys that production has and the Previews do not. A deploy never copies production's values."
       },
       {
         "kind": "app-not-listed",
         "when": "A folder looks like an App, `azine.json` does not list it, and the deploy did not ask about it. `path` gives the folder."
       },
       {
+        "kind": "new-copy",
+        "when": "The first deploy of a Template in this folder, without a terminal: in a clone, or where `azine template` wrote `azine.json` before any deploy. azine sets up a new Project in your Azure. If the original is deployed, it stays as it is."
+      },
+      {
+        "kind": "azine-version",
+        "when": "`azine.json` names a different version of azine, the one that made the file. `azineVersion` gives that version and `running` gives yours. azine deploys with yours, and does not change the file. If a build fails, the hint gives the command for the other one."
+      },
+      {
+        "kind": "copy-network",
+        "when": "The network of your copy differs from the one `azine.json` asks for, or can differ from the author's."
+      },
+      {
+        "kind": "local-file-keep",
+        "when": "The first deploy of a Template wrote `azine.local.json`. `file` names it. Keep it somewhere safe, because git ignores it. The message says if it is in a git worktree alone."
+      },
+      {
+        "kind": "repository-public",
+        "when": "A first deploy without a terminal, or with `--yes`, from a `repository` that GitHub shows to everyone. After a push, anyone can read the Azure details in `azine.json`. `command` keeps them out. Run it before the deploy, or before you commit."
+      },
+      {
+        "kind": "visibility-unknown",
+        "when": "On a first deploy, GitHub did not say whether `repository` is public. If it is, `command` keeps the Azure details out of it."
+      },
+      {
         "kind": "library-skipped",
-        "when": "The first deploy skipped a JS workspace package because it is a library. `path` gives the package."
+        "when": "The first deploy skipped a folder because it is a library. `path` gives the folder."
       },
       {
         "kind": "apps-unchanged",
@@ -252,8 +313,24 @@ export const deployCommands = {
         "when": "This machine's build setting is `local`, but azine builds Function Apps in Azure."
       },
       {
+        "kind": "address-changed-in-azure",
+        "when": "The value of a key that holds another App's address was changed in Azure. The deploy leaves it. The message gives the command that sets the address again."
+      },
+      {
+        "kind": "address-not-deployed",
+        "when": "A key holds the address of an App (`target`) that is not in this Preview, or not in production, yet. The message gives the command that deploys it."
+      },
+      {
+        "kind": "env-local-address",
+        "when": "A first deploy without a terminal, or with `--yes`, uploaded a key whose value is a URL on your computer, such as `http://localhost:5000`. `targets` lists the Apps that it can be. Ask your user, then run the command in the message."
+      },
+      {
         "kind": "env-missing",
-        "when": "Your env files have keys that Azure does not. `keys` gives each key with the first file that has it."
+        "when": "Your env files have keys that Azure does not. `keys` gives each key with the first file that has it. In a deploy of several Apps, `app` is the App that lacks them, with a notice for each. A key that `env-no-value` names is not here too."
+      },
+      {
+        "kind": "env-no-value",
+        "when": "The `azine.json` of a Template names env keys that have no value for an App (`app`) of this deploy: in production, or in Previews if this deploy is a Preview. A deploy asks for values only when it creates the App in production, so it gives this notice for keys that you skipped, for an App that is in Azure already, in a Preview and in CI. `keys` lists them, and `command` sets them. azine does not count a key that your login may not read."
       },
       {
         "kind": "env-not-shell-name",
@@ -288,6 +365,10 @@ export const deployCommands = {
         "when": "azine could not delete an imported image from the staging registry. The deploy continued."
       },
       {
+        "kind": "sign-in-keys-refused",
+        "when": "Azure refused the setting that keeps people signed in to an ASP.NET Core App across deploys. The deploy continued without it, so people may have to sign in again after each deploy. Field: `app`."
+      },
+      {
         "kind": "image-tag-moved",
         "when": "Right after a production deploy pushed its image, the tag held another image. The deploy runs the image it pushed. Fields: `app`, `tag`, `registry`, `pushed`, `holds`."
       },
@@ -296,8 +377,24 @@ export const deployCommands = {
         "when": "The registration's owner must add a line. Fields: `registration`, `line`, `uris`, `command`, `apps`, `stage`."
       },
       {
+        "kind": "sign-in-approval-needed",
+        "when": "People cannot approve the sign-in to an App themselves, and its app registration does not have the approval of an administrator. Until it has, the people added to the App (`access` is `people`) or everyone in the tenant (`access` is `tenant`, in a tenant that lets nobody approve apps for themselves) cannot sign in. An administrator opens `link` (null if no address is on the registration yet) or runs `command`. Fields: `registration`, `link`, `command`, `access`, `apps`, `stage`."
+      },
+      {
+        "kind": "preview-people",
+        "when": "The deploy made the list of people who can open the Previews of an App that it added after CI was set up. The list has only you or nobody on it, or it is production's list and you are not on it. `command` adds a person. One for each App. Fields: `app`, `command`."
+      },
+      {
+        "kind": "sign-in-grant-refused",
+        "when": "The deploy made a registration for the Previews, and could not give their CI identity the right to add each Preview's redirect URI on it. Previews sign in there through the wildcard line."
+      },
+      {
+        "kind": "ci-update-needed",
+        "when": "The deploy made a registration for the Previews and also a new Environment. Run `command` after the deploy, so that the Previews can sign in."
+      },
+      {
         "kind": "ci-offer",
-        "when": "A first deploy without a terminal, from a folder whose git remote is on github.com. `command` sets up CI."
+        "when": "A first deploy without a terminal, from a folder whose git remote is on github.com. `command` sets up CI. azine leaves the notice out if it knows that your GitHub login cannot push to that repository."
       },
       {
         "kind": "pr-comment-failed",
@@ -310,7 +407,12 @@ export const deployCommands = {
       {
         "kind": "drift-ci",
         "when": "A CI deploy kept values that changed only in Azure, or replaced Azure's values with those in `azine.json`."
-      }
+      },
+      {
+        "kind": "local-file-completed",
+        "when": "`azine.json` of a Template listed Apps that your `azine.local.json` did not have, for example because a teammate deployed them. azine found them in Azure by their tags and added them to the file. `apps` lists them."
+      },
+      ...localFileNotices,
     ],
     positionals: [{ name: "folder", description: "The folder of the App to deploy, relative to here. If `azine.json` has no App for that folder, azine adds a new App", required: false }],
     flags: [
@@ -320,12 +422,19 @@ export const deployCommands = {
       { name: "environment", value: "<name>", description: "The Container Apps Environment to use. azine creates it if it does not exist" },
       { name: "region", value: "<region>", description: "The region for new resources" },
       { name: "registry", value: "<name>", description: "The container registry to use. azine creates it if it does not exist. For a registry in another subscription, give its resource ID" },
-      { name: "app", value: "<name>", multiple: true, description: "The App to deploy, by its name in `azine.json`. Repeat for more Apps. On an App's first deploy, the name to give it (default: the name in `package.json`, else the folder's name)" },
+      { name: "app", value: "<name>", multiple: true, description: "The App to deploy, by its name in `azine.json`. Repeat for more Apps. On an App's first deploy, the name to give it, as `--name` does (default: the name in `package.json`, else the folder's name)" },
       { name: "all", description: "Deploy every App in `azine.json`. Never adds a folder that `azine.json` does not list" },
       { name: "project-id", value: "<id>", description: "The `details.projectId` from `CONFIRM_REQUIRED`. Pass it with `--yes` on another machine or in a new sandbox" },
-      { name: "env-file", value: "<path>", multiple: true, description: "On a first deploy, upload only this env file. Repeat for more files. A later file wins. Refused on later deploys, where `azine env push` changes the env" },
+      { name: "new-copy", description: "Set up a new copy of a Template in your own Azure, although azine can restore the lost `azine.local.json` of the Project that this folder deployed. Without a terminal, the deploy otherwise stops with `LOCAL_FILE_MISSING`. azine refuses the flag in a folder that already deploys a Project" },
+      { name: "env-file", value: "<path>", multiple: true, description: "On a first deploy, upload only this env file. Repeat for more files. A later file wins. If several Apps have the file's folder, name each App that gets it with `--app`. Refused on later deploys, where `azine env push` changes the env" },
       { name: "no-env", description: "On a first deploy, upload no env files. Later deploys never change the env" },
-      { name: "scope", value: "<scopes>", description: "Where a first deploy's env keys apply, the same for every key: a comma list of `prod`, `preview` and `development`. `preview` and `development` keys go on the env holder in the Preview group. A Job's keys get `prod` and `development` only. Without this flag, azine asks per key at a terminal, with every scope selected. Without a terminal, the keys go to Production only" },
+      {
+        name: "skip-env",
+        value: "<app>:<KEY>",
+        multiple: true,
+        description: "Deploy without a value for a key that a Template's `azine.json` names. Repeat for more keys. azine does not upload the key, even if an env file has it. Set it later with `azine env set`. A value never goes in this flag. Previews refuse it",
+      },
+      { name: "scope", value: "<scopes>", description: "Where a first deploy's env keys apply, the same for every key: a comma list of `prod`, `preview` and `development`. `preview` and `development` keys go on the env holder in the Preview group. A Job's keys get `prod` and `development` only. Without this flag, azine asks per key at a terminal, with every scope selected. Without a terminal, the keys go to Production only. A later deploy and a Preview refuse this flag" },
       { name: "start-command", value: "<command>", description: "The command that starts the App, instead of the one Railpack picks. Saved in `azine.json` for later deploys (`\"\"` clears it). Not for an App built from its Dockerfile" },
       { name: "build-command", value: "<command>", description: "The command that builds the App, instead of the one Railpack picks. Saved in `azine.json` for later deploys (`\"\"` clears it). Not for an App built from its Dockerfile" },
       { name: "redetect", description: "Detect the App again and replace the saved framework in `azine.json`. Also clears the saved start and build commands (`route.saved` is `false`)" },
@@ -334,7 +443,8 @@ export const deployCommands = {
         value: "container-apps|functions",
         description: "Where the App runs, `container-apps` or `functions`, instead of the Target azine recommends. Saved in `azine.json`. If the App already runs on the other Target, azine creates a new App next to it, named by `--name`",
       },
-      { name: "name", value: "<new>", description: "With `--target`, the name of the new App on the other Target (default: the App's name plus `-ca` or `-fn`)" },
+      { name: "project-name", value: "<name>", description: "On a first deploy, the Project's name, which azine names the new resources after (default: the App's name, or the folder's name for several Apps). Saved in `azine.json`. You cannot change it later" },
+      { name: "name", value: "<new>", description: "On a first deploy of one App, the App's name (default: the Project's name). With `--target` on a later deploy, the name of the new App on the other Target (default: the App's name plus `-ca` or `-fn`)" },
       { name: "rebuild", description: "Build the image even if the registry already has one for this code and env. Use it when the build pulls data from the network, or to pick up a newer base image" },
       {
         name: "preview",
@@ -360,13 +470,13 @@ export const deployCommands = {
       {
         name: "preview-group",
         value: "<name>",
-        description: "The Preview group's name, instead of `<group>-preview`. See Previews",
+        description: "The Preview group's name, instead of `rg-<project>-preview` (`<group>-preview` if `azine.json` has `namingScheme: 1`). See Previews",
       },
       {
         name: "access",
-        value: "public|tenant|people",
+        value: "public|tenant|people|internal",
         description:
-          "Who can open the Apps in this deploy (`--app`, or every App with `--all`). `public`: anyone with the URL. `tenant`: anyone in your Entra tenant, after sign-in (Easy Auth in front of the App, with an app registration azine creates). `people`: only the people and groups added with `azine access add` (the App gets its own registration, and whoever deploys is first on the list). azine saves it in `azine.json`, and a later `--access` changes it. Without this flag, the first deploy asks at a terminal. An agent's deploy adds no sign-in",
+          "Who can open the Apps in this deploy (`--app`, or every App with `--all`). `public`: anyone with the URL. `tenant`: anyone in your Entra tenant, after sign-in (Easy Auth in front of the App, with an app registration azine creates). `people`: only the people and groups added with `azine access add` (the App gets its own registration, and whoever deploys is first on the list). `internal`: only the Project's other Apps on Container Apps, which call it at `http://<app>` (it has no public address, and azine sends it no request after the deploy). An App on Azure Functions can't be `internal`. azine saves it in `azine.json`, and a later `--access` changes it. Without this flag, the first deploy asks at a terminal. An agent's deploy adds no sign-in",
       },
       {
         name: "app-registration",
@@ -375,6 +485,18 @@ export const deployCommands = {
           "An Entra app registration that your platform team made, by its client ID. The Apps in this deploy use it for sign-in. azine saves it in `azine.json`: on the Project for Apps set to `tenant`, or on the App for a single App set to `people`. Before it changes anything, azine checks that your login owns the registration and its enterprise app (`APP_REGISTRATION_NOT_OWNER`). It then adds the redirect URIs it needs and turns on ID tokens. azine never deletes the registration",
       },
       ...previewLoginFlags,
+      {
+        name: "tag",
+        value: "<name>=<value>",
+        multiple: true,
+        description: "A tag for everything azine creates for the Project, for example `--tag costcenter=4711`. Give one for each tag that your organisation requires, or add a tag of your own. The value is for production and Previews. azine saves them in `azine.json`, so later deploys do not need the flag. A new value replaces the saved one and goes on what azine creates from then on. You cannot set `azine`, `azine-project` or `azine-branch`, which azine sets itself",
+      },
+      {
+        name: "preview-tag",
+        value: "<name>=<value>",
+        multiple: true,
+        description: "A tag's value for Previews, if it is not the same as in production. For example, `--tag environment=prod --preview-tag environment=dev`. azine saves it in `azine.json` beside production's value, and puts it on each Preview and on the Preview group",
+      },
       { name: "local", description: "Build the image with Docker on this machine, for this deploy only" },
       { name: "remote", description: "Build the image in Azure with ACR Tasks, for this deploy only. Your login needs Container Registry Tasks Contributor on the registry (Owner on its group includes it). Azure for Students subscriptions cannot run ACR Tasks" },
       { name: "network", value: "vnet|default", description: "On a first deploy, put the new Environment in a VNet that azine creates (`vnet`) or on Azure's default network (`default`, the default)" },
@@ -419,9 +541,11 @@ export const deployCommands = {
         "azine cannot renew this login. Run azine deploy again with --account set to another login (the id of one of details.canSee, if it lists any). Or run it again with --service-principal and the credentials of another service principal",
       SUBSCRIPTION_NOT_ACCESSIBLE: "run azine deploy again without login flags, with --account set to the id of one of details.canSee. Azure can take a few minutes to show a role that someone gave recently",
       CHOICE_REQUIRED:
-        "ask your user for each choice in details.missing. Tell them what azine chose on its own: the App names in details.apps and the subscription in details.subscription. --app <name> renames the one App of a first deploy, and --subscription picks another subscription. Then run azine deploy again with their flags",
+        "ask your user for each choice in details.missing. Tell them what azine chose on its own: the name of the Project in details.project, the App names in details.apps and the subscription in details.subscription. --project-name <name> renames a new Project, --name <name> renames the one App of a first deploy, and --subscription picks another subscription. suggested is the name azine proposes for a new resource. An entry with choice tag is a tag the organisation requires: allowed lists its values if the rule limits them. An entry with choice env-value is an env key without a value: put the value in an env file in the App's folder and pass --env-file, or pass --skip-env <app>:<KEY>, never the value itself. Then run azine deploy again with their flags",
       CONFIRM_REQUIRED: deployConfirmSummary,
       DOCKER_REQUIRED: "install or start Docker, then run azine deploy again",
+      LOCAL_FILE_OUTDATED:
+        "ask a teammate for the newest `azine.local.json`, put it beside `azine.json`, then run azine deploy again. In CI, run azine ci update on a computer that has the newest file, then run the workflow again. details.apps lists each App azine could not find for certain, with the reason. azine changed nothing. Do not add azine tags to a resource yourself",
       DETECT_NONE: "add a Dockerfile to this folder, then run azine deploy again",
       RAILPACK_DOWNLOAD_FAILED:
         "if details.reason is network, let this machine reach details.url (github.com and its downloads), then run azine deploy again. If it is checksum, the file at details.url changed or something altered it on the way. Tell your user that azine kept nothing. If it is platform, deploy from Linux or macOS on x64 or arm64, or add a Dockerfile to this folder",
@@ -444,6 +568,10 @@ export const deployCommands = {
       WORKSPACE_VERSION_MISSING: 'ask your user to add a "version" to the package.json in details.path, then run azine deploy again. Yarn 1 ignores a workspace package without one',
       PROVIDER_NOT_REGISTERED: "ask someone with rights on the subscription to register details.providers with the az provider register command in the message. Then run azine deploy again",
       REGION_NOT_ALLOWED: "run azine deploy again with --region set to a region that the policy of your subscription allows",
+      TAG_REQUIRED:
+        "ask your user for a value for each tag in details.tags. allowed lists the values if the rule limits them, and value is the one that Azure refused. Then run azine deploy again with the flag of each tag. The deploy keeps what it made and continues from there",
+      POLICY_DENIED:
+        "show your user details.policies (or the message, if it is empty). Ask the owner of the policy for an exemption for details.resource, then run azine deploy again. Or deploy to a different subscription or resource group. A tag does not solve this",
       RESOURCE_GROUP_NOT_FOUND:
         "create the resource group again yourself, or name another one in azine.json's stages.production.resourceGroup. Remove \"resourceGroup\" from stages.production.existing if azine must create the group. Then run azine deploy again",
       RESOURCE_GROUP_DELETING:

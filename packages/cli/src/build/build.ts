@@ -1,8 +1,8 @@
 // The build module: what every build location shares (the source and env
 // hashes, the image's tag, the registry it goes to, the digest after the
 // push, the `build.*` and `image.*` log events) around the builder of the
-// location the deploy chose: `local` (local.ts) or `remote`, an ACR Tasks
-// run (remote.ts); later CI's and the dashboard's plug in here.
+// location the deploy chose: `local` (local.ts) or `remote`, an ACR Tasks run
+// (remote.ts).
 import { AzineError, envHash, imageKey, imageRepository, pause, rebuildTag } from "@azine/engine";
 
 import { buildLocally } from "./local.ts";
@@ -49,8 +49,8 @@ export type ImageBuild = {
   recipe: ImageRecipe;
   /** How the Route builds the App, which the image's key holds beside its source tree. */
   how: BuildMethod;
-  /** The Project's azine.json, left out of the source tree's hash: the image never reads it. */
-  link: string;
+  /** The Project's own files (azine.json), left out of the source tree's hash: the image never reads them. */
+  leftOut: readonly string[];
   /** Where the image is built, with what that location builds on: the Docker found for `local`. */
   at: { location: "local"; docker: Docker } | { location: "remote" };
   cloud: CloudProfile;
@@ -270,7 +270,7 @@ export function imageStep(build: ImageBuild, onImage: (image: BuiltImage) => voi
   return async (registry, stop) => {
     // The deploy's own stop, or the engine's once the deploy failed elsewhere.
     const stoppable = { ...build, signal: AbortSignal.any([build.signal, stop]) };
-    const sourceHash = await imageSourceHash(build.folder, build.how, build.link, build.env);
+    const sourceHash = await imageSourceHash(build.folder, build.how, build.leftOut, build.env);
     const env = await envHash(build.buildEnv);
     const key = imageKey(sourceHash, env);
     const tag = build.rebuild === null ? key : rebuildTag(key, build.rebuild.deployId);

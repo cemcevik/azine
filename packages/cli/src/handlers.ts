@@ -1,12 +1,14 @@
 // Each command's handler, by its name in the command table (commands.ts):
 // a command registers here, and cli.ts runs whichever a line names.
 
+import { template } from "./template.tsx";
 import { accessAdd, accessList, accessRm, accessView } from "./access.tsx";
 import { appAdd } from "./app-add.tsx";
 import { appSet, appView } from "./app-set.ts";
 import { cancel } from "./cancel.ts";
 import { choices } from "./choices.ts";
 import { ci, ciInit, ciUpdate } from "./ci-init.ts";
+import { defaults, defaultsImport, defaultsReset, defaultsSet } from "./defaults.tsx";
 import { deploy } from "./deploy.ts";
 import { destroy } from "./destroy.ts";
 import { envEdit, envList, envPull, envPush, envRm, envSet, envView } from "./env.tsx";
@@ -54,6 +56,10 @@ export const handlers: Record<CommandName, Handler> = {
   "app set": appSet,
   settings,
   "settings build": settingsBuild,
+  defaults,
+  "defaults set": defaultsSet,
+  "defaults reset": defaultsReset,
+  "defaults import": defaultsImport,
   preview,
   "preview ls": previewLs,
   "preview rm": previewRm,
@@ -61,6 +67,7 @@ export const handlers: Record<CommandName, Handler> = {
   ci,
   "ci init": ciInit,
   "ci update": ciUpdate,
+  template,
   telemetry,
   "telemetry status": telemetryStatus,
   "telemetry off": telemetryOff,

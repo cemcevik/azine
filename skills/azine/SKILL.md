@@ -2,18 +2,18 @@
 name: azine
 description: Deploy an app to Azure with the azine CLI, and run it there afterwards (Previews, env, status, destroy). Use when asked to deploy, ship or host an app on Azure, or when a folder holds an azine.json.
 metadata:
-  azine-version: "0.1.3"
+  azine-version: "0.1.4"
 ---
 
 # azine
 
-azine deploys the code in a folder to Azure Container Apps. You run the commands; the person decides what costs money or carries a name, and says yes to what changes in Azure. This skill was written for azine 0.1.3.
+azine deploys the code in a folder to Azure Container Apps or Azure Functions. You run the commands; the person decides what costs money or carries a name, and says yes to what changes in Azure. This skill was written for azine 0.1.4.
 
 ## 1. Check the version
 
 Run `azine --version --json`. When the shell answers that `azine` isn't found, azine isn't installed: from then on run every azine command through npx, the same words after it (`npx azine --version --json`), and tell the person once that `npm i -g azine` installs it for good.
 
-When its `version` is newer than 0.1.3, install the skill that matches it, then read this skill again from the top:
+When its `version` is newer than 0.1.4, install the skill that matches it, then read this skill again from the top:
 
 ```sh
 azine skill install --json
@@ -52,28 +52,48 @@ azine works out what the app is and how to build it, so the folder needs no Dock
 
 On success, give the person the App's URL from the result. The deploy wrote `azine.json` (the Project: its Apps and where they run); it belongs in the repository, so offer to commit it. A later deploy reads its choices from there, and needs only the Plan's yes.
 
+A Template is a Project whose repository doesn't say where it is deployed: its `azine.json` has `"template": true`, and `azine.local.json`, which git ignores, says where. In a clone without that file, a deploy sets up a new copy in the person's own Azure, and the error's `details` have `copy: true`. Before you answer its choices, ask the person which they want:
+
+- a copy of their own: go on as with any first deploy. `azine.json` already names the Apps and their settings.
+- the original: stop, and ask them to get `azine.local.json` from a teammate and put it beside `azine.json`.
+
+After a deploy of a Template, commit what changed in `azine.json`, and never `azine.local.json`: tell the person to keep that file somewhere safe. `LOCAL_FILE_MISSING` with `details.restorable: true` means the file is gone and azine kept a copy: `azine template --restore --json` brings it back. When `details.projects` lists more than one, or there is a `details.mainCheckout`, ask the person which Project they want here, and add `--project-id <projectId>`. `--new-copy` makes a second site, so use it only when the person asks for one.
+
+When a command says that `azine.local.json` changed, tell the person to send the new file to their team, after `azine ci update` if GitHub Actions deploys the Project. `GITHUB_SECRETS_IN_USE` and `LOCAL_FILE_OUTDATED` from `ci init`, `ci update` or `template` mean that the secrets there may be another Project's, or newer than this file: follow the `hint`, and pass `--replace-secrets` only after the person confirms what the `hint` asks.
+
 ## 4. `CHOICE_REQUIRED`
 
 `details.missing` lists each choice the deploy still needs:
 
 - `flag`: the flag that answers it.
 - `options`: what already exists that the deploy can use, at most 20. `total` counts them all; when it is larger, search the whole list with `azine choices <kind> --json --search <text>`. `options` is empty when nothing exists yet, and while a choice in `dependsOn` is still open.
-- `newNeedsName: true`: a name that doesn't exist yet makes a new one. Propose a name that fits `nameRules` (its `description` says them in words).
-- the `env` choice, with `flags` instead: `details.env.files` lists the app's env files and their keys. Answer with `--env-file <path>` for each file to upload (a later one wins), or `--no-env`. The keys go to production only; `--scope` adds Previews and local development (`references/env.md`).
+- `newNeedsName: true`: a name that doesn't exist yet makes a new one. Propose `suggested`, azine's own name for it; it already has a hash when the plain name is taken. Another name must fit `nameRules` (its `description` says them in words).
+- `choice: "tag"`: a tag that the person's organisation requires with an Azure Policy. `name` is the tag and `allowed` its values when the policy limits them. Ask the person for the value, then pass `--tag <name>=<value>`. When Previews need another value than production, add `--preview-tag <name>=<value>`; when `flag` is `--preview-tag`, only Previews lack one. Tags can come in a second round, after the subscription and the resource group are settled.
+- `choice: "preview-people"`: section 10.
+- the `env` choice, with `flags` instead: `details.env.files` lists the app's env files and their keys. Answer with `--env-file <path>` for each file to upload (a later one wins), or `--no-env`. Where several Apps have the file's folder, name each App that gets it with `--app`. The keys go to production only; `--scope` adds Previews and local development (`references/env.md`).
+
+- `choice: "env-value"`: an env key (`key`) of an App (`app`) that a Template's `azine.json` names, without a value. `files` lists the env files in the folder that have one. Ask the person to write the values into an env file in the App's folder themselves, so no value passes through this chat, then pass `--env-file <path>`. For a key they want to leave out, pass `--skip-env <app>:<KEY>`. A value never goes in a flag, and a value of one App is never used for another unless the person says so.
 
 azine settles some choices on its own, and the person still gets to change them:
 
 - the subscription, when the login sees one: `details.subscription` names it (`--subscription`);
 - the region: `details.region`, with its `source` (`--region`);
-- the App's name: `package.json`'s name, else the folder's; `details.apps` lists each App with its folder (`--app`).
+- a new Project's name, which the new resources are named after: `details.project` (`--project-name`). It cannot change later;
+- the App's name: `package.json`'s name, else the folder's; `details.apps` lists each App with its folder (`--name`, for a first deploy of one App).
 
 ## 5. Ask the person, or take the recommendation
 
-Ask the person about anything billable or anything that names something (subscription, region, resource group, Environment, registry, App name, a production deploy's Plan). Everything else, take from azine's recommendation in `CHOICE_REQUIRED`.
+Ask the person about anything billable or anything that names something (subscription, region, resource group, Environment, registry, Project name, App name, a production deploy's Plan), about each required tag's value, and about who may open the Previews (section 10). Everything else, take from azine's recommendation in `CHOICE_REQUIRED`.
+
+The Project's name goes into the name of nearly every resource and can't change after the first deploy, so ask about it even though azine settles it. A tag's value is the organisation's own (a cost center, an owner): never make one up. azine saves both in `azine.json`, so ask once.
+
+A person whose organisation has naming rules can set them before the first deploy with `azine defaults set`, or take another Project's with `azine defaults import <its azine.json>`; `azine defaults --json` lists them. Only new Projects follow them.
 
 Ask in one message, with your recommendation for each: an existing option or a name you propose, and the value azine settled on its own. Add the env files to upload, since they send values to Azure: recommend the ones that hold production's values. Run the deploy again with each answer as its flag.
 
-An agent's first deploy makes the App public: anyone with its URL can open it. Say so in the same message; `--access` changes it (`azine deploy --help`).
+An agent's first deploy makes the App public: anyone with its URL can open it. Say so in the same message; `--access` changes it (`azine deploy --help`). For an App that only the Project's other Apps on Container Apps call, such as an API behind a site, use `--access internal`: it has no public address, `url` is null, and the other Apps call it at `internalUrl` from their servers, never from a browser.
+
+An App with `--access people` needs an administrator's approval before the people you add can sign in. So does one with `--access tenant` in a tenant that lets nobody approve apps for themselves. azine gives it when the login is allowed to. Otherwise the deploy succeeds with notice `sign-in-approval-needed`: tell the person who can't sign in yet (`access` `people`: the people added to the App; `tenant`: everyone in the tenant), and give them its `link` and `command` for an administrator. Every deploy returns it again until the approval is there. Don't run `command` yourself. `ci init`, `ci update` and a deploy that adds an App can return the same notice for the Previews.
 
 ## 6. Show the Plan, then confirm
 
@@ -83,7 +103,14 @@ The Plan is what a command will create, change and delete in Azure. `CONFIRM_REQ
 - **destroy**: `azine destroy --json --confirm <name>`, with the Project's name (with `--app`, the App's name).
 - **`azine preview rm`** and **`azine preview prune`**: `--yes`.
 
+A first deploy's `details.notices` can hold `repository-public`: the GitHub repository is public, and `azine.json` would show anyone where the Project runs. Ask the person whether to keep those Azure details out of it, before their yes to the Plan. If they want that, run `azine template --json --yes` first, then the deploy again: the details go to `azine.local.json`, which git ignores, and the person keeps that file somewhere safe. `visibility-unknown` means GitHub didn't say whether the repository is public: ask the person, and do the same when it is. `ci init` and `ci update` give `repository-public` too.
+
 A Preview deploy needs no yes from the person: run it again with `--yes`.
+
+Azure can still refuse a resource during the deploy, over an organisation's policy:
+
+- `TAG_REQUIRED`: ask the person for the value of each tag in `details.tags` (`allowed` lists what the policy takes, `value` is the one Azure refused), and run the deploy again with each tag's `flag`. It carries on from what it made.
+- `POLICY_DENIED`: no tag helps. Show the person `details.policies`, or the message when that is empty: the policy's owner has to grant an exemption, or the deploy goes to another subscription or resource group.
 
 The confirmation flags belong to the person's yes: add `--yes`, `--confirm-prod` or `--confirm` once they have agreed to the Plan you showed them.
 
@@ -115,7 +142,7 @@ An App's env values live in Azure, never in a command's arguments, where shell h
 - **a value you already hold**: `azine env set --json` reads `KEY=VALUE` lines on stdin; pipe them in from a file or a variable.
 - **a secret the person types**: ask them to run `azine env edit` at their own terminal, so the value never passes through you.
 
-Previews never get production's values: a Preview deploy names the keys it lacks in a notice, and `references/env.md` says how to give Previews their own.
+A deploy never copies production's values to a Preview: it names the keys the Previews lack in a notice, and `references/env.md` says how to give them their own. `azine ci init` does copy them when it turns Previews on, so ask first (section 10).
 
 `ENV_CONFLICT` means a key changed in Azure since azine wrote it: show the person both sides and let them pick (`--env-keep-remote` or `--env-overwrite`). `references/env.md` covers scopes (production, Previews, local development).
 
@@ -127,6 +154,19 @@ A Preview is a git branch's own copy of the Apps, at a URL of its own, while pro
 - `azine preview ls --json`: list the Project's Previews.
 - `azine preview rm --json`: remove this branch's Preview (section 6).
 - `azine preview prune --json`: remove the Previews whose branch is gone from origin (section 6).
+
+Pull requests get Previews of their own once `azine ci init` has set up GitHub Actions (`references/ci.md`). Previews then start with a copy of production's env values, secrets included, and a pull request's code can read them. Without a terminal, `ci init` copies every production key that has no Preview value yet; at a terminal, the person ticks which. Ask the person before you run it whether they want that:
+
+- Yes: the `previews-env` notice names the keys copied. `azine env rm <KEY> --preview` takes one off the Previews and leaves production's.
+- No Previews for pull requests: `azine ci init --previews off` sets up production alone and copies nothing. `azine ci update --previews pull-request` turns Previews on later, and copies the same way.
+
+With Previews on, also ask who may open them:
+
+- An App open to `people` in production: the same people as production, copied once (`--preview-people production`), or this login alone for now (`--preview-people me`). Without the flag the command stops with `CHOICE_REQUIRED` and `choice: "preview-people"`, its `apps` naming them. A production deploy that adds such an App later stops the same way and takes the same flag.
+- An App that is public in production: its Previews are public too, unless the person wants `--preview-access tenant` or `--preview-access people`.
+- A tag the organisation requires that `azine.json` has no value for: the command stops with `CHOICE_REQUIRED` and `choice: "tag"`, naming every one. It takes no tag flags: ask the person for the values, run `azine deploy` with each `flag`, then run the command again. At a terminal it asks the person itself.
+
+Previews sign in with app registrations of their own. Leave `--preview-registration shared` to the person: with it, a pull request's Preview can receive sign-ins meant for production.
 
 `references/previews.md` has the rest.
 

@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 import { AzineError } from "./errors.ts";
 
 import type { FormatStore } from "./format-newer.ts";
@@ -8,7 +10,7 @@ import type { Json } from "./http/send.ts";
 // into it. A store's reader runs the steps from the format it found, so
 // writers only ever see, and write, the newest. The first azine that wrote
 // each format answers whether the azine CI is pinned to reads what a write
-// produces. No store has a step yet: a test injects one through `Io.formats`.
+// produces. A test injects other formats through `Io.formats`.
 
 /** What a store's upgrade step reads and returns: azine.json's and an env record's JSON, the packed `azine` tag's text. */
 export type StoreValue = { "azine.json": Json; tag: string; "env-record": Json };
@@ -16,19 +18,87 @@ export type StoreValue = { "azine.json": Json; tag: string; "env-record": Json }
 /** A store's format: the first azine release that wrote it (a semver version). */
 export type FirstFormat = { firstWriter: string };
 
-/** A later format: its first writer, and the pure step from the format before it, which also sets the mark (`version`, the tag's leading number). */
+/**
+ * A later format: its first writer, and the pure step from the format before
+ * it, which also sets the mark (`formatVersion`, an env record's `version`, the tag's leading number).
+ * azine.json's steps after format 2 get each file of a Template on its own
+ * (link-files.ts): azine.json's JSON, and the local file's.
+ */
 export type LaterFormat<Value> = FirstFormat & { upgrade: (older: Value) => Value };
 
 /** Every store's formats, 1 first; format N is entry N-1. */
 export type Formats = { readonly [Store in FormatStore]: readonly [FirstFormat, ...LaterFormat<StoreValue[Store]>[]] };
 
+const jsonObject = z.record(z.string(), z.json());
+
+/** `object` with `key` right after `follows`, or last without it: where the schema's order has it. */
+function withKeyAfter(object: Record<string, Json>, follows: string, key: string, value: Json): Record<string, Json> {
+  const entries = Object.entries(object).filter(([name]) => name !== key);
+  const at = entries.findIndex(([name]) => name === follows);
+
+  return Object.fromEntries(entries.toSpliced(at === -1 ? entries.length : at + 1, 0, [key, value]));
+}
+
+/** The fields that hold the client ID of a registration of the Previews' own, brought or made: on `ci` in format 1, on `ci` or an App in format 2. */
+const previewsIds = ["previewAppRegistration", "madePreviewRegistration"];
+
 /**
- * This release's formats: every store at 1, each first written by 0.0.1.
- * No app from before 0.0.1 is migrated, so the history starts there and
- * no 0.0.N azine meets CI_VERSION_OLDER against its own formats.
+ * In format 1 the Previews limited to people signed in with one
+ * registration, whose client ID was on `ci`: those of every App public or
+ * limited to people in production, a job aside. In format 2 each App's
+ * entry names its own, and `ci` the one for `tenant`. So the ID moves to
+ * the Apps it covered, which go on sharing that registration and its list
+ * of people, and no `tenant` App's Previews take it.
+ */
+function peoplePreviewsOnApps(link: Record<string, Json>, ci: Record<string, Json>): Json {
+  const apps = z.array(jsonObject).safeParse(link.apps).data;
+  const held = Object.entries(ci).filter(([name]) => previewsIds.includes(name));
+
+  if (apps === undefined || held.length === 0) return link;
+
+  const covered = (app: Record<string, Json>) => app.access !== "tenant" && app.kind !== "job" && app.job === undefined;
+
+  return {
+    ...link,
+    apps: apps.map((app) => (covered(app) ? { ...app, ...Object.fromEntries(held) } : app)),
+    ci: Object.fromEntries(Object.entries(ci).filter(([name]) => !previewsIds.includes(name))),
+  };
+}
+
+/**
+ * azine.json's step from format 1 to 2: nothing already deployed changes
+ * its names or its sign-in, with one exception: Previews of a CI that said
+ * `separate`, whose access isn't `ci.previewAccess`, used production's
+ * registration in format 1, and now stop until `azine ci update` or a
+ * production deploy makes one of their own. The Project is marked as named by the scheme
+ * before format 2 (`namingScheme`), and a CI with Previews that said
+ * nothing of their app registration says `shared`, what that meant in
+ * format 1. One of the Previews' own that was limited to people goes to
+ * the Apps it covered (`peoplePreviewsOnApps`). JSON of another shape is left to the reader's refusal.
+ */
+function azineJsonTo2(older: Json): Json {
+  const link = jsonObject.safeParse(older).data;
+
+  if (link === undefined) return older;
+
+  const marked = { ...withKeyAfter(link, "name", "namingScheme", 1), formatVersion: 2 };
+  const ci = jsonObject.safeParse(link.ci).data;
+
+  if (ci === undefined || ci.previews === "off") return marked;
+
+  if (ci.previewRegistration === "separate" && ci.previewAccess === "people") return peoplePreviewsOnApps(marked, ci);
+
+  if (ci.previewRegistration !== undefined) return marked;
+
+  return { ...marked, ci: { ...ci, previewRegistration: "shared" } };
+}
+
+/**
+ * This release's formats, each store's first written by 0.0.1, where the
+ * history starts.
  */
 export const releaseFormats: Formats = {
-  "azine.json": [{ firstWriter: "0.0.1" }],
+  "azine.json": [{ firstWriter: "0.0.1" }, { firstWriter: "0.1.4", upgrade: azineJsonTo2 }],
   tag: [{ firstWriter: "0.0.1" }],
   "env-record": [{ firstWriter: "0.0.1" }],
 };
@@ -105,13 +175,17 @@ export type CiPinShort = { store: FormatStore; needed: string };
  * The CI-pin check's decision: whether the azine `ciVersion` (the workflow's
  * `version:` line) reads the newest format of each store in `writes`, the
  * stores a command is about to write; the first it can't, in `writes`' order,
- * or null when it reads them all.
+ * or null when it reads them all. A dev release (`<version>-dev.<n>`,
+ * `ci init` run by one pins it) is built from the code of the version it is
+ * named after, so it reads what that release reads.
  */
 export function ciPinShort(formats: Formats, writes: readonly FormatStore[], ciVersion: string): CiPinShort | null {
+  const reads = ciVersion.replace(/-dev\.\d+$/, "");
+
   for (const store of writes) {
     const needed = formats[store].at(-1)?.firstWriter ?? "0.0.0";
 
-    if (compareVersions(ciVersion, needed) < 0) return { store, needed };
+    if (compareVersions(reads, needed) < 0) return { store, needed };
   }
 
   return null;

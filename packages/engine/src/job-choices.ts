@@ -1,12 +1,11 @@
-// A job's choices as `azine job set` and the planned dashboard change them:
+// A job's choices as `azine job set` changes them:
 // when it runs (its cron, or a trigger set in Azure), its command, and its
 // settings (job-settings.ts). The engine's one function for the group,
 // `setJobChoices`, checks a change by the same rules for every caller and
-// saves it through the job's store; the caller writes the file (the CLI,
-// azine.json) or its own copy (the dashboard), so the engine never touches a
-// file, as `setAppSettings` does for an App's sizing. Nothing is sent to
-// Azure: the next deploy applies the change (the Plan updates the Job for
-// it).
+// saves it through the job's store; the caller writes the file, so the engine
+// never touches a file, as `setAppSettings` does for an App's sizing. Nothing
+// is sent to Azure: the next deploy applies the change (the Plan updates the
+// Job for it).
 
 import { presentFields, settingsGiven } from "./app-settings.ts";
 import { AzineError } from "./errors.ts";
@@ -33,8 +32,7 @@ export type JobChoicesChange = { schedule?: string; trigger?: string; command?: 
 
 /**
  * Where a job's choices are saved: what `azine.json` holds for it, and how
- * the caller writes the new choices there (the CLI its azine.json, the
- * dashboard its own copy).
+ * the caller writes the new choices there (the CLI its azine.json).
  */
 export type JobChoicesStore = {
   /** The choices `azine.json` holds for the job now. */
@@ -124,9 +122,9 @@ function ordered(choices: ChoicesWritten): JobChoices {
 }
 
 /**
- * A job's choices changed: `azine job set`'s and the dashboard's one function
- * for the group. Checks `change` against what `store` holds before anything
- * is written, then saves the job's choices with it through `store` when any
+ * A job's choices changed: the one function for the group, which `azine job
+ * set` calls. Checks `change` against what `store` holds before anything is
+ * written, then saves the job's choices with it through `store` when any
  * changed: a cron takes the place of a trigger set in Azure and the other way
  * round, a command of `""` goes back to the image's own. Nothing is sent to
  * Azure; the next deploy applies it.

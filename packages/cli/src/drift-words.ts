@@ -2,7 +2,7 @@
 // the `Commit` line. The engine names fields and values; the words are the
 // CLI's.
 
-import { isNotedReason, sizeValue } from "@azine/engine";
+import { ingressReason, isNotedReason, ownTagsReason, retagWords, signInKeysReason, sizeValue } from "@azine/engine";
 
 import type { Drift, DriftField, PlanItem } from "@azine/engine";
 
@@ -58,13 +58,35 @@ export function fieldName(field: DriftField): string {
   return fieldWords[field];
 }
 
+/** What a deploy does to an App's public address, as its access changed. */
+const ingressWords = { closes: "no public address any more, only your other apps", opens: "gets a public address" } as const;
+
 /**
  * A Plan item's reason as a row and `--json` say it: a tags-only write's
  * names the values it notes first, `instance memory 2048 MB ·
  * already in Azure, noted in azine's tag`, several joined with commas;
- * any other reason as the engine gives it.
+ * a write of the Project's own tags names them, `tag costcenter=4711`,
+ * after any other reason; a change of the App's public address as
+ * `ingressWords` has it, after any other reason too, and sign-in keys Azure
+ * keeps from now on after those; any other reason as the engine gives it.
  */
-export function planReason(item: Pick<PlanItem, "reason" | "noted">): string | undefined {
+export function planReason(item: Pick<PlanItem, "reason" | "noted" | "has" | "retag" | "ingress" | "signInKeys">): string | undefined {
+  const tags = retagWords(item);
+
+  if (tags !== undefined) return item.reason === ownTagsReason ? tags : [otherReason(item), tags].filter((words) => words !== undefined).join(" · ");
+
+  return otherReason(item);
+}
+
+function otherReason(item: Pick<PlanItem, "reason" | "noted" | "ingress" | "signInKeys">): string | undefined {
+  const words = changeWords(item);
+
+  return words === undefined || words === signInKeysReason || item.signInKeys !== "set" ? words : `${words} · ${signInKeysReason}`;
+}
+
+function changeWords(item: Pick<PlanItem, "reason" | "noted" | "ingress">): string | undefined {
+  if (item.ingress !== undefined) return item.reason === undefined || item.reason === ingressReason ? ingressWords[item.ingress] : `${item.reason} · ${ingressWords[item.ingress]}`;
+
   if (item.reason === undefined || !isNotedReason(item.reason) || item.noted === undefined || item.noted.length === 0) return item.reason;
 
   return `${item.noted.map((unit) => valueWords(unit.field, unit.value)).join(", ")} · ${item.reason}`;

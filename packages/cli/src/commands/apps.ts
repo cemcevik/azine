@@ -2,7 +2,7 @@
 
 import { groupDeleteTime } from "@azine/engine";
 
-import { formatErrors, loginErrors, loginFlags, writeFormatErrors } from "./shared.ts";
+import { formatErrors, localFileNotices, loginErrors, loginFlags, writeFormatErrors } from "./shared.ts";
 
 import type { CommandDefinition, Flag } from "../command-definition.ts";
 
@@ -85,6 +85,7 @@ export const jobCommands = {
         ]
       }
     ],
+    notices: localFileNotices,
     positionals: [{ name: "name", description: "The Job's name. It must be unique among the Project's Apps and Jobs, with a Container App's naming rules", required: true }],
     flags: [
       { name: "path", value: "<folder>", description: "The folder to build the Job from, relative to here, as for an App" },
@@ -141,6 +142,7 @@ export const jobCommands = {
         ]
       }
     ],
+    notices: localFileNotices,
     positionals: [{ name: "name", description: "The Job to change, by its name in `azine.json`", required: true }],
     flags: [
       { name: "schedule", value: "<cron>", description: "Run the Job on this cron of five fields, in UTC (`\"0 3 * * *\"` is daily at 03:00 UTC)" },
@@ -208,6 +210,8 @@ export const jobCommands = {
       NOT_LINKED: "run azine job run in the Project's folder, or in a folder inside it",
       NOT_DEPLOYED: "run azine deploy to create the Job, then run azine job run again",
       REGION_NOT_ALLOWED: "ask the owner of the location policy for an exemption, then run the same command again. The policy refused the run",
+      TAG_REQUIRED: "run azine deploy with the flag of each tag in details.tags (allowed lists its values if the rule limits them), then run the same command again. The policy refused the run",
+      POLICY_DENIED: "show your user details.policies (or the message, if it is empty). Ask the owner of the policy for an exemption, then run the same command again. The policy refused the run",
       QUOTA_EXCEEDED: "free or raise the quota that the message names, then run the same command again",
       RESOURCE_GROUP_DELETING: `wait until the Job's resource group details.resourceGroup is gone, then run azine deploy to create the Job again. Azure deletes the group and the Job with it, and the delete can take ${groupDeleteTime}`,
       AZURE_OPERATION_FAILED: "resume the Job in the portal if it is paused there. If retryable is true, Azure was busy, so run the same command again later. Otherwise, fix what Azure's message (details.azureCode) names, then run the same command again",
@@ -269,6 +273,7 @@ export const appCommands = {
         ]
       }
     ],
+    notices: localFileNotices,
     positionals: [],
     flags: [
       { name: "path", value: "<folder>", description: "The folder to build the App from, relative to here. Another App can already use it" },
@@ -320,6 +325,7 @@ export const appCommands = {
         ]
       }
     ],
+    notices: localFileNotices,
     positionals: [{ name: "name", description: "The App to size, by its name in `azine.json`", required: true }],
     flags: [
       { name: "min-replicas", value: "<n>", description: "Container Apps: the fewest replicas that run, `0`–`1000`. `0` lets the App scale to zero" },
@@ -340,6 +346,8 @@ export const appCommands = {
       NOT_DEPLOYED: "run azine deploy to create the App again, then run azine app set again. Someone deleted the App from Azure while azine app set ran",
       DEPLOY_IN_PROGRESS: "wait until the running deploy, destroy, env command or app set ends, then run the same command again. To follow a deploy, run azine status <deployId> --follow",
       REGION_NOT_ALLOWED: "ask the owner of the location policy for an exemption, then run the same command again. The policy refused the change to the App",
+      TAG_REQUIRED: "run azine deploy with the flag of each tag in details.tags (allowed lists its values if the rule limits them), then run the same command again. The policy refused the change to the App",
+      POLICY_DENIED: "show your user details.policies (or the message, if it is empty). Ask the owner of the policy for an exemption, then run the same command again. The policy refused the change to the App",
       QUOTA_EXCEEDED: "free or raise the quota that the message names, or ask for fewer replicas or less CPU. Then run the same command again",
       RESOURCE_GROUP_DELETING: `wait until the App's resource group details.resourceGroup is gone, then run azine deploy to create the App again. Azure deletes the group and the App with it, and the delete can take ${groupDeleteTime}`,
       REVISION_UNHEALTHY: "read the App's logs (details.logs tells where), then give the App more memory or fix the App. Azure keeps the new size. The previous revision continues to serve until then",

@@ -5,7 +5,6 @@
 
 import { byName } from "./env-change.ts";
 import { shortHash } from "./names.ts";
-import { madeForProject } from "./plan.ts";
 
 import type { RanImage } from "./apply.ts";
 import type { ArmClient } from "./arm/client.ts";
@@ -24,11 +23,9 @@ import type { EnvApp, Target } from "./target.ts";
  * is PERMISSION_DENIED, before anything is written.
  */
 export async function readAppEnv(arm: ArmClient, target: Target, app: Pick<EnvApp, "id" | "name">, project: AppIdentity): Promise<AzureEnv | null> {
-  const read = await target.env.read(arm, { ...app, app: project.app });
+  const read = await target.env.read(arm, { ...app, app: project.app, projectId: project.projectId });
 
-  if (read === null || !madeForProject(read.tags, project.projectId)) return null;
-
-  return read.values();
+  return read === null ? null : read.values();
 }
 
 /**

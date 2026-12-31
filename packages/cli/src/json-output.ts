@@ -1,19 +1,20 @@
 // What `--json` prints, as zod types:
 // the error envelope, each command's success output, the Plan's rows and
-// `--version`'s. They change only by addition: `bun run schema` writes
-// their JSON Schemas beside azine.json's,
-// and `bun run schema --check` fails on anything but an addition to the
-// committed baseline's (scripts/json-schema.ts).
+// `--version`'s. They change only by addition, and each has a published JSON
+// Schema (`jsonOutputSchemas`).
 //
 // The commands print through `printJson` (json-print.ts), which takes only
 // a value of their type here, so the CLI imports these types alone and
-// never loads this module: the schema script and the tests do.
+// never loads this module.
 
-import { accessValues, appSettingNames, choiceNames, envScopes, errorCodes, isErrorCode, jobRunStates, linkApp, logsHintSchema, planNoticeSchema, stageSchema, targetNames } from "@azine/engine";
+import { accessValues, appSettingNames, choiceNames, envScopes, errorCodes, isErrorCode, jobRunStates, linkApp, logsHintSchema, namingKinds, planNoticeSchema, stageSchema, targetNames } from "@azine/engine";
 import { z } from "zod";
 
 import { appObjectSchema, deployNotice, deployResult, deployStates, destroyResult, planEntry, stepStates } from "./deploy-state.ts";
 import { envNotice } from "./env.tsx";
+import { publicRepoNotices } from "./public-repo-notices.ts";
+import { ciCopyGoneNotice, linkNotices, linkNoticesField, localFileCompletedNotice } from "./link-notices.ts";
+import { keptProjectSchema, templateNotice } from "./template-notices.ts";
 import { loginSourceNames } from "./login/logins.ts";
 
 import type { ChoiceOption } from "./choices.ts";
@@ -22,7 +23,7 @@ import type { ErrorEnvelope } from "./envelope.ts";
 import type { DetachedRun } from "./run-in-driver.ts";
 import type { SkillWritten } from "./skill-install.tsx";
 import type { TelemetryOutcome, TelemetryStatus } from "./telemetry.tsx";
-import type { AppHealth, AppSettingName, CiIdentityIds, EnvListed, EnvSkipped, HeldListed, Json, JobRun, LastRun, PreviewRow, Principal, ProjectApps, SettingPair } from "@azine/engine";
+import type { AppHealth, AppSettingName, CiIdentityIds, ConventionRow, EnvListed, EnvSkipped, HeldListed, JobRun, Json, LastRun, PreviewRow, Principal, ProjectApps, SettingPair } from "@azine/engine";
 
 /** Every error code azine can return, in the engine's order. */
 const errorCodeList = Object.keys(errorCodes).filter(isErrorCode);
@@ -114,6 +115,7 @@ const lastRun = z.object({ status: z.enum(jobRunStates), start: z.string().nulla
 const rowBase = {
   path: z.string(),
   url: z.string().nullable(),
+  internalUrl: z.string().nullable(),
   revision: z.string().nullable(),
   state: z.enum(["healthy", "unhealthy", "updating", "failed", "stopped", "not-deployed"]),
   deployedAt: z.string().nullable(),
@@ -156,6 +158,7 @@ const projectStatus = z.object({
   stage,
   app: appObjectSchema.nullable(),
   url: z.string().nullable(),
+  internalUrl: z.string().nullable(),
   revision: z.string().nullable(),
   lastDeploy,
   inFlight,
@@ -186,7 +189,7 @@ const choicesOutput = z.object({
 
 const envWriter = z.object({ objectId: z.string(), name: z.string() });
 
-const envListed = z.object({ name: z.string(), writtenAt: z.string().nullable(), writtenBy: envWriter.nullable(), changedInAzure: z.boolean().nullable() });
+const envListed = z.object({ name: z.string(), writtenAt: z.string().nullable(), writtenBy: envWriter.nullable(), changedInAzure: z.boolean().nullable(), addressOf: z.string().exactOptional() });
 
 const envScope = z.enum(["all", ...envScopes]);
 
@@ -235,7 +238,7 @@ const principal = z.object({ id: z.string(), type: z.enum(["user", "group"]), na
 const accessListOutput = z.object({ app: z.string(), access: z.literal("people"), appRegistration: z.object({ name: z.string(), clientId: z.string(), madeByAzine: z.boolean() }), people: z.array(principal) });
 
 /** `job add` and `job set`: the job as azine.json has it (no `path` for one that runs another App's image, `from`), with the App object and its Target, and when it runs next (UTC; null for a trigger set in Azure). */
-const jobOutput = linkApp.omit({ name: true, kind: true, containerApp: true }).extend({ path: linkApp.shape.path.exactOptional(), app: appObjectSchema, target: targetName, nextRun: z.string().nullable() });
+const jobOutput = linkApp.omit({ name: true, kind: true, containerApp: true }).extend({ path: linkApp.shape.path.exactOptional(), app: appObjectSchema, target: targetName, nextRun: z.string().nullable(), ...linkNoticesField });
 
 const jobRunOutput = z.object({
   app: appObjectSchema,
@@ -251,7 +254,21 @@ const jobRunOutput = z.object({
 });
 
 /** `app add`: the App as azine.json has it, with the App object and its Target. */
-const appAddOutput = linkApp.omit({ name: true, containerApp: true }).extend({ app: appObjectSchema, target: targetName });
+const appAddOutput = linkApp.omit({ name: true, containerApp: true }).extend({ app: appObjectSchema, target: targetName, ...linkNoticesField });
+
+/** `template`: whether the Project is a Template now, the files changed, the fields that left azine.json (or came back), the env keys named there, and the notices. */
+const templateOutput = z.object({
+  template: z.boolean(),
+  changed: z.boolean(),
+  files: z.array(z.string()),
+  moved: z.array(z.string()),
+  envKeys: z.array(z.object({ app: z.string(), env: z.record(z.string(), z.array(z.enum(envScopes))) })),
+  apps: z.array(z.string()).exactOptional().describe("In a folder that isn't deployed from here: the Apps that azine added to `azine.json`."),
+  restored: keptProjectSchema.exactOptional().describe("With `--restore`: the Project whose `azine.local.json` azine put back, where production is, and the folder and time of the copy azine kept."),
+  secrets: z.array(z.string()).exactOptional().describe("The names of the GitHub secrets that azine saved."),
+  secretsDeleted: z.array(z.string()).exactOptional().describe("With `--undo`: the names of the GitHub secrets that azine deleted."),
+  notices: z.array(templateNotice),
+});
 
 const settingValue = z.union([z.number(), z.string()]).nullable();
 
@@ -261,11 +278,12 @@ const appSetOutput = z.object({
   applied: z.boolean(),
   revision: z.string().nullable(),
   settings: z.partialRecord(z.enum(appSettingNames), z.object({ azine: settingValue, azure: settingValue })),
+  ...linkNoticesField,
 });
 
 const settingsBuildOutput = z.object({ project: z.string(), app: z.string(), build: z.enum(["local", "remote"]).nullable() });
 
-const previewApp = appObjectSchema.extend({ url: z.string().nullable(), lastDeploy: z.object({ at: z.string() }).nullable() });
+const previewApp = appObjectSchema.extend({ url: z.string().nullable(), internalUrl: z.string().nullable(), lastDeploy: z.object({ at: z.string() }).nullable() });
 
 const previewLsOutput = z.object({ projectId: z.string(), resourceGroup: z.string(), previews: z.array(z.object({ stage: previewStage, apps: z.array(previewApp) })) });
 
@@ -291,20 +309,50 @@ const ciIdentity = z.object({ name: z.string(), clientId: z.string(), principalI
 /** The kinds ci init and ci update print with a message alone (ci-init.ts, ci-sign-in.ts), named so their help's notices table is checked against them. */
 const messageNoticeKinds = ["role-delay", "workflow-not-committed", "sign-in-grant-refused", "sign-in-grant-kept"] as const;
 
+/** An app registration as a notice names it. */
+const noticeRegistration = z.object({ name: z.string(), clientId: z.string() });
+
 const ciOutput = z.object({
   ok: z.literal(true),
   repository: z.object({ owner: z.string(), ownerId: z.number(), name: z.string(), id: z.number() }),
   identities: z.object({ production: ciIdentity.optional(), preview: ciIdentity.exactOptional() }),
   role: z.object({ id: z.string(), name: z.string() }),
+  secrets: z.array(z.string()).exactOptional().describe("Only for a Template: the names of the GitHub secrets that azine saved. Without `AZINE_LOCAL_FILE` if GitHub already has this `azine.local.json`."),
   workflow: z.object({ path: z.string(), written: z.boolean() }),
   notices: z.array(
     z.union([
       ...planNoticeSchema.options,
       z.object({ kind: z.literal("previews-env"), message: z.string(), command: z.string(), app: z.string(), keys: z.array(z.string()) }),
       z.object({ kind: z.literal("registry-wide-push"), message: z.string(), registry: z.string() }),
+      z.object({ kind: z.literal("preview-people"), message: z.string(), app: z.string(), command: z.string() }),
+      z.object({ kind: z.literal("preview-registration-shared"), message: z.string(), registrations: z.array(z.string()), command: z.string().optional() }),
+      z.object({ kind: z.literal("preview-sign-in-stopped"), message: z.string(), previews: z.array(z.object({ branch: z.string(), apps: z.array(z.string()) })) }),
+      z.object({ kind: z.literal("redirect-uri-left"), message: z.string(), registration: noticeRegistration, uris: z.array(z.string()), command: z.string() }),
+      z.object({ kind: z.literal("registration-left"), message: z.string(), registration: noticeRegistration }),
+      ...linkNotices,
+      publicRepoNotices[0],
+      localFileCompletedNotice,
+      ciCopyGoneNotice,
       ...messageNoticeKinds.map((kind) => z.object({ kind: z.literal(kind), message: z.string() })),
       z.object({ kind: z.string(), message: z.string() }),
     ]),
+  ),
+});
+
+const conventionSaid = z.object({
+  convention: z.string().describe("The convention, as text with placeholders."),
+  example: z.string().describe("A name that it gives, for the Project shop, the App web, the branch fix-cart and the region westeurope."),
+});
+
+/** `defaults`: each kind of resource azine names, with its conventions on this machine; `defaults set`, `defaults reset` and `defaults import`: the kinds they changed. */
+const defaultsOutput = z.object({
+  names: z.array(
+    z.object({
+      kind: z.enum(namingKinds).describe("The kind of resource, as azine defaults set and names in azine.json call it."),
+      production: conventionSaid.nullable().describe("For production. null if only Previews have this kind."),
+      preview: conventionSaid.nullable().describe("For Previews. null if Previews have none of their own."),
+      changed: z.boolean().describe("true if this machine's convention differs from azine's default."),
+    }),
   ),
 });
 
@@ -374,6 +422,10 @@ export const jsonOutputs = {
   "app set": appSetOutput,
   settings: null,
   "settings build": settingsBuildOutput,
+  defaults: defaultsOutput,
+  "defaults set": defaultsOutput,
+  "defaults reset": defaultsOutput,
+  "defaults import": defaultsOutput,
   preview: null,
   "preview ls": previewLsOutput,
   "preview rm": z.union([previewNotFound, destroyResult, detachedRun(destroyRows)]),
@@ -381,6 +433,7 @@ export const jsonOutputs = {
   ci: null,
   "ci init": ciOutput,
   "ci update": ciOutput,
+  template: templateOutput,
   telemetry: null,
   "telemetry status": telemetryStatusOutput,
   "telemetry off": telemetrySetOutput,
@@ -396,7 +449,7 @@ export type JsonCommand = { [Name in CommandName]: (typeof jsonOutputs)[Name] ex
 export type JsonOutput<Name extends JsonCommand> = z.input<NonNullable<(typeof jsonOutputs)[Name]>>;
 
 /**
- * Every JSON Schema `bun run schema` writes, by name: the envelope, the
+ * Every JSON Schema azine publishes for its output, by name: the envelope, the
  * Plan's rows, `--version`'s output, and each command's, its name's words
  * joined by `-` (`env list` → `env-list`).
  */
@@ -428,6 +481,7 @@ export type OutputTypesMatch = [
   Check<Same<z.infer<typeof ciIdentity>, CiIdentityIds>>,
   Check<Same<z.infer<typeof appSetOutput>["settings"], Partial<Record<AppSettingName, SettingPair>>>>,
   Check<Same<z.infer<typeof errorEnvelope>["error"]["details"], Record<string, Json> | undefined>>,
+  Check<Same<z.infer<typeof defaultsOutput>["names"][number], ConventionRow>>,
   Check<Same<z.infer<typeof telemetryOutcome>, TelemetryOutcome>>,
   Check<Same<z.infer<typeof telemetryStatusOutput>, TelemetryStatus>>,
   Check<Same<z.infer<typeof skillWritten>, SkillWritten>>,

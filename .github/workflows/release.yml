@@ -1,10 +1,11 @@
 # The release workflow: azine's public releases, 0.1.0 and later.
 #
 # A push of a public version's tag to cemcevik/azine runs it, and nothing
-# else does: dev releases (v<version>-dev.<n>, unsigned) go out from the dev
-# container with `bun run release --dev <n>`, on the private repository.
-# GitHub attests the binaries, and npm adds provenance to the packages, only
-# from a workflow on a GitHub-hosted runner in a public repository.
+# else does: dev releases (v<version>-dev.<n>, unsigned) go out from a
+# maintainer's machine with `bun run release --dev <n>`, on a private
+# repository. GitHub attests the binaries, and npm adds provenance to the
+# packages, only from a workflow on a GitHub-hosted runner in a public
+# repository.
 #
 # The jobs, each one step of packages/cli/release.ts (`--workflow <step>`):
 #   build           the eight binaries, the two .gz, SHA256SUMS and the nine
@@ -27,9 +28,9 @@
 #                   which only `v*` tags may deploy to. Each package's trusted
 #                   publisher allows `npm publish`, so pushing the tag is the
 #                   release's one go-ahead.
-# A failed job is re-run from the run's page ("Re-run failed jobs"); a draft
-# or a publish that already went through refuses to go twice (the tag's
-# release exists), and the npm job goes on after the packages npm holds.
+# A failed job is re-run from the run's page ("Re-run failed jobs"): the
+# draft job fills the draft an earlier try left and refuses a tag that is
+# released already, and the npm job goes on after the packages npm holds.
 #
 # Sources: GitHub Docs, "Using artifact attestations to establish provenance
 # for builds", and actions/attest's README at v4.2.2 (its permissions,

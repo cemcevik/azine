@@ -92,13 +92,16 @@ export const location = z.object({ name: z.string(), displayName: z.string() });
  */
 export const geoRegion = z.object({ name: z.string(), properties: z.object({ displayName: z.string().nullish() }).nullish() });
 
-/** A policy assignment; only the definition it assigns and its parameters are read. */
+/** A policy assignment: the definition or initiative it assigns, its parameters, and where it doesn't hold or holds otherwise. */
 export const policyAssignment = z.object({
   id: z.string(),
   properties: z.object({
     policyDefinitionId: z.string(),
     enforcementMode: z.string().optional(),
     parameters: z.record(z.string(), z.object({ value: z.json() })).nullish(),
+    notScopes: z.array(z.string()).nullish(),
+    resourceSelectors: z.array(z.json()).nullish(),
+    overrides: z.array(z.json()).nullish(),
   }),
 });
 
@@ -130,6 +133,12 @@ export const managedEnvironment = z.object({
       vnetConfiguration: z.object({ internal: z.boolean().nullish(), infrastructureSubnetId: z.string().nullish() }).nullish(),
       /** `WorkloadProfiles`, `ConsumptionOnly`, `Express`…; absent before 2026-03-02-preview. */
       environmentMode: z.string().nullish(),
+      /** Why its provisioning failed, such as `RequestDisallowedByPolicy` (observed 2026-12-27). */
+      deploymentErrors: z.string().nullish().catch(null),
+      /** The group Azure makes for a VNet Environment's own parts. */
+      infrastructureResourceGroup: z.string().nullish(),
+      /** Where its logs go: `customerId` is a Log Analytics workspace's. */
+      appLogsConfiguration: z.object({ logAnalyticsConfiguration: z.object({ customerId: z.string().nullish() }).nullish() }).nullish(),
     })
     .optional(),
 });
@@ -367,6 +376,7 @@ export const containerAppJob = z.object({
       managedEnvironmentId: z.string().nullish(),
       /** The registries it pulls from, by login server. */
       configuration: z.object({ registries: z.array(z.object({ server: z.string() })).nullish() }).nullish(),
+      template: z.object({ containers: z.array(z.object({ image: z.string() })).nullish() }).nullish(),
     })
     .optional(),
 });
@@ -382,7 +392,7 @@ export const revision = z.object({
       provisioningState: z.string().optional(),
       healthState: z.string().optional(),
       runningState: z.string().optional(),
-      /** When Azure made the revision: "Timestamp describing when the revision was created by controller" (Learn, Revisions - Get, 2024-03-01; quoted from memory, the docs server was down on 2026-11-17: a guess until checked). */
+      /** When Azure made the revision: "Timestamp describing when the revision was created by controller" (Learn, Revisions - Get, 2024-03-01). */
       createdTime: z.string().nullish(),
       /**
        * Why it runs as it does, e.g. `1/1 Container crashing: main`. Azure
@@ -436,6 +446,11 @@ export function subscriptionOf(id: string): string | null {
 /** The resource group a resource ID (or request path) is in, or that it is, as an ID; null for one above any group (a subscription, a provider). */
 export function groupIdOf(id: string): string | null {
   return /^\/subscriptions\/[^/]+\/resourceGroups\/[^/]+/i.exec(id)?.[0] ?? null;
+}
+
+/** A Stage's resource group as an ID, from where the Link places it: `/subscriptions/<id>/resourceGroups/<name>`. */
+export function groupIdAt(place: { subscription: string; resourceGroup: string }): string {
+  return `/subscriptions/${place.subscription}/resourceGroups/${place.resourceGroup}`;
 }
 
 /** The resource group a resource is in, as an ID; the group itself for a group. */

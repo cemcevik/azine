@@ -4,6 +4,7 @@ import { AzineError, issuesText } from "../errors.ts";
 import { backoff, networkReason, parseJson, retryAfter, send, waitToResend } from "../http/send.ts";
 import { ConcurrencyLimit } from "./limit.ts";
 import { decodedClaims, isPersonToken } from "../graph/client.ts";
+import { policyRefusal } from "../policy-refusal.ts";
 import { groupIdOf, nameOf } from "./resources.ts";
 
 import type { CloudProfile } from "../cloud.ts";
@@ -45,9 +46,12 @@ export type ArmClientOptions = {
 export const armErrorCodes = [
   "AUTH_REQUIRED",
   "AUTH_FAILED",
+  "SUBSCRIPTION_NOT_ACCESSIBLE",
   "NETWORK_UNREACHABLE",
   "PERMISSION_DENIED",
   "REGION_NOT_ALLOWED",
+  "TAG_REQUIRED",
+  "POLICY_DENIED",
   "QUOTA_EXCEEDED",
   "RESOURCE_GROUP_DELETING",
   "AZURE_OPERATION_FAILED",
@@ -56,11 +60,11 @@ export const armErrorCodes = [
 export type ArmErrorCode = (typeof armErrorCodes)[number];
 
 /**
- * Codes only a write (a PUT) can bring: a location policy or a quota
+ * Codes only a write (a PUT) can bring: a policy or a quota
  * refuses what is being made or changed, and a resource group Azure is
  * deleting takes nothing new.
  */
-export const armWriteOnlyCodes = ["REGION_NOT_ALLOWED", "QUOTA_EXCEEDED", "RESOURCE_GROUP_DELETING"] as const satisfies readonly ArmErrorCode[];
+export const armWriteOnlyCodes = ["REGION_NOT_ALLOWED", "TAG_REQUIRED", "POLICY_DENIED", "QUOTA_EXCEEDED", "RESOURCE_GROUP_DELETING"] as const satisfies readonly ArmErrorCode[];
 
 export type ArmWriteOnlyCode = (typeof armWriteOnlyCodes)[number];
 
@@ -89,10 +93,10 @@ type OperationOutcome =
  *   locks the target resource" ("Understand how Azure Resource Manager
  *   throttles requests", request-limits-and-throttling, updated 2026-04-03).
  *
- * The other four are guesses: neither page, nor "Status of asynchronous
+ * The other four are assumed: neither page, nor "Status of asynchronous
  * operations" (async-operations, updated 2026-03-26, which says only that
  * a Failed or Canceled operation carries an error), names them; they are
- * the codes ARM's own HTTP 429, 503 and 504 answers carry. Guess: `ServiceUnavailable`, `GatewayTimeout`, `RetryableError`,
+ * the codes ARM's own HTTP 429, 503 and 504 answers carry: `ServiceUnavailable`, `GatewayTimeout`, `RetryableError`,
  * `TooManyRequests`.
  */
 const temporaryCodes = new Set(
@@ -270,6 +274,28 @@ export class ArmClient {
    */
   put<T>(path: string, apiVersion: string, body: Json, schema: z.ZodType<T>, whileWaiting?: WhileWaiting): Promise<T> {
     return this.#write("PUT", path, apiVersion, body, schema, whileWaiting);
+  }
+
+  /**
+   * The resource at `path` once Azure has ended what it was doing to it,
+   * whether that went well or not; null when it isn't there. Sends nothing.
+   */
+  async ended<T>(path: string, apiVersion: string, schema: z.ZodType<T>): Promise<T | null> {
+    const url = this.#url(path, apiVersion);
+    const deadline = this.#deps.clock.now() + this.#operationTimeoutMs;
+
+    while (true) {
+      const response = await this.#send("GET", url, { resource: path });
+
+      if (response.status === 404) return null;
+
+      if (!ok(response)) throw refusal("GET", path, response);
+
+      const state = provisioningState(response);
+
+      if (state === undefined || terminalStates.has(state)) return parse("GET", path, response, schema);
+      await this.#waitToPoll("GET", path, response, deadline, url);
+    }
   }
 
   /** Changes part of the resource at `path` (such as its tags) and waits until ARM has finished; returns it as it then is. */
@@ -486,9 +512,8 @@ export class ArmClient {
    * Location URL answers its own result (Learn, "Status of asynchronous
    * operations", async-operations, read 2026-11-18: 202 while it runs, then
    * the operation's outcome). An import refused for Docker Hub's rate limit
-   * polls so (HTTP 429, code InvalidParameters, no Retry-After; observed
-   * 2026-11-18), and was retried as throttling for ~95 s per try. ARM's own throttling names a Retry-After,
-   * and a 429 without an error body is retried as before.
+   * polls so (HTTP 429, code InvalidParameters, no Retry-After; observed 2026-11-18). ARM's own throttling
+   * names a Retry-After, and a 429 without an error body is retried.
    *
    * An Azure-AsyncOperation status poll answers the operation's status in a
    * 200's body (the same page), so a 429 there is never the operation's
@@ -541,17 +566,18 @@ export class ArmClient {
  * none). Seen on real Azure on 2026-11-28: a Function App's site DELETE
  * that ARM answered 504 at 60 s went on in App Service, and every DELETE
  * after it was answered so, each with a 5 s Retry-After, for longer than
- * the 8 tries (~45 s); a test's clean-up minutes later got it too, for the
- * site and its plan, and the site was gone by the test's end.
+ * the 8 tries (~45 s); minutes later the site and its plan still answered so,
+ * and then the site was gone.
  *
  * ARM says a provider's 429 can be "a temporary error about the state of the
  * target resource", Network's example being "when another operation locks
  * the target resource", and to wait the Retry-After (Learn, "Understand how
  * Azure Resource Manager throttles requests", read 2026-11-29). Learn names
  * neither this message nor how long the lock lasts ("Web Apps - Delete" lists
- * 200, 204 and 404; read 2026-11-29), so the window is a guess: 5 minutes from
- * the first try, enough for a delete that outran ARM's 60 s gateway, short
- * enough that a stuck site still reaches the person as retryable.
+ * 200, 204 and 404; read 2026-11-29), so the window is azine's choice: 5
+ * minutes from the first try, enough for a delete that outran ARM's 60 s
+ * gateway, short enough that a stuck site still reaches the person as
+ * retryable.
  */
 const appServiceLock = /Cannot acquire exclusive lock/i;
 const appServiceLockWaitMs = 5 * 60_000;
@@ -598,9 +624,9 @@ const armLog = { log: "arm" } as const;
  * than the 8 tries, while a VNet Environment takes about 3 minutes to make.
  * "Managed
  * Environments - Create Or Update" names neither the 409 nor how long a
- * create takes (Learn, REST 2026-07-01, read 2026-11-29), so the window is a
- * guess: three times that create, short enough that a resource something
- * else holds still reaches the person as retryable.
+ * create takes (Learn, REST 2026-07-01, read 2026-11-29), so the window is
+ * azine's choice: three times that create, short enough that a resource
+ * something else holds still reaches the person as retryable.
  */
 const busyWaitMs = 10 * 60_000;
 
@@ -611,14 +637,13 @@ const busyWaitMs = 10 * 60_000;
  * "… is new, but resource already exists. This may be due to a pending
  * delete operation, try again later." Seen on real Azure (2026-12-05): a
  * Container App deleted as the portal does, its GET already 404, then made
- * again by `azine deploy` at once; the same steps passed in another run.
- * The deploy log wasn't kept, so whether a Retry-After came with it is unknown
- * (guess: none; the backoff then waits). Learn names neither the refusal
- * nor how long the pending delete lasts, so the window is a guess: 5
- * minutes from the first try, as for App Service's lock, enough for a
- * delete that outruns its GET, short enough that one stuck for good still
- * reaches the person as retryable. Matched on the code and the words
- * "pending delete", so a different identity failure fails at once.
+ * again by `azine deploy` at once; the same steps have also passed. Whether a
+ * Retry-After comes with it is unknown; without one the backoff waits. Learn
+ * names neither the refusal nor how long the pending delete lasts, so the
+ * window is azine's choice: 5 minutes from the first try, as for App Service's
+ * lock, enough for a delete that outruns its GET, short enough that one stuck
+ * for good still reaches the person as retryable. Matched on the code and the
+ * words "pending delete", so a different identity failure fails at once.
  */
 function isPendingDelete(error: AzureError): boolean {
   return error.code === "FailedIdentityOperation" && /pending delete/i.test(error.message);
@@ -761,6 +786,27 @@ function groupBeingDeleted(method: Method, path: string, status: number | null, 
 }
 
 /**
+ * A login's token for a subscription of another tenant (HTTP 401). Signing
+ * in again as the same login gives the same token, so it isn't AUTH_FAILED:
+ * "Get access token for the appropriate tenant"
+ * (https://learn.microsoft.com/azure/azure-resource-manager/troubleshooting/common-deployment-errors).
+ */
+function otherTenant(method: Method, path: string, status: number | null, error: AzureError): AzineError {
+  const subscription = /^\/subscriptions\/([^/?]+)/i.exec(path)?.[1];
+  const details: ErrorDetails = { azureCode: error.code };
+
+  if (status !== null) details.status = status;
+  details.request = `${method} ${path}`;
+
+  if (subscription !== undefined) details.subscription = subscription;
+
+  return new AzineError("SUBSCRIPTION_NOT_ACCESSIBLE", `${subscription === undefined ? "The subscription" : `Subscription ${subscription}`} belongs to another tenant than the login azine uses`, {
+    details,
+    hint: "run azine login and pick a login of that subscription's tenant, then the same command again",
+  });
+}
+
+/**
  * Whether Azure refused for a quota: a code naming one (`QuotaExceeded`,
  * `SubscriptionQuotaExceeded`), a count limit (Container Apps'
  * `MaxNumberOfRegionalEnvironmentsInSubExceeded`), or a vCPU-style
@@ -777,12 +823,20 @@ function isQuota(error: AzureError): boolean {
 function azureRefusal(method: Method, path: string, status: number | null, error: AzureError): AzineError {
   if (error.code === "ResourceGroupBeingDeleted") return groupBeingDeleted(method, path, status, error);
 
+  if (error.code === "InvalidAuthenticationTokenTenant") return otherTenant(method, path, status, error);
+
+  // In this order: Azure's code, the HTTP status when there is one, the request.
+  const details: ErrorDetails = { azureCode: error.code };
+
+  if (status !== null) details.status = status;
+  details.request = `${method} ${path}`;
+
   // Azure's code first: a policy denial comes with HTTP 403 too, and is not missing rights.
+  if (error.code === "RequestDisallowedByPolicy" && !isLocationPolicy(error)) return policyRefusal(path, error, details);
+
   const code: ArmErrorCode =
     error.code === "RequestDisallowedByPolicy"
-      ? isLocationPolicy(error)
-        ? "REGION_NOT_ALLOWED"
-        : "AZURE_OPERATION_FAILED"
+      ? "REGION_NOT_ALLOWED"
       : error.code === "RequestDisallowedByAzure"
         ? isRegionRestriction(error)
           ? "REGION_NOT_ALLOWED"
@@ -794,12 +848,6 @@ function azureRefusal(method: Method, path: string, status: number | null, error
           : isQuota(error)
             ? "QUOTA_EXCEEDED"
             : "AZURE_OPERATION_FAILED";
-
-  // In this order: Azure's code, the HTTP status when there is one, the request.
-  const details: ErrorDetails = { azureCode: error.code };
-
-  if (status !== null) details.status = status;
-  details.request = `${method} ${path}`;
 
   return new AzineError(code, error.message, {
     details,

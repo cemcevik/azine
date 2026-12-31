@@ -1,12 +1,10 @@
 // An App's sizing settings: optional fields of an `azine.json` entry, each
 // the Target it runs on takes. A field nobody wrote leaves Azure's value
 // alone on every deploy; a field written is set on every write of the App.
-// `azine app set` and the planned dashboard change them through
-// `setAppSettings`, and read them with `readAppSettings`, which gives
-// azine.json's value and Azure's side by side per field (the
-// dashboard's Drift offers either one).
-// Nothing here knows a Target's service: each Target's `sizing` reads and
-// writes its own fields.
+// `azine app set` changes them through
+// `setAppSettings`, and `readAppSettings` gives azine.json's value and Azure's
+// side by side per field. Nothing here knows a Target's service: each Target's
+// `sizing` reads and writes its own fields.
 
 import { appObject } from "./app-object.ts";
 import { memoryGi, memoryText, sameMemory } from "./container-apps-settings.ts";
@@ -55,8 +53,8 @@ export type SettingPair = { azine: SettingValue | null; azure: SettingValue | nu
 
 /**
  * Which side changed a field since azine last applied it (its `h=`): none,
- * `azine.json`, Azure, or both to different values: the planned
- * dashboard's input to offer "take Azure's or overwrite".
+ * `azine.json`, Azure, or both to different values, for a caller to offer "take
+ * Azure's or overwrite".
  */
 export type SettingChanged = "none" | "file" | "azure" | "both";
 
@@ -302,8 +300,8 @@ function sizedKind(target: Target): "container-app" | "function-app" {
  * The App's sizing as `azine.json` (`saved`) and Azure hold it, per field
  * its Target takes: Azure's null for a field Azure leaves unset, and every
  * one when the App isn't deployed (`deployed` false), with which side
- * changed it since azine last applied it (`settingsChanged`). What the
- * dashboard reads to show a value changed in Azure.
+ * changed it since azine last applied it (`settingsChanged`), so a caller can
+ * show a value changed in Azure.
  */
 export async function readAppSettings(arm: ArmClient, app: DeployedApp, saved: AppSettings): Promise<AppSettingsRead> {
   const target = targetNamed(app.target);
@@ -323,9 +321,8 @@ type ApplyDeps = Pick<EngineDeps, "clock" | "fetch" | "logger">;
 
 /**
  * Where an App's sizing is saved: what `azine.json` holds for it, and how
- * the caller writes the new sizing there. The CLI writes the file; the
- * dashboard writes its own copy (the engine decides what is saved and
- * when, and never touches a file itself).
+ * the caller writes the new sizing there. The CLI writes the file (the engine
+ * decides what is saved and when, and never touches a file itself).
  */
 export type AppSettingsStore = {
   /** The sizing `azine.json` holds for the App now. */
@@ -402,14 +399,13 @@ function mergedSettings(saved: AppSettings, given: AppSettings): AppSettings {
 }
 
 /**
- * An App's sizing changed: `azine app set`'s and the dashboard's one
- * function for the group. Refused before anything is read when the change
- * can't be written (`appSettingsChangeProblem`). For an App already
- * deployed, applies the fields given at once and waits until it runs with
- * them, then saves them through `store`, so `azine.json` never holds a value
- * Azure refused; for one never deployed, saves them only, and its first
- * deploy creates it with them. `whileApplying` wraps the apply (a terminal's
- * spinner).
+ * An App's sizing changed: the one function for the group, which `azine app
+ * set` calls. Refused before anything is read when the change can't be written
+ * (`appSettingsChangeProblem`). For an App already deployed, applies the fields
+ * given at once and waits until it runs with them, then saves them through
+ * `store`, so `azine.json` never holds a value Azure refused; for one never
+ * deployed, saves them only, and its first deploy creates it with them.
+ * `whileApplying` wraps the apply (a terminal's spinner).
  */
 export async function setAppSettings(
   arm: ArmClient,

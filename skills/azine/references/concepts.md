@@ -9,7 +9,17 @@ azine's screens, its `--json` output and these docs use the words below with one
 
 A project is a group of apps that azine deploys together. It holds one app or several, each in a folder of its own.
 
-Your first deploy writes `azine.json` in the project's root folder. Commit it. Your teammates' clones and GitHub Actions then deploy to the same project. `azine.json` records the project's ID, its apps, and where they run. It has the names of your environment variables, never their values. For each field, see the `azine.json` reference.
+Your first deploy asks for the project's name. azine names the project's resources in Azure after it, such as `rg-shop` for the project `shop`. You can't change the project's name later, because Azure can't rename the resources. To make the names follow your company's rules, see Naming conventions.
+
+The first deploy also writes `azine.json` in the project's root folder. Commit it. Your teammates' clones and GitHub Actions then deploy to the same project. `azine.json` records the project's ID, its apps, and where they run. It has the names of your environment variables, never their values. In a [template](#template), another file says where the project runs, and a clone alone doesn't deploy to it. For each field, see the `azine.json` reference.
+
+## Template
+
+A template is a project whose repository doesn't say where it is deployed, so its author can publish it. `azine template` makes a project a template, deployed or not, and `azine.json` then has the field `"template": true`.
+
+The project's Azure details are in `azine.local.json`, beside `azine.json`. These are its ID, its subscription and the names of its resources, for example. Git ignores the file. With it, `azine deploy` updates the project. Without it, `azine deploy` sets up a copy: a new project in your own Azure, with the same apps and settings.
+
+To publish a project, see Publish your repository without your Azure details. To deploy one that someone else published, see Deploy a copy of someone else's project.
 
 ## App and job
 
@@ -49,8 +59,8 @@ The plan is the list of changes that a command makes in Azure. `azine deploy` an
 ```text
   Plan  first deploy of acme-portal → production  · Contoso Platform · West Europe
   + Resource group      rg-acme-portal
-  + Resource group      rg-acme-portal-preview   for every Preview
-  + Log Analytics       cae-acme-logs
+  + Resource group      rg-acme-portal-preview  for every Preview
+  + Log Analytics       log-acme-portal
   + Container apps env  cae-acme
   …
   + Container app       acme-portal · port 8080

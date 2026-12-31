@@ -23,8 +23,7 @@ import type { NextStep } from "./next-step.ts";
 // login's rights at each scope once, and refuses with PERMISSION_DENIED
 // naming the first missing action before anything is written; a missing
 // endpoint approval alone is no refusal but the pending-approval flow. Pure
-// data in, pure data out around one read per scope, so the dashboard asks
-// the same question.
+// data in, pure data out around one read per scope.
 //
 // The role assignments a Plan needs go through here too: one the principal
 // already holds, at the resource or above it and under any name, is used
@@ -155,7 +154,7 @@ export type Granted = { actions: string[]; notActions: string[]; dataActions?: s
 /**
  * What the login may do at `scope`; null when it can't read that. ARM
  * answers a scope the login has no role on with an empty list, not a 403
- * (recorded 2026-11-08): `[]` is "nothing here", and only a refusal is "unknown".
+ * (observed 2026-11-08): `[]` is "nothing here", and only a refusal is "unknown".
  */
 export async function rightsAt(arm: ArmClient, scope: string): Promise<Granted | null> {
   const granted = await whenRefused(arm.get(`${scope}/providers/Microsoft.Authorization/permissions`, apiVersions.permissions, permissions), null);
@@ -466,10 +465,10 @@ function refusalOf(missing: readonly RightNeeded[]): AzineError {
 
 /**
  * The log entries of a wait for a grant (`#waitForGrant`), one schema for
- * the engine that writes them and for every reader: the CLI's screens and
- * the dashboard. `rights.waiting` as the wait starts: the grant's scope,
- * the place a person names it by (`placeOf`), its role assignment and when
- * the wait gives up; `rights.applied` once Azure applied it.
+ * the engine that writes them and for every reader, as the CLI's screens.
+ * `rights.waiting` as the wait starts: the grant's scope, the place a person
+ * names it by (`placeOf`), its role assignment and when the wait gives up;
+ * `rights.applied` once Azure applied it.
  */
 export const grantWaitEvent = z.discriminatedUnion("event", [
   z.object({ event: z.literal("rights.waiting"), scope: z.string(), group: z.string(), roleAssignmentId: z.string(), until: z.string() }),
@@ -671,7 +670,7 @@ export function deployRights(items: readonly PlanItem[], at: DeployScopes, hints
       const exists = items.some((other) => other.id.toLowerCase() === target.toLowerCase() && other.action !== "create");
       const readAt = exists ? target : readAtGroup(target);
       const push = item.kind === "push-grant";
-      const why = push ? "give your login Repository Contributor on the Project's repositories, to push its image" : "give your login Repository Catalog Lister, to list the registry's repositories";
+      const why = push ? `give your login ${builtInRole.repositoryContributor.name} on the Project's repositories, to push its image` : `give your login ${builtInRole.catalogLister.name}, to list the registry's repositories`;
 
       needs.push({
         action: assignAction,
@@ -843,8 +842,8 @@ function neededEntry(need: RightNeeded): Needed {
  * PERMISSION_DENIED's message, the one place its words live: with a role
  * assignment among what is missing, a line asking whoever owns the group to make them first, then
  * one line per entry, `<role> on <scope> for <identity>: <why>` (`on <scope> under <prefix>` for a
- * repository role narrowed to one); with
- * actions alone, today's single line naming the first.
+ * repository role narrowed to one); with actions alone, a single line naming
+ * the first.
  */
 function deniedMessage(first: Pick<RightNeeded, "action" | "scope" | "why">, needed: readonly Needed[]): string {
   const roleEntry = needed.find((entry) => "role" in entry);

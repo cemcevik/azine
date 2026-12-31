@@ -10,6 +10,11 @@ import { containerAppsTarget } from "./container-apps.ts";
 import { containerAppsJobTarget } from "./container-apps-job.ts";
 import { functionsTarget } from "./functions.ts";
 import { isJob } from "./app-object.ts";
+import { AzineError } from "./errors.ts";
+import { nameOf } from "./arm/resources.ts";
+import { appResourceChoice, appResourceName, functionAppChoices } from "./resource-names.ts";
+import { settledId } from "./settled-names.ts";
+import { productionStage } from "./stage.ts";
 
 import type { AppSort } from "./app-object.ts";
 import type { ArmClient } from "./arm/client.ts";
@@ -22,12 +27,15 @@ import type { AzureEnv } from "./env-change.ts";
 import type { EnvValue } from "./env-files.ts";
 import type { EnvScope } from "./env-holder.ts";
 import type { EnvStore, EnvWriter } from "./env-record.ts";
-import type { AppIdentity, PlanInput, PlanItem, ResourceKind, Tags } from "./plan.ts";
+import type { NamedApp, Naming } from "./resource-names.ts";
+import type { PlanInput, PlanItem, PlanNotice, ResourceKind, Tags } from "./plan.ts";
 import type { AppSettingName, AppSettings, AppSettingsApplied } from "./app-settings.ts";
 import type { DeployedApp } from "./env-apply.ts";
 import type { JobPlan } from "./job-spec.ts";
+import type { PlannedAddress } from "./planned-addresses.ts";
 import type { DriftColumn } from "./drift.ts";
 import type { ForcedAt } from "./container-apps.ts";
+import type { AppAddresses } from "./internal-app.ts";
 
 import type { TargetName } from "./target-names.ts";
 import type { LoginConfig } from "./easy-auth.ts";
@@ -69,10 +77,14 @@ export type AppPlace = {
   job?: JobPlan | undefined;
   /** The sizing azine.json holds for the App, which the Plan compares with what Azure has on every deploy; absent when it holds none. */
   settings?: AppSettings | undefined;
+  /** The App's keys that stand for another App's address, as this deploy settled them against its env: one to write changes the App. */
+  addresses?: PlannedAddress[] | undefined;
   /** The Drift column the Plan settles the App resource's fingerprinted fields in; absent: none settled, `azine.json` applies as it is. */
   drift?: DriftColumn | undefined;
   /** What a Target's forced settings follow, as far as the Plan knows them before the build: the App's port, its identity, its registry's login server. One it doesn't know isn't compared. */
   forced?: ForcedAt | undefined;
+  /** The App is an ASP.NET Core one whose sign-in keys Azure keeps (sign-in-keys.ts). */
+  keepsKeys?: true | undefined;
 };
 
 /** What the App runs with besides its image. */
@@ -86,20 +98,25 @@ export type AppSpec = {
   port: number;
   /** The env keys a new App is created with, as secrets with the record of them written by `by`; never written to one that exists (env push changes it). */
   env?: { keys: EnvValue[]; by: EnvWriter };
+  /** The keys that stand for another App's address, to write on an App that exists (a new one's are among `env`'s), and who writes them. */
+  addresses?: { keys: EnvValue[]; by: EnvWriter };
   /** The sizing `azine.json` holds for the App: each field present is set, each absent kept as Azure has it (Azure's default on a new App). */
   settings?: AppSettings;
+  /** The App gets no public address: only its Environment's other Apps reach it. */
+  internal?: true;
 };
 
-/** What azine reads back about a running App: its URL, the revision it serves, and the image that revision runs. */
-export type AppStatus = {
+/** What azine reads back about a running App: where it is reached (`url` null for one only its Environment's other Apps reach), the revision it serves, and the image that revision runs. */
+export type AppStatus = AppAddresses & {
   id: string;
   name: string;
-  url: string | null;
   revision: string | null;
   image: string | null;
   provisioningState: string | null;
   /** The App's latest revision, ready or not: the one `health` reads. */
   latestRevision: string | null;
+  /** Its resource's tags, which say whose App it is. */
+  tags: Tags;
 };
 
 /**
@@ -113,8 +130,8 @@ export type AppHealth = { state: "healthy" | "unhealthy" | "updating" | "failed"
 
 type Clock = Pick<EngineDeps, "clock">;
 
-/** An App the env commands reach: its own resource's ID (as `appId` made it), that resource's name, and the App's name in `azine.json`. */
-export type EnvApp = { id: string; name: string; app: string };
+/** An App the env commands reach: its own resource's ID (as `appId` made it), that resource's name, the App's name in `azine.json`, and its Project's ID. */
+export type EnvApp = { id: string; name: string; app: string; projectId: string };
 
 /**
  * The App's env as its Target first reads it, without values (what a
@@ -187,15 +204,15 @@ export type Target = {
   /** The ID of the App's own resource named `name` in the resource group `groupId`: where a caller gets one when no Plan holds it. */
   appId(groupId: string, name: string): string;
   /** The App's Plan resource, as the Plan wants it. */
-  plan(arm: ArmClient, project: AppIdentity, where: AppPlace): Promise<PlanInput>;
-  /** The image the App serves before a deploy changes it, or null when it serves none. */
-  servedImage(arm: ArmClient, app: Pick<PlanItem, "id">): Promise<string | null>;
+  plan(arm: ArmClient, project: NamedApp, where: AppPlace): Promise<PlanInput>;
+  /** The image the App serves before a deploy changes it, or null when it serves none, or isn't the Project's. */
+  servedImage(arm: ArmClient, app: { id: string; projectId: string }): Promise<string | null>;
   /** The images the App ran from the registry whose images start with `prefix`. */
   ranImages(arm: ArmClient, appId: string, prefix: string): Promise<RanImage[]>;
-  /** Creates or updates the App to run `spec`, sending the write again while Azure can't pull its image yet (`granted`: when its pull right was given), each wait logged to `deps.logger` (`pullWaitEvent`). */
-  deploy(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "logger">, item: PlanItem, spec: AppSpec, granted: PullGrant): Promise<void>;
-  /** Waits until the App's new revision is healthy and served; returns it and the App's address. `app` names the App in what a failure says (its own resource's name when absent). */
-  waitHealthy(arm: ArmClient, deps: Clock, cloud: CloudProfile, item: Pick<PlanItem, "id" | "name">, run: { firstDeploy: boolean; app?: string; path?: string }): Promise<{ revision: string; fqdn: string | null }>;
+  /** Creates or updates the App to run `spec`, sending the write again while Azure can't pull its image yet (`granted`: when its pull right was given), each wait logged to `deps.logger` (`pullWaitEvent`); returns what the person is to be told. */
+  deploy(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "logger">, item: PlanItem, spec: AppSpec, granted: PullGrant): Promise<PlanNotice[]>;
+  /** Waits until the App's new revision is healthy and served; returns it, the App's address, and whether only its Environment's other Apps reach it (`internal`). `app` names the App in what a failure says (its own resource's name when absent). */
+  waitHealthy(arm: ArmClient, deps: Clock, cloud: CloudProfile, item: Pick<PlanItem, "id" | "name">, run: { firstDeploy: boolean; app?: string; path?: string }): Promise<{ revision: string; fqdn: string | null; internal?: boolean }>;
   /** Waits until the App's URL answers; returns the status it answered with. */
   urlAnswers(deps: Pick<EngineDeps, "clock" | "fetch" | "logger">, cloud: CloudProfile, fqdn: string, served: { revision: string; previousImage: string | null }): Promise<number>;
   /** The App as Azure has it, or null when it doesn't exist. `id` as `appId` or the Plan made it. */
@@ -205,12 +222,12 @@ export type Target = {
   /** Destroy's step for the App. `id` as `appId` or the Plan made it. */
   destroy(arm: ArmClient, id: string): Promise<void>;
   /** Destroy's read of the App's own resources but its identity (and the identity's roles), in the order destroy removes them, the App's own resource first. */
-  ownForDestroy(arm: ArmClient, project: AppIdentity, at: OwnAt): Promise<OwnResource[]>;
+  ownForDestroy(arm: ArmClient, project: NamedApp, at: OwnAt): Promise<OwnResource[]>;
   /** The env commands' reads and writes of the App. */
   env: {
     /** Where the App's env is kept: a Container App's secrets, a Function App's app settings. */
     readonly store: EnvStore;
-    /** The App's env without values; null when the App doesn't exist, or its create failed before it ever ran (a deploy creates it again). */
+    /** The App's env without values; null when the App doesn't exist or isn't the Project's, or its create failed before it ever ran (a deploy creates it again). */
     read(arm: ArmClient, app: EnvApp): Promise<EnvRead | null>;
     /** Sends a change's `body`, as the env read gave the change (`EnvChange`). */
     write(arm: ArmClient, deps: Pick<EngineDeps, "clock">, app: Pick<DeployedApp, "id" | "name">, body: Json): Promise<void>;
@@ -231,11 +248,11 @@ export type Target = {
   sizing?: {
     /** What a terminal shows while `app set` applies the change to the App `app`. */
     applying(app: string): string;
-    /** Each sizing field Azure holds for the App, and its resource's tags (`h=`, the settings read's `changed`); null when it doesn't exist, or its create failed before it ever ran. */
+    /** Each sizing field Azure holds for the App, and its resource's tags (`h=`, the settings read's `changed`); null when it doesn't exist or isn't the Project's, or its create failed before it ever ran. */
     read(arm: ArmClient, app: DeployedApp): Promise<{ sizing: AppSettings; tags: Tags } | null>;
     /**
      * Sets `settings`, keeping every other field as Azure has it, and waits
-     * until the App runs with them; null when the App doesn't exist. The
+     * until the App runs with them; null when `read` gives none. The
      * resource's `h=` moves with them (`withSettingsFingerprint`). `check`
      * gets the sizing Azure holds, from the read the write makes anyway,
      * before anything is sent, and throws to refuse it.
@@ -307,7 +324,31 @@ export function targetOf(app: { target?: TargetName | undefined; kind?: AppSort 
   return isJob(app) ? containerAppsJobTarget : targetNamed(app.target ?? defaultTarget);
 }
 
-/** The ID of an `azine.json` App's own resource in the group `groupId`, as its Target names it: `containerApp` when the entry names one, else the App's name. */
-export function appResourceId(app: { name: string; containerApp?: string | undefined; target?: TargetName | undefined; kind?: AppSort | undefined }, groupId: string): string {
-  return targetOf(app).appId(groupId, app.containerApp ?? app.name);
+/** The ID of an `azine.json` App's own resource in the group `groupId`, as its Target names it: `containerApp` when the entry names one, else its convention's name. */
+export async function appResourceId(naming: Naming, app: { name: string; containerApp?: string | undefined; target?: TargetName | undefined; kind?: AppSort | undefined }, groupId: string): Promise<string> {
+  return targetOf(app).appId(groupId, await appResourceName(naming, app));
+}
+
+/**
+ * An App of `azine.json` as a command reaches it in production's group
+ * `groupId`: by the name `azine.json` saves for its own resource, else by the
+ * one that holds there, as a deploy finds it (with a hash where something
+ * else has the convention's), which reads the resource of that name.
+ */
+export async function deployedApp(arm: ArmClient, naming: Naming, app: { name: string; containerApp?: string | undefined; target?: TargetName | undefined; kind?: AppSort | undefined }, groupId: string): Promise<DeployedApp> {
+  const target = targetOf(app);
+  const { projectId } = naming;
+  const idOf = (name: string) => target.appId(groupId, name);
+  const apiVersion = kindAccessOf(target.kind)?.apiVersion;
+
+  if (apiVersion === undefined) throw new AzineError("INTERNAL_ERROR", `No api-version reads a ${target.resource}`);
+
+  const choice =
+    target.kind === "function-app" && app.containerApp === undefined
+      ? (await functionAppChoices(naming, { stage: productionStage, app: app.name }, nameOf(groupId))).site
+      : await appResourceChoice(naming, { name: app.name, containerApp: app.containerApp, job: isJob(app) });
+
+  const id = await settledId(arm, choice, { idOf, apiVersion, projectId });
+
+  return { target: target.name, id, name: nameOf(id), app: app.name, projectId };
 }

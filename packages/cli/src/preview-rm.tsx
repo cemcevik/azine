@@ -1,5 +1,5 @@
 import { printJson } from "./json-print.ts";
-import { ArmClient, AzineError, destroyChangesAzure, graphClient, nameOf, plain, plural, planPreviewLogins, planPreviewRemove, previewHosts, previewStage, projectOf, removedCounts, stagePlace, withPreviewLogins } from "@azine/engine";
+import { ArmClient, AzineError, destroyChangesAzure, graphClient, nameOf, plain, plural, planPreviewLogins, planPreviewRemove, previewHosts, previewStage, projectOf, removedCounts, withPreviewLogins, registrationOwner, previewPlace, linkedPreviewGroup, namingOf } from "@azine/engine";
 import { Box, Text } from "ink";
 
 import { previewRemovalLogins } from "./preview-access.tsx";
@@ -28,7 +28,7 @@ import type { Continues, DestroyResult } from "./deploy-state.ts";
 import type { DestroyHandover } from "./driver.ts";
 import type { Login } from "./login/logins.ts";
 import type { FinishContext } from "./run-in-driver.ts";
-import type { DestroyItem, DestroyPlan, Leftovers, Link, PreviewStage } from "@azine/engine";
+import type { DestroyItem, DestroyPlan, Leftovers, Link, PreviewStage, RegistrationNaming } from "@azine/engine";
 
 // `azine preview rm [--branch <name>]`: the branch's Preview goes, its Apps
 // and their images, read and deleted only in the Preview group and the
@@ -63,7 +63,6 @@ export async function previewRm(invocation: Invocation): Promise<number | void> 
   }
 
   const stage = await previewStage(link.projectId, branch.branch);
-  const place = stagePlace(link, stage);
   const app = stage.name;
 
   // One deploy or destroy of a Project at a time on this machine, checked before anything else.
@@ -79,7 +78,8 @@ export async function previewRm(invocation: Invocation): Promise<number | void> 
 
   printContinuing(invocation, "destroy", continues);
 
-  const login = await loginForSubscription(invocation, projectOf(link), place.subscription);
+  const login = await loginForSubscription(invocation, projectOf(link), link.stages.production.subscription);
+  const place = previewPlace(link, (await linkedPreviewGroup(new ArmClient(armDeps(invocation, login.credential), invocation.cloud), link)).name);
 
   // A closed pull request's run checks CI's rights before anything is read for the removal.
   await checkCiRightsFor(invocation, login, link, place, stage.kind);
@@ -106,7 +106,7 @@ export async function previewRm(invocation: Invocation): Promise<number | void> 
   const confirmed = given || values.yes === true;
 
   if (invocation.interactive) {
-    printPreviewPlan(io, plan, place.resourceGroup, others, link.name);
+    printPreviewPlan(io, plan, place.resourceGroup, others, namingOf(link));
 
     if (!confirmed) await confirmNoByDefault(io, `Remove the Preview of ${plain(stage.branch)}?`, new Cancelled("Aborted.", "Nothing was deleted."));
   } else if (!confirmed) {
@@ -149,12 +149,12 @@ export async function previewRm(invocation: Invocation): Promise<number | void> 
  * alone, each request in `log`. `preview rm` and `preview prune` share it.
  */
 export async function planRemoval(invocation: Invocation, link: Link, stage: PreviewStage, login: Login, log: DeployLog, leftovers?: Leftovers): Promise<{ plan: DestroyPlan; others: string[] }> {
-  const place = stagePlace(link, stage);
   const arm = new ArmClient({ ...armDeps(invocation, login.credential), logger: log.logger }, invocation.cloud);
+  const place = previewPlace(link, (await linkedPreviewGroup(arm, link)).name);
 
   const removal = await planPreviewRemove(
     arm,
-    link.projectId,
+    namingOf(link),
     stage,
     {
       subscription: place.subscription,
@@ -163,6 +163,7 @@ export async function planRemoval(invocation: Invocation, link: Link, stage: Pre
       region: place.region,
       environment: place.environment,
       registry: place.registry,
+      tags: link.tags,
     },
     (registry, prefix) => new RegistryClient(registry.loginServer, invocation.cloud, login.credential, invocation.io.fetch, "destroy").taggedUnder(prefix),
   );
@@ -231,7 +232,7 @@ const labelWidth = 16;
 const labels: Partial<Record<DestroyItem["kind"], string>> = { "container-app": "Container app", images: "Images", "env-values": "Env values" };
 
 /** The Plan: each App and the images going, then what stays: production, the other Previews, the Preview group. */
-function printPreviewPlan(io: Io, plan: DestroyPlan, group: string, others: string[], project: string): void {
+function printPreviewPlan(io: Io, plan: DestroyPlan, group: string, others: string[], project: RegistrationNaming): void {
   const branch = plan.stage.kind === "preview" ? plan.stage.branch : plan.app;
   const uris = redirectUriRows(plan, project);
 
@@ -294,7 +295,7 @@ function rowText(plan: DestroyPlan, item: DestroyItem): string {
  * per callback the removal takes off (a Preview's gone before it marked
  * so), and `=` for one it keeps, the login having no right to change it.
  */
-function redirectUriRows(plan: DestroyPlan, project: string): { uri: string; label: string; registration: string; kept: boolean; note: string | null }[] {
+function redirectUriRows(plan: DestroyPlan, project: RegistrationNaming): { uri: string; label: string; registration: string; kept: boolean; note: string | null }[] {
   const removed = (plan.registrations ?? []).flatMap((row) =>
     row.keepIfRefused === true ? row.redirectUris.map((uri) => ({ uri, label: callbackLabel(uri), registration: registrationWords(row.name, row.madeByAzine, project), kept: false, note: row.gone?.includes(uri) === true ? "its Preview is gone" : null })) : [],
   );
@@ -310,12 +311,12 @@ export function callbackLabel(uri: string): string {
 }
 
 /** A registration as the screens name it: `shop's app registration` for the Project's azine made, `web's app registration` for an App's own, a brought one by its name. */
-export function registrationWords(name: string, madeByAzine: boolean, project: string): string {
+export function registrationWords(name: string, madeByAzine: boolean, project: RegistrationNaming): string {
   if (!madeByAzine) return name;
 
-  if (name === `azine-${project}`) return `${project}'s app registration`;
+  const owner = registrationOwner(name, project);
 
-  return name.startsWith(`azine-${project}-`) ? `${name.slice(`azine-${project}-`.length)}'s app registration` : name;
+  return owner === null ? name : `${owner}'s app registration`;
 }
 
 /** `production, 2 other Previews, rg-shop-preview`. */

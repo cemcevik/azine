@@ -37,15 +37,15 @@ In your project's folder, run:
 azine ci init
 ```
 
-azine shows everything it will create and asks you to confirm:
+azine asks whether to make previews and how people sign in to them. If your company requires a tag that `azine.json` has no value for, azine asks for that too. Then it shows everything it will create and asks you to confirm. Press Esc to go back one question; your other answers stay.
 
 ```text azine-names=skip
   Plan
-  + Preview group shop-preview             for every Preview
-  + Identity      id-preview-<hash8>      every Preview's · Repository Reader on shopacr
-  + CI identity   id-ci-prod-<hash8>      shop           trusts pushes to main
-  + CI identity   id-ci-preview-<hash8>   shop-preview   trusts pull requests
-  + CI role       azine CI <uuid>   shop, shop-preview
+  + Preview group rg-parcel-preview      for every Preview
+  + Identity      id-parcel-preview      every Preview's · Container Registry Repository Reader on shopacr
+  + CI identity   id-parcel-ci           shop                trusts pushes to main
+  + CI identity   id-parcel-ci-preview   rg-parcel-preview   trusts pull requests
+  + CI role       azine CI <uuid>   shop, rg-parcel-preview
   …
   + Workflow      .github/workflows/azine.yml
   ? Apply? (y/N)
@@ -53,12 +53,15 @@ azine shows everything it will create and asks you to confirm:
 
 The `Identity` row is the managed identity your previews run as: an identity in Azure whose credentials Azure manages. azine creates this identity and your previews' resource group only when they don't exist yet. The two `CI identity` rows are the identities the workflow signs in as.
 
-When it finishes, commit and push `.github/workflows/azine.yml` together with `azine.json`.
+If your repository is public, anyone can read your Azure details in `azine.json` and the workflow. To keep them out, run `azine template` before you commit. It [saves them as GitHub secrets](#keep-your-azure-details-out-of-the-workflow).
+
+When `azine ci init` finishes, commit and push `.github/workflows/azine.yml` together with `azine.json`.
 
 > **Good to know:**
 >
 > - Your first production deploy in a terminal asks whether to set up GitHub Actions in the same step, if your project's folder has a remote on github.com.
 > - azine reads your repository's numeric IDs and its default branch from GitHub, for the trust rules below. It uses your GitHub login from `gh`, `GH_TOKEN`, or `GITHUB_TOKEN`, and asks before it uses one of them for the first time on your computer.
+> - Your GitHub login must be able to push to the repository. For a clone of someone else's project, make a repository of your own.
 
 ## What access the workflow gets
 
@@ -86,9 +89,9 @@ The workflow runs one command for each event. Before it, the job checks out your
 `azine-action` installs azine on a Linux x64 or arm64 runner and checks the binary against its release's checksums and its attestation:
 
 ```yaml
-      - uses: cemcevik/azine-action@8d85001ae5311d7c2d611e36094d87697bddb5cb # v1.0.2
+      - uses: cemcevik/azine-action@404c7fd339ab3e334a98c7b6b5940250a71c7df5 # v1.0.3
         with:
-          version: "0.10.0"
+          version: "0.1.4"
           client-id: <uuid>
           tenant-id: <uuid>
 ```
@@ -103,11 +106,73 @@ The workflow file gives each job that runs azine the `pull-requests: write` perm
 
 Pull requests from forks and from Dependabot get no preview: the workflow skips them. A fork's run gets no token from GitHub to sign in to Azure with, and GitHub runs a Dependabot pull request as if it came from a fork.
 
+### Copies of your repository
+
+The workflow runs only in the repository that you set up. In a fork or another copy, GitHub skips its jobs, so a copy never deploys to your project. The owner of a copy sets up a workflow of their own: see Deploy a copy of someone else's project.
+
 ### Changes made in the Azure portal
 
 When someone changed a setting in the Azure portal, a workflow run keeps Azure's value. If `azine.json` changed that setting too, the value in `azine.json` wins. A workflow run has no terminal to ask you which value to keep.
 
 A workflow run leaves `azine.json` as it is. The next time you deploy production from your computer, azine shows the change again and writes it into the file. Commit the file then. For the rules on your computer, see Deploy changes.
+
+## Keep your Azure details out of the workflow
+
+After `azine template`, neither `azine.json` nor the workflow file says where your project is deployed. The workflow reads that from secrets of your GitHub repository:
+
+| Secret | What it holds |
+| --- | --- |
+| `AZINE_LOCAL_FILE` | Your `azine.local.json`, the file that says where your project is deployed |
+| `AZINE_TENANT_ID` | The ID of your Entra tenant |
+| `AZINE_CLIENT_ID` | The client ID of the production CI identity |
+| `AZINE_PREVIEW_CLIENT_ID` | The client ID of the previews' CI identity, if you make previews |
+
+None of them is a password or a key. If you set up GitHub Actions before you ran `azine template`, that command saves them and changes the workflow. Otherwise, `azine ci init` saves them. Commit the workflow together with `azine.json`.
+
+### The GitHub login you need
+
+To save secrets, azine needs one of these GitHub logins:
+
+- The login of the GitHub CLI, from `gh auth login`
+- A classic personal access token with the `repo` scope
+- A fine-grained personal access token with read and write access to **Secrets** on the repository. To [put the details back](#put-the-details-back), add read access to **Contents**
+
+### When azine.local.json changes
+
+When a deploy changes `azine.local.json`, for example because it added an app, azine tells you. Save the file for the workflow again:
+
+```sh
+azine ci update
+```
+
+Then send the new file to your team. Don't send it earlier, because the command changes the file too.
+
+If a teammate saved a newer file for the workflow, azine asks before it replaces that one. Answer no, because yours may lack an app or a setting. Get the newest file from your teammate, then run the command again.
+
+### What the workflow's logs show
+
+Anyone can read the workflow logs and pull request comments of a public repository. After `azine template`, azine shows `***` there in place of these details:
+
+- IDs, such as those of your subscription and your tenant
+- The names of your Azure resources, such as resource groups and the registry
+- The address ranges of your virtual networks
+
+To see them when a run fails, run the failed command on your computer.
+
+Some details stay visible:
+
+- **An app's name and URL.** The URL also shows the Azure region.
+- **The address of an app's sign-in page.** It holds your tenant ID and a client ID.
+- **Tags and naming conventions**, if the log shows them.
+- **Logs, comments and commits from before `azine template`.** To leave them behind, publish from a new repository.
+- **What other tools print**, such as your build.
+
+### Put the details back
+
+`azine template --undo` puts the details back into `azine.json` and the workflow. Run it twice, because the workflow needs the secrets until its new version is on GitHub:
+
+1. Run `azine template --undo`, then commit and push `azine.json` and the workflow together.
+2. Run `azine template --undo` again when both are on your default branch. It deletes the secrets.
 
 ## Change the setup
 
@@ -118,7 +183,7 @@ To change the setup, run `azine ci init` again with a flag:
 | `--previews off` | Sets up production only, without a CI identity for previews |
 | `--runner <label>` | Runs the jobs on runners with that label, such as `self-hosted`. The default is `ubuntu-latest` |
 
-azine saves your choices in the `ci` field of `azine.json`. When you run `azine ci init` again, pass only the flags you want to change. If your apps have a sign-in, `azine ci init` has three more flags that choose how previews sign people in. `azine ci init` lists them.
+azine saves your choices in the `ci` field of `azine.json`. When you run `azine ci init` again, pass only the flags you want to change. If your apps have a sign-in, `azine ci init` also creates app registrations for their previews, separate from production's. For an app that's open only to people you add, or in a tenant that lets nobody approve apps for themselves, the previews' registration needs an administrator's approval, which azine gives if your login is allowed to. To choose who can open the previews, see Choose who can open your previews. To see how their sign-in works, and the risk of each flag that changes it, see Sign-in for each preview.
 
 ## Set up from a script
 
@@ -129,6 +194,8 @@ azine ci init --yes --github-login gh
 ```
 
 `--github-login gh` uses your GitHub login from `gh`, and `--github-login env` uses `GH_TOKEN` or `GITHUB_TOKEN`. Without `--yes`, the command stops with `CONFIRM_REQUIRED` and changes nothing. Without `--github-login`, it stops with `GITHUB_CONSENT_REQUIRED` when it finds a GitHub login that you haven't approved on your computer.
+
+If an app in production is open only to people you add, also say who can open its previews: `--preview-people production` for the same people, or `--preview-people me` for you alone. Without it, the command stops with `CHOICE_REQUIRED`.
 
 ## Keep the workflow up to date
 
@@ -161,7 +228,7 @@ To remove previews for pull requests and keep production's workflow, run:
 azine ci init --previews off
 ```
 
-azine removes the previews' CI identity, its trust rule, and its role assignments.
+azine removes the previews' CI identity, its trust rule, and its role assignments. It also deletes the app registrations that it created for the previews.
 
 To remove the whole setup, run `azine destroy`. `azine destroy` deletes your whole project in Azure, your apps included. Along with the project, it deletes:
 
@@ -169,14 +236,42 @@ To remove the whole setup, run `azine destroy`. `azine destroy` deletes your who
 - Their trust rules
 - The CI role
 - The CI role's assignments
+- The app registrations that azine created
 
 `azine destroy` leaves `.github/workflows/azine.yml` in your repository. Delete the file, commit, and push. Otherwise its runs fail, because they can no longer sign in to Azure.
 
 ## Troubleshooting
 
+### `client-id` or `tenant-id` is empty
+
+The job stopped in `azine-action`, before azine ran, because the workflow gave it no ID. Nothing changed in Azure. Choose what fits:
+
+- **The workflow reads the IDs from [secrets of your GitHub repository](#keep-your-azure-details-out-of-the-workflow).** Check in the repository's settings that the secrets are there. If one is missing or empty, run `azine ci update` on a computer that has `azine.local.json`, then run the job again.
+- **The workflow holds the IDs itself.** Run `azine ci update`, then commit the workflow file it writes.
+- **The run is for a pull request from a fork or from Dependabot.** GitHub doesn't pass your repository's secrets to these runs. The workflow that azine writes [skips them](#forks-and-dependabot).
+- **The repository is your own copy of someone else's project.** Run `azine ci init` to set up a workflow of its own.
+
+### `CHOICE_REQUIRED` for a tag
+
+An Azure Policy, a rule that Azure enforces, requires a tag that has no value in `azine.json`. A workflow run and a command without a terminal can't ask for the value, so they stop before they change anything. Run `azine deploy --tag <name>=<value>` on your computer, then commit `azine.json`. In a terminal, `azine deploy`, `azine ci init` and `azine ci update` ask for the value and save it. See Tags your company requires.
+
 ### `GITHUB_OIDC_UNAVAILABLE`
 
 The workflow run got no token from GitHub. Check that the job has the `id-token: write` permission and installs azine with `azine-action`.
+
+### `GITHUB_SECRETS_IN_USE`
+
+The repository's secrets belong to a deployed project, and azine can't tell whether that's the project in your folder. Choose what fits:
+
+- **Your folder is a copy of someone else's project.** Make a repository of your own, then run `azine ci init` there.
+- **It's the same project.** Get the newest `azine.local.json` from a teammate, then run `azine ci update`.
+- **This project should replace the other one.** Run `azine ci init --replace-secrets`. The repository then stops deploying the other one.
+
+### `LOCAL_FILE_OUTDATED`
+
+Your `azine.local.json` is older than the workflow's, or lacks an app that `azine.json` lists. Get the newest file from a teammate, put it beside `azine.json`, then run the command again. If a workflow run stopped, run `azine ci update` on a computer that has the newest file, then run the job again.
+
+If the error says that the workflow's copy may be newer, and nobody has a newer file than yours, run `azine ci update --replace-secrets`. The workflow then loses what only the newer file had, such as a tag.
 
 ### `CI_VERSION_OLDER`
 

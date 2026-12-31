@@ -1,6 +1,6 @@
 import { isAssignmentKind, nameOf } from "@azine/engine";
 
-import type { DestroyKind, PlanItem, ResourceKind } from "@azine/engine";
+import type { DestroyKind, NamingKind, PlanItem, ResourceKind } from "@azine/engine";
 
 // What the screens call each kind of resource: one place, so a deploy's
 // and a destroy's checklists, and the Plans, name a resource alike.
@@ -25,7 +25,7 @@ export const rowLabels: Record<ResourceKind | DestroyKind, string> = {
   "list-grant": "List access",
   reader: "Reader",
   "holder-environment": "Holder environment",
-  "env-holder": "Env holder",
+  "env-holder": "Env storage",
   "env-values": "Env values",
   images: "Images",
   "build-tools": "Build tools",
@@ -39,7 +39,7 @@ export const rowLabels: Record<ResourceKind | DestroyKind, string> = {
   "ci-role": "CI role",
 };
 
-/** A deploy Plan's row label: the longer names the first-deploy prototype's Plan gives a person meeting these resources. */
+/** A deploy Plan's row label: longer names, for a person meeting these resources. */
 export const planLabels: Record<ResourceKind, string> = {
   provider: "Register",
   "resource-group": "Resource group",
@@ -60,7 +60,7 @@ export const planLabels: Record<ResourceKind, string> = {
   "list-grant": "List access",
   reader: "Reader",
   "holder-environment": "Holder environment",
-  "env-holder": "Env holder",
+  "env-holder": "Env storage",
   "build-tools": "Build tools",
   "container-app": "Container app",
   job: "Container apps job",
@@ -72,16 +72,15 @@ export const planLabels: Record<ResourceKind, string> = {
 
 /**
  * An App identity's pull right by the registry's mode:
- * AcrPull in a classic registry, its row labelled by the role as before;
- * in one in ABAC mode, Pull access beside the login's Push and List
- * access, its detail naming the role (`pullRole`). The labels stay as
- * wide as before, so no column moves.
+ * AcrPull in a classic registry, its row labelled by the role; in one in ABAC
+ * mode, Pull access beside the login's Push and List access, its detail naming
+ * the role (`pullRole`).
  */
 function pullLabel(item: { kind: string; name: string }): string | null {
   return item.kind === "pull-grant" && pullRole(item) !== "" ? "Pull access" : null;
 }
 
-/** The role an ABAC registry's pull right names at the start of its detail (`Repository Reader `); empty for AcrPull, which its label names. */
+/** The role an ABAC registry's pull right names at the start of its detail (`Container Registry Repository Reader `); empty for AcrPull, which its label names. */
 export function pullRole(item: { kind: string; name: string }): string {
   return item.kind === "pull-grant" && item.name !== "" && item.name !== "AcrPull" ? item.name : "";
 }
@@ -106,6 +105,11 @@ export function rowLabel(item: { kind: ResourceKind | DestroyKind; name: string 
 /** A kind's checklist label as a finish names it, or the kind itself for one `rowLabels` doesn't know (a log another version wrote). */
 export function kindLabel(kind: string): string {
   return Object.entries(rowLabels).find(([known]) => known === kind)?.[1] ?? kind;
+}
+
+/** A kind in a Plan printed off a terminal, on 15 columns; a longer one (`staging-registry`) keeps two spaces before the name. */
+export function kindColumn(kind: string): string {
+  return kind.length < 15 ? kind.padEnd(15) : `${kind}  `;
 }
 
 /** Where a role assignment is given: the last segment of the resource its ID sits on. */
@@ -172,3 +176,23 @@ export function triggersMade(items: readonly PlanItem[], onlyApp: string, portal
 export function triggerLines(made: readonly TriggerMade[]): string[] {
   return made.flatMap((job) => [`✓ ${job.name}: trigger set in Azure · starts only with azine job run, or by a trigger you set in the Azure portal`, `  portal: ${job.portal}`]);
 }
+
+/** What `azine defaults` calls each kind that has a naming convention; its key (`resourceGroup`) is for `azine.json` and `azine defaults set`. */
+export const namingLabels: Record<NamingKind, string> = {
+  resourceGroup: rowLabels["resource-group"],
+  environment: "Container apps environment",
+  registry: rowLabels.registry,
+  logAnalytics: rowLabels["log-analytics"],
+  vnet: rowLabels["virtual-network"],
+  containerApp: rowLabels["container-app"],
+  job: rowLabels.job,
+  functionApp: rowLabels["function-app"],
+  functionPlan: rowLabels["functions-plan"],
+  storageAccount: rowLabels["storage-account"],
+  identity: "App identity",
+  previewIdentity: "Previews' identity",
+  ciIdentity: rowLabels["ci-identity"],
+  envHolder: rowLabels["env-holder"],
+  appRegistration: "Sign-in for whole tenant",
+  limitedAppRegistration: "Sign-in for chosen people",
+};

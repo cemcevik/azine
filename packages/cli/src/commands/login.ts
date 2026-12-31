@@ -47,6 +47,7 @@ export const loginCommands = {
       AUTH_REQUIRED: loginCommandSignInHint,
       AUTH_FAILED: "check the tenant, client ID and credential, then run azine login again",
       LOGIN_DELETED: "run azine login --service-principal with the credentials of a different service principal. Or ask your user to sign in a different way in azine login. azine cannot renew this login",
+      SUBSCRIPTION_NOT_ACCESSIBLE: loginErrors.SUBSCRIPTION_NOT_ACCESSIBLE,
       MFA_REQUIRED: loginErrors.MFA_REQUIRED,
       NETWORK_UNREACHABLE: loginErrors.NETWORK_UNREACHABLE,
       PERMISSION_DENIED: loginErrors.PERMISSION_DENIED,

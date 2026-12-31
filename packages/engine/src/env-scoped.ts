@@ -5,9 +5,8 @@
 // Development values on the env holder; each running Preview holds copies,
 // written here without a redeploy. A branch's own value wins over the
 // all-Previews one, so a change to the all-Previews value leaves alone the
-// Previews of branches that have their own. Everything is checked before
-// the first write. In the engine, so the dashboard changes env the same
-// way.
+// Previews of branches that have their own. Everything is checked before the
+// first write.
 
 import { readDeployedEnv, writeEnvChange } from "./env-apply.ts";
 import { nameOf } from "./arm/resources.ts";
@@ -52,12 +51,11 @@ export type ScopedApplied = {
  * App's running Previews, and each key's scopes as azine.json records them
  * (a key with none recorded is Production's alone).
  */
-export type ScopedAt = { production: DeployedApp; holder: string; projectId: string; previews: RunningPreview[]; scopes: Record<string, readonly EnvScope[]> };
+export type ScopedAt = { production: DeployedApp; holder: string; projectId: string; previews: RunningPreview[]; scopes: Record<string, readonly EnvScope[]>; /** The address a key stands for in a Preview, for one that stands for another App's: what its branch's own value gives way to once it goes. */ addressIn?: (name: string, stage: PreviewStage) => EnvValue | undefined };
 
 type ApplyDeps = Pick<EngineDeps, "clock" | "fetch" | "logger">;
 
-// The scope rules: pure, so the CLI and the dashboard's env editor apply
-// the same ones.
+// The scope rules: pure, so every caller applies the same ones.
 
 /** Each key's scopes as azine.json's `apps[].env` records them, by key name; a key with none is Production's alone. */
 export type KeyScopes = Record<string, EnvScope[]>;
@@ -153,6 +151,46 @@ export function scopesOf(scopes: Readonly<Record<string, readonly EnvScope[]>>, 
 /** Whether a key's value goes to production's App. */
 export function isOnProduction(scopes: Readonly<Record<string, readonly EnvScope[]>>, name: string): boolean {
   return scopesOf(scopes, name).includes("production");
+}
+
+/** Keys with where each applies, as a sentence: `A applies to Production, B to Production and Preview`. */
+function whereKeysApply(keys: readonly { name: string; scopes: readonly EnvScope[] }[]): string {
+  return keys.map((key, index) => `${key.name} ${index === 0 ? "applies to" : "to"} ${key.scopes.map((scope) => scopeNames[scope]).join(" and ")}`).join(", ");
+}
+
+/** The keys with their scopes, as a refusal names them. */
+function withScopes(names: readonly string[], recorded: Readonly<KeyScopes>): { name: string; scopes: EnvScope[] }[] {
+  return names.map((name) => ({ name, scopes: [...scopesOf(recorded, name)] }));
+}
+
+/**
+ * Refuses `--scope` for keys that have other scopes, before anything is
+ * written: `--scope` gives a new key its scopes, and never moves a key, so
+ * the write would go where the key applies and not where the person said.
+ * `keys` are those that stand already, on production's App or in
+ * azine.json; one with no scopes recorded is Production's alone.
+ */
+export function refuseOtherScopes(app: string, command: "set" | "push", keys: readonly string[], recorded: Readonly<KeyScopes>, given: readonly EnvScope[]): void {
+  const others = withScopes(keys, recorded).filter((key) => key.scopes.length !== given.length || !key.scopes.every((scope) => given.includes(scope)));
+
+  if (others.length === 0) return;
+
+  throw new AzineError("INVALID_ARGUMENTS", `--scope ${given.map((scope) => scopeWords[scope]).join(",")} can't change where a key applies, and ${whereKeysApply(others)}; nothing was written`, {
+    next: { kind: "env-scope-one", command, scopes: [...given] },
+    details: { app, reason: "key-has-scopes", keys: others, scope: [...given] },
+  });
+}
+
+/** Refuses a push of keys azine.json keeps off Production: a push compares the files with production's App, so it would write none of them. */
+export function refuseOffProduction(app: string, keys: readonly string[], recorded: Readonly<KeyScopes>): void {
+  const off = withScopes(keys, recorded).filter((key) => !key.scopes.includes("production"));
+
+  if (off.length === 0) return;
+
+  throw new AzineError("INVALID_ARGUMENTS", `azine env push writes the keys production has, and ${whereKeysApply(off)}; nothing was written`, {
+    next: { kind: "env-off-production" },
+    details: { app, reason: "not-on-production", keys: off },
+  });
 }
 
 /** The keys whose value goes to production's App: those ticked for Production. */
@@ -288,9 +326,12 @@ function holderChange(edit: EnvEdit, place: EnvPlace, at: ScopedAt, held: readon
   }
 
   // Every place the key applies; a removal takes it off wherever the holder has it but a branch's own, which lives and dies with its branch.
+  // One set to another App's address loses its all-Previews value, as each Preview works its own out.
+  const addressed = edit.set.flatMap((key) => (key.plain === true ? valuesAt(held, app, { scope: "preview" }).filter((value) => value.name === key.name) : []));
+
   return {
-    set: heldWrites(app, edit.set, at.scopes),
-    remove: edit.remove.flatMap((name) => held.flatMap((value): HeldKey[] => (value.app === app && value.name === name && value.place.scope !== "branch" ? [{ app, place: value.place, name }] : []))),
+    set: heldWrites(app, edit.set.filter((key) => key.plain !== true), at.scopes),
+    remove: [...edit.remove.flatMap((name) => held.flatMap((value): HeldKey[] => (value.app === app && value.name === name && value.place.scope !== "branch" ? [{ app, place: value.place, name }] : []))), ...addressed.map(({ place: from, name }): HeldKey => ({ app, place: from, name }))],
   };
 }
 
@@ -305,12 +346,12 @@ function previewEdit(edit: EnvEdit, place: EnvPlace, at: ScopedAt, held: readonl
     if (place.branch !== branch) return { set: [], remove: [] };
 
     // The branch's own value gone: the all-Previews value takes its place, else the key goes.
-    const shared = (name: string) => valuesAt(held, app, { scope: "preview" }).find((value) => value.name === name);
+    const shared = (name: string): EnvValue | undefined => at.addressIn?.(name, preview.stage) ?? valuesAt(held, app, { scope: "preview" }).find((value) => value.name === name);
 
     const back = edit.remove.flatMap((name) => {
       const value = shared(name);
 
-      return value === undefined ? [] : [{ name, value: value.value }];
+      return value === undefined ? [] : [{ name, value: value.value, ...(value.plain === true && { plain: true as const }) }];
     });
 
     return { set: [...edit.set, ...back], remove: edit.remove.filter((name) => shared(name) === undefined && has(name)) };
@@ -320,7 +361,7 @@ function previewEdit(edit: EnvEdit, place: EnvPlace, at: ScopedAt, held: readonl
 
   if (place.kind === "all") {
     return {
-      set: edit.set.filter((key) => scopesOf(at.scopes, key.name).includes("preview") && notOwn(key.name)),
+      set: edit.set.filter((key) => scopesOf(at.scopes, key.name).includes("preview") && notOwn(key.name)).map((key) => (key.plain === true ? (at.addressIn?.(key.name, preview.stage) ?? key) : key)),
       remove: edit.remove.filter((name) => scopesOf(at.scopes, name).includes("preview") && notOwn(name) && has(name)),
     };
   }
@@ -359,7 +400,8 @@ export async function applyScopedEdit(arm: ArmClient, deps: ApplyDeps, cloud: Cl
   const needsHolder = place.kind === "all" ? named.some((name) => heldPlaces(scopesOf(at.scopes, name)).length > 0) : place.kind !== "production";
   const held = needsHolder ? await readHolder(arm, at.holder, at.projectId) : [];
 
-  if (held === null) throw holderMissing(at.holder);
+  // Another App's address never goes on the holder, so setting one needs none.
+  if (held === null && (edit.remove.length > 0 || edit.set.some((key) => key.plain !== true))) throw holderMissing(at.holder);
 
   const current = held ?? [];
   const toHold = holderChange(edit, place, at, current);

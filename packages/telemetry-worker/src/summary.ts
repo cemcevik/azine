@@ -1,8 +1,7 @@
-// The maintainer's summary (for 0.1.0 the questions are adoption, deployments,
-// GitHub Actions use and which features are used). It reads daily_counts
-// and, for the days not rolled up yet, the same counts straight from the
-// raw events (events.ts), so today is in it too; never a raw event itself.
-// The dashboard can reuse it after 1.0.
+// The maintainer's summary (adoption, deployments, GitHub Actions use and which
+// features are used). It reads daily_counts and, for the days not rolled up
+// yet, the same counts straight from the raw events (events.ts), so today is in
+// it too; never a raw event itself.
 
 import { commandFlags, commandNames } from "@azine/telemetry-event";
 

@@ -12,19 +12,21 @@ import { z } from "zod";
 
 import { containerAppDefinition, jobApiVersion, tagsOnly, nameOf } from "./arm/resources.ts";
 import { appObject } from "./app-object.ts";
-import { readEnvAt } from "./container-apps-env.ts";
+import { readEnvAt, withKeysSet } from "./container-apps-env.ts";
 import { ranImageOf, runsOtherImage, tagOf } from "./build-env.ts";
 import { containerAt } from "./container-apps-settings.ts";
 import { envWrite } from "./env-record.ts";
 import { AzineError } from "./errors.ts";
 import { jobChanges, jobPropertiesWith } from "./job-settings.ts";
 import { settingsChangeReason } from "./settings-changes.ts";
-import { takenAppName } from "./names.ts";
 import { madeForProject, scheduledByAzine } from "./plan.ts";
 import { isNotedReason } from "./drift.ts";
 import { planDrift } from "./drift-plan.ts";
+import { addressReason } from "./planned-addresses.ts";
 import { sendUntilPullable } from "./pull-wait.ts";
 import { readSecrets, withSecrets } from "./secret-store.ts";
+import { appResourceChoice, settledName } from "./resource-names.ts";
+import { holdsName } from "./settled-names.ts";
 
 import type { RanImage } from "./apply.ts";
 import type { PullGrant } from "./pull-wait.ts";
@@ -33,9 +35,10 @@ import type { CloudProfile } from "./cloud.ts";
 import type { ContainerAppDefinition, ContainerAppSecret } from "./arm/resources.ts";
 import type { EngineDeps } from "./deps.ts";
 import type { EnvWrite } from "./env-record.ts";
-import type { AppIdentity, PlanInput, PlanItem } from "./plan.ts";
+import type { AppIdentity, PlanInput, PlanItem, PlanNotice } from "./plan.ts";
+import type { NamedApp } from "./resource-names.ts";
 import type { SecretsAt } from "./secret-store.ts";
-import type { AppHealth, AppPlace, AppSpec, AppStatus, OwnAt, OwnResource, Target } from "./target.ts";
+import type { AppHealth, AppPlace, AppSpec, AppStatus, EnvApp, OwnAt, OwnResource, Target } from "./target.ts";
 import type { Json } from "./http/send.ts";
 
 
@@ -67,22 +70,17 @@ function jobId(groupId: string, name: string): string {
 
 /**
  * The Job as the Plan wants it, named as an App's Container App is (the
- * name `azine.json` saves, else the job's, else `<job>-<hash8>` when another
- * Project's Job has it): one the Project owns that runs another image than
+ * name `azine.json` saves, else its convention's, else that with a hash when
+ * another Project's Job has it): one the Project owns that runs another image than
  * the image key changes for a new image. A Job another Project made is
  * never written (CONTAINER_APP_TAKEN, as for a Container App).
  */
-async function planJob(arm: ArmClient, project: AppIdentity, where: AppPlace): Promise<PlanInput> {
+async function planJob(arm: ArmClient, project: NamedApp, where: AppPlace): Promise<PlanInput> {
   const idOf = (name: string) => jobId(where.groupId, name);
   const read = (name: string) => (where.groupExists ? arm.get(idOf(name), jobApiVersion, containerAppDefinition) : Promise.resolve(null));
 
-  let name = where.linkedName ?? project.app;
-  let existing = await read(name);
-
-  if (where.linkedName === undefined && existing !== null && !madeForProject(existing.tags ?? {}, project.projectId)) {
-    name = await takenAppName(project.app, project.projectId);
-    existing = await read(name);
-  }
+  const choice = await appResourceChoice(project.naming, { name: project.app, containerApp: where.linkedName, job: true });
+  const { name, found: existing } = await settledName(choice, read, (found) => !madeForProject(found.tags ?? {}, project.projectId));
 
   if (existing !== null && !madeForProject(existing.tags ?? {}, project.projectId)) {
     throw new AzineError("CONTAINER_APP_TAKEN", `The Container Apps job ${name} in ${nameOf(where.groupId)} wasn't made by this Project, so azine won't deploy to it`, {
@@ -118,6 +116,13 @@ async function planJob(arm: ArmClient, project: AppIdentity, where: AppPlace): P
 
   // Nothing else writes the Job, but its drift does: a value taken from Azure, a conflict, a change made alike on both sides (h= moves).
   if (input.change === undefined && drifted?.reason !== undefined) input.change = drifted.reason;
+
+  // Another App's address to set is a change of its own; a value only noted in h= goes with its write.
+  if (where.addresses !== undefined) input.addresses = where.addresses;
+
+  const addressed = existing === null ? undefined : addressReason(where.addresses);
+
+  if (addressed !== undefined && (input.change === undefined || isNotedReason(input.change))) input.change = addressed;
 
   // The Job will be written, and every write sends its secrets back: a login that can't read them is refused now, before any write.
   // A tags-only write sends no secrets.
@@ -186,15 +191,18 @@ function jobBody(current: ContainerAppDefinition | null, secrets: ContainerAppSe
  * `InvalidParameterValueInContainerTemplate` in the same words (observed
  * 2026-11-23; on a registry in ABAC mode, observed 2026-11-30).
  */
-async function putJob(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "logger">, item: PlanItem, spec: AppSpec, granted: PullGrant): Promise<void> {
+async function putJob(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "logger">, item: PlanItem, spec: AppSpec, granted: PullGrant): Promise<PlanNotice[]> {
   await sendUntilPullable(deps, { name: item.name, step: item.id, identityId: spec.identityId, loginServer: spec.loginServer, image: spec.image }, granted, () => sendJob(arm, deps, item, spec));
+
+  return [];
 }
 
 /** One write of the whole Job: read with its secret values, merged, and sent back in one PUT, which ARM's client waits out (201 with an operation to poll: observed). */
 async function sendJob(arm: ArmClient, deps: Pick<EngineDeps, "clock">, item: PlanItem, spec: AppSpec): Promise<void> {
   // A Failed Job is written as read, never rebuilt from nothing: a Job has no revision to tell a failed create by.
-  const current = await arm.get(item.id, jobApiVersion, containerAppDefinition);
-  const secrets = current === null ? [] : await readSecrets(arm, item.id, jobSecretsAt);
+  const found = await arm.get(item.id, jobApiVersion, containerAppDefinition);
+  const read = found === null ? [] : await readSecrets(arm, item.id, jobSecretsAt);
+  const { current, secrets } = await withKeysSet(found, read, spec.app, spec.addresses, deps.clock.now());
   const env = current === null && spec.env !== undefined && spec.env.keys.length > 0 ? await envWrite(spec.env.keys, { at: new Date(deps.clock.now()).toISOString(), by: spec.env.by }) : null;
 
   await arm.put(item.id, jobApiVersion, jobBody(current, secrets, item, spec, env), z.unknown());
@@ -204,6 +212,7 @@ async function sendJob(arm: ArmClient, deps: Pick<EngineDeps, "clock">, item: Pl
 const jobRead = z.object({
   id: z.string(),
   name: z.string(),
+  tags: z.record(z.string(), z.string()).nullish(),
   properties: z
     .object({
       provisioningState: z.string().nullish(),
@@ -246,7 +255,7 @@ async function readJob(arm: ArmClient, id: string): Promise<AppStatus | null> {
 
   if (found === null) return null;
 
-  return { id: found.id, name: found.name, url: null, revision: null, image: found.properties?.template?.containers?.[0]?.image ?? null, provisioningState: found.properties?.provisioningState ?? null, latestRevision: null };
+  return { id: found.id, name: found.name, url: null, internalUrl: null, host: null, revision: null, image: found.properties?.template?.containers?.[0]?.image ?? null, provisioningState: found.properties?.provisioningState ?? null, latestRevision: null, tags: found.tags ?? {} };
 }
 
 /** How the Job is, from its provisioning state alone: its runs are `status`'s. */
@@ -256,9 +265,11 @@ function jobHealth(_arm: ArmClient, job: AppStatus): Promise<AppHealth> {
   return Promise.resolve({ state: state === "failed" ? "failed" : state === "inprogress" ? "updating" : "healthy", revision: null, createdAt: null });
 }
 
-/** The image the Job runs now, or null when it doesn't exist. */
-async function jobImage(arm: ArmClient, item: Pick<PlanItem, "id">): Promise<string | null> {
-  return (await readJob(arm, item.id))?.image ?? null;
+/** The image the Job runs now, or null when it doesn't exist or isn't the Project's. */
+async function jobImage(arm: ArmClient, app: { id: string; projectId: string }): Promise<string | null> {
+  const job = await readJob(arm, app.id);
+
+  return job === null || holdsName(app.projectId, job.tags) ? null : job.image;
 }
 
 /** The image the Job runs from the registry whose images start with `prefix` (a Job keeps no revisions). */
@@ -280,7 +291,7 @@ async function jobOwn(arm: ArmClient, _project: AppIdentity, at: OwnAt): Promise
 }
 
 /** The Job's env: its containers' env vars and its secrets, as a Container App's. */
-function readJobEnv(arm: ArmClient, app: { id: string; name: string; app: string }) {
+function readJobEnv(arm: ArmClient, app: EnvApp) {
   return readEnvAt(arm, app, { apiVersion: jobApiVersion, secrets: jobSecretsAt });
 }
 

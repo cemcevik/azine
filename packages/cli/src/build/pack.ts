@@ -3,12 +3,14 @@
 // the user's machine needs neither Docker nor tar. It follows the ignore
 // file a local build uses (the Dockerfile's own `<Dockerfile>.dockerignore`,
 // else the folder's `.dockerignore`) with Docker's rules, then always
-// leaves out env files and `.git`, whatever that file says, and always
+// leaves out env files, azine.local.json and `.git`, whatever that file says, and always
 // keeps the Dockerfile, as docker does.
 import { createWriteStream } from "node:fs";
 import { lstat, readdir, readlink } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import { createGzip } from "node:zlib";
+
+import { localFileName } from "@azine/engine";
 
 import { runCommand } from "./run.ts";
 
@@ -75,7 +77,10 @@ export const uploadLimit = 500 * 1024 * 1024;
 type IgnoreRule = { pattern: RegExp; exception: boolean };
 
 /** The env files no build sees, whatever the ignore file says, as its patterns: `.env`, `.env.production`, `.env.example`… anywhere in the App's folder. */
-export const envFilePatterns = [".env*", "**/.env*"];
+const envFilePatterns = [".env*", "**/.env*"];
+
+/** What no build sees and no image holds, whatever the ignore file says: env files, and a Template's azine.local.json, which says where the Project is deployed. */
+export const neverBuiltPatterns = [...envFilePatterns, localFileName, `**/${localFileName}`];
 
 /** Whether a file's name is an env file's, as `envFilePatterns` match it. */
 export function isEnvFileName(name: string): boolean {
@@ -94,8 +99,8 @@ export async function ignoreFileOf(folder: string, dockerfile: string | null): P
   return dockerfile === null ? folders() : Bun.file(`${dockerfile}.dockerignore`).text().catch(folders);
 }
 
-/** What azine never uploads, after the ignore file's own rules: env files anywhere, and git's history. */
-const alwaysOut = [...envFilePatterns, ".git", "**/.git"];
+/** What azine never uploads, after the ignore file's own rules: what no build sees, and git's history. */
+const alwaysOut = [...neverBuiltPatterns, ".git", "**/.git"];
 
 /**
  * A pattern of Docker's ignore files as a regular expression over a path

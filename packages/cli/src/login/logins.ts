@@ -42,6 +42,8 @@ export type Login = {
   credential: TokenCredential;
   /** The subscriptions its own tool lists without the network (az). */
   subscriptions?: string[];
+  /** az's sign-ins that aren't its default (another account, or the same one in another tenant), by the subscription each is listed for. */
+  otherSignIns?: { subscription: string; login: Login }[];
   /** One of azine's logins, saved once Entra has accepted it. */
   toSave?: { login: SavedLogin; secret?: string };
   /** A service principal, as a deploy's background driver signs in again the way this login did; any other login it finds again by `id`. */
@@ -209,7 +211,7 @@ export async function savedLogin(invocation: Invocation, saved: SavedLogin): Pro
  * credential brings back: the app registration deleted, and with it the
  * service principal (AADSTS700016), or the service principal alone, as
  * Entra says seconds into deleting the app registration (AADSTS7000229,
- * 2026-11-10).
+ * observed 2026-11-10).
  */
 const deletions = new Map<ErrorDetails[string] | undefined, { aadsts: string; why: string }>(
   [

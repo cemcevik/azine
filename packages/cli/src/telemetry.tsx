@@ -1,9 +1,6 @@
-import { join } from "node:path";
-
-import { AzineError, linkFileName } from "@azine/engine";
+import { AzineError } from "@azine/engine";
 import { isPublicVersion } from "@azine/engine";
 import { Box, Text } from "ink";
-import { z } from "zod";
 
 import { commandHelp } from "./help.ts";
 import { commands } from "./commands.ts";
@@ -11,7 +8,7 @@ import { envFlag } from "./env-flags.ts";
 import { readState, updateState } from "./machine-state.ts";
 import { printJson } from "./json-print.ts";
 import { parseJson } from "./login/token.ts";
-import { linkFolderOf } from "./link.ts";
+import { projectTelemetryOff } from "./link.ts";
 import { lastEventSent } from "./telemetry-send.ts";
 import { Dim, printLines } from "./tui/look.tsx";
 
@@ -47,20 +44,6 @@ function isPublicRelease(release: string | null): boolean {
   return release !== null && isPublicVersion(release);
 }
 
-/** An azine.json that turns telemetry off, whatever else it holds. */
-const projectOff = z.looseObject({ telemetry: z.literal(false) });
-
-/**
- * Whether the Project around `folder` turned telemetry off: the nearest
- * azine.json says `"telemetry": false`. Read as plain JSON, so a file this
- * azine can't otherwise read (a newer format) still counts.
- */
-async function projectSaysOff(folder: string): Promise<boolean> {
-  const root = await linkFolderOf(folder);
-
-  return root !== null && projectOff.safeParse(await Bun.file(join(root, linkFileName)).json().catch(() => null)).success;
-}
-
 /**
  * Whether telemetry is on here, first match winning: a build that isn't a
  * public release is off unless `AZINE_TELEMETRY=1`; `DO_NOT_TRACK`;
@@ -82,7 +65,7 @@ export async function telemetryOutcome(where: Where): Promise<TelemetryOutcome> 
 
   if (await machineTelemetryOff(where.configFolder)) return off("machine");
 
-  if (await projectSaysOff(where.cwd)) return off("azine.json");
+  if (await projectTelemetryOff(where.cwd, where)) return off("azine.json");
 
   return { enabled: true, decidedBy: isPublic ? "default" : "AZINE_TELEMETRY" };
 }

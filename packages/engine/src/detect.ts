@@ -1,11 +1,13 @@
 // Detection: what an App's folder is, read through a port the caller
-// hands in (no `node:*` here, so the dashboard can read a folder its own
-// way); its Framework, and so where it goes and why, is framework.ts's. In
-// order: a Dockerfile; a framework Vercel's copied data names (which names
-// FastAPI, Flask, Django and plain Python too); a folder
-// Railpack's generic path builds; else nothing, which is DETECT_NONE.
+// hands in (no `node:*` here, so a caller can read a folder its own way); its
+// Framework, and so where it goes and why, is framework.ts's. In order: a
+// Dockerfile; a framework Vercel's copied data names (which names FastAPI,
+// Flask, Django and plain Python too); a folder Railpack's generic path builds;
+// else nothing, which is DETECT_NONE.
 
+import { isDotnetLibrary, isDotnetWeb } from "./dotnet.ts";
 import { detectExpress } from "./express-entry.ts";
+import { onlyBuildsAgainstFramework } from "./framework-library.ts";
 import { findHonoEntry } from "./hono-entry.ts";
 import { z } from "zod";
 
@@ -149,10 +151,15 @@ export type FoundApp = { path: string; detection: Detection; web: boolean; works
 /** The JS workspace an App is a package of: its root, by path from the folder root detection ran in (`.`, `frontend`, `../..` above it), its manager's name (`pnpm`, `Yarn`) and slug (`pnpm`, `npm`, `yarn`, `nx`, `rush`). */
 export type AppWorkspace = { path: string; manager: string; slug: string };
 
-/** A package of a JS workspace root detection skipped as a library: no `start` script, no Dockerfile, no `host.json`, no framework beyond a language. */
-export type FoundLibrary = { path: string; workspace: AppWorkspace };
+/**
+ * A folder root detection skipped as a library, with no Dockerfile and no
+ * `host.json`. `js`: a package with no `start` script, which is in a JS
+ * workspace with no framework beyond a language, or only builds against a
+ * framework. `dotnet`: a project that builds no program.
+ */
+export type FoundLibrary = { path: string; language: "js" | "dotnet"; workspace: AppWorkspace | null };
 
-/** What root detection finds: the Apps, and the workspace libraries it skipped, each by path from the folder it ran in. */
+/** What root detection finds: the Apps, and the libraries it skipped, each by path from the folder it ran in. */
 export type FoundApps = { apps: FoundApp[]; libraries: FoundLibrary[] };
 
 /**
@@ -210,8 +217,8 @@ async function subfolders(files: FolderFiles, parent: string): Promise<string[]>
  * `tests` and `docs` are skipped. The root is an App as `detect` finds it;
  * a folder below it also needs a Dockerfile or a project file. A folder
  * that is an App is still looked in: a Next.js App at the root and an API
- * in `api/` are two. A JS workspace's package that is a library is no
- * App; it is named among the libraries instead.
+ * in `api/` are two. A folder that is a library is no App; it is named
+ * among the libraries instead.
  */
 export async function findApps(files: FolderFiles, outer: OuterWorkspace | null = null): Promise<FoundApps> {
   const root = await detect(files);
@@ -249,15 +256,22 @@ export async function findApps(files: FolderFiles, outer: OuterWorkspace | null 
       const folder = path === "." ? files : within(files, path);
       const workspace = workspaceOf(path, workspaces, outer);
 
-      return { path, detection, web: await looksLikeWebServer(folder, detection), workspace, library: workspace !== null && (await isLibrary(folder, detection)) };
+      return { path, detection, web: (await isDotnetWeb(folder)) || (await looksLikeWebServer(folder, detection)), workspace, library: await libraryOf(folder, detection, workspace, workspaces.has(path)) };
     }),
   );
 
-  const libraries = all.flatMap(({ path, workspace, library }) => (library && workspace !== null ? [{ path, workspace }] : []));
-  const apps = all.filter((app) => !app.library).map(({ path, detection, web, workspace }): FoundApp => ({ path, detection, web, workspace }));
+  const libraries = all.flatMap(({ path, workspace, library }) => (library === null ? [] : [{ path, language: library, workspace }]));
+  const apps = all.filter((app) => app.library === null).map(({ path, detection, web, workspace }): FoundApp => ({ path, detection, web, workspace }));
 
   // A JS workspace's root is the workspace, not an App, unless it looks like a web server itself (a Next.js App at the root beside its packages).
   return { apps: apps.filter((app) => !(app.path === "." && rootWorkspace !== null && !app.web && apps.length > 1)), libraries };
+}
+
+/** The language of the library the folder is, null when it is an App. A workspace's root (`isRoot`) names frameworks for its packages, not as a library. */
+async function libraryOf(folder: FolderFiles, detection: Detection, workspace: AppWorkspace | null, isRoot: boolean): Promise<FoundLibrary["language"] | null> {
+  if ((workspace !== null && (await isLibrary(folder, detection))) || (!isRoot && (await onlyBuildsAgainstFramework(folder, detection)))) return "js";
+
+  return detection.build === "railpack" && (await isDotnetLibrary(folder, railpackFiles)) ? "dotnet" : null;
 }
 
 /** The workspace the folder at `path` is a package of: the nearest below the root whose patterns name it, then one above the root. */

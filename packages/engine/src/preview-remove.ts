@@ -17,7 +17,9 @@ import type { Registry } from "./arm/resources.ts";
 import type { Contained, DestroyInput, DestroyItem, DestroyPlan } from "./destroy.ts";
 import type { ImagesLeft } from "./destroy-reads.ts";
 import type { Tags } from "./plan.ts";
+import type { ProjectTags } from "./project-tags.ts";
 import type { PurgePlan } from "./purge.ts";
+import type { Naming } from "./resource-names.ts";
 import type { PreviewStage } from "./stage.ts";
 import type { TelemetrySink } from "./telemetry.ts";
 
@@ -44,6 +46,8 @@ export type PreviewPlace = {
   environment?: string | undefined;
   /** The registry's name, or its full resource ID. */
   registry?: string | undefined;
+  /** The Project's own tags, for the Job that purges a private registry. */
+  tags?: ProjectTags | undefined;
 };
 
 /** What a Preview's removal found: its Apps in the Preview group, the registry's images, and the Project's other Previews there. */
@@ -127,7 +131,8 @@ export function diffPreviewRemove(projectId: string, stage: PreviewStage, found:
  * Preview without any holds no images azine can look for, and a purge for
  * nothing would run a Job for minutes.
  */
-export async function planPreviewRemove(arm: ArmClient, projectId: string, stage: PreviewStage, place: PreviewPlace, imagesLeft?: ImagesLeft): Promise<{ plan: DestroyPlan; others: string[] }> {
+export async function planPreviewRemove(arm: ArmClient, naming: Naming, stage: PreviewStage, place: PreviewPlace, imagesLeft?: ImagesLeft): Promise<{ plan: DestroyPlan; others: string[] }> {
+  const { projectId } = naming;
   const registryId = previewRegistryId(place);
 
   // AcrDelete and Reader on the registry, asked before anything.
@@ -154,6 +159,7 @@ export async function planPreviewRemove(arm: ArmClient, projectId: string, stage
           resourceGroup: place.resourceGroup,
           project: { projectId, stage, app: stage.name },
           location: place.region,
+          tags: place.tags,
         })
       : undefined;
 
@@ -166,7 +172,7 @@ export async function planPreviewRemove(arm: ArmClient, projectId: string, stage
   }, arm.telemetry);
 
   // The branch's own values on the env holder, after its Images in preview rm's Plan; the holder stays for the other Previews.
-  const holderId = await envHolderId(place.subscription, place.resourceGroup, projectId);
+  const holderId = await envHolderId(arm, naming, { subscription: place.subscription, previewGroup: place.resourceGroup, exists: group !== null });
   const held = group === null ? null : await readHolder(arm, holderId, projectId);
   const values = held === null ? 0 : branchValues(held, stage.branch).length;
   const envValues: DestroyItem[] = values === 0 ? [] : [{ kind: "env-values", id: holderId, name: `${values} of ${stage.branch}'s own, on the env holder`, ownership: "owned", action: "delete", symbol: "-" }];

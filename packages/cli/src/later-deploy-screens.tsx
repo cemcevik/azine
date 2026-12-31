@@ -8,17 +8,21 @@ import { packageCommandQuestions } from "./apps-question.tsx";
 import { ChangeApp, HostAsk } from "./change-app.tsx";
 import { nothingCreated } from "./deploy-screens.tsx";
 import { shownPath } from "./tui/fit.ts";
-import { ask, Cancelled, Dim, Hints, Line, printLines, Styled, useCancel, wrapped } from "./tui/look.tsx";
+import { RowsInView, useListRoom } from "./tui/in-view.tsx";
+import { Dim, Hints, Line, printLines, Styled, useCancel, wrapped } from "./tui/look.tsx";
 import { plain } from "@azine/engine";
-import { AnswerLine, answerLabelWidth, askQuestions, choose, WentBack } from "./tui/questions.tsx";
+import { AnswerLine, answerLabelWidth, askOrBack, askQuestions, chooseOrBack, skip, WentBack } from "./tui/questions.tsx";
 
 import type { RailpackCommands } from "./build/detect.ts";
 import type { AppRoute, CommandField } from "./build/route.ts";
 import type { ChangeRow, CommandsGiven } from "./change-app.tsx";
 import type { Invocation } from "./cli.ts";
 import type { Finish } from "./tui/look.tsx";
-import type { NamePrompt } from "./tui/questions.tsx";
+import type { Option } from "./tui/choose.tsx";
+import type { Turn } from "./tui/question-groups.ts";
+import type { ChoosePrompt, NamePrompt, Question } from "./tui/questions.tsx";
 import type { Framework, TargetName } from "@azine/engine";
+import type { ReactNode } from "react";
 
 // A later deploy's questions at the root of a Project of several Apps:
 // which Apps to deploy, every one ticked
@@ -126,17 +130,22 @@ function LaterChange({ app, given, done }: { app: LaterApp; given: CommandsGiven
   return <ChangeApp title={`Change ${plain(app.name)}`} rows={rows} at={cursor} truncate={false} edit={(key, at) => { if (key === "hostedOn") { setCursor(at); setHosting(true); } }} back={() => done(changed)} />;
 }
 
+const laterAppsKeys = (hasBack: boolean) => `space tick · c change · ⏎ deploy · ${hasBack ? "esc back · " : ""}ctrl+c cancel`;
+
 /**
  * `? Deploy which Apps?  2 in azine.json`: each App with
  * its folder and what it is, every one ticked; space ticks, `c` opens
  * one App's Change screen, ⏎ deploys the ticked (at least one).
  */
-function LaterApps({ apps, finish }: { apps: LaterApp[]; finish: Finish<LaterAppsAnswer> }) {
+function LaterApps({ apps, before, finish, back }: { apps: LaterApp[]; before: LaterAppsAnswer | undefined; finish: Finish<LaterAppsAnswer>; back: (() => void) | undefined }) {
   const [at, setAt] = useState(0);
-  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set(apps.map((app) => app.name)));
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set(before?.ticked ?? apps.map((app) => app.name)));
   const [changing, setChanging] = useState<LaterApp | null>(null);
-  const [commands, setCommands] = useState<ReadonlyMap<string, CommandsGiven>>(new Map());
+  const [commands, setCommands] = useState<ReadonlyMap<string, CommandsGiven>>(before?.commands ?? new Map());
   const [answered, setAnswered] = useState<string[] | null>(null);
+  const counted = `  ${apps.length} in azine.json`;
+  const keys = laterAppsKeys(back !== undefined);
+  const { room, lines } = useListRoom(`Deploy which Apps?${counted}`, keys, apps.length);
 
   useCancel(finish.cancel);
 
@@ -145,7 +154,8 @@ function LaterApps({ apps, finish }: { apps: LaterApp[]; finish: Finish<LaterApp
 
     const app = apps[at];
 
-    if (key.upArrow) setAt((current) => wrapped(current - 1, apps.length));
+    if (key.escape) back?.();
+    else if (key.upArrow) setAt((current) => wrapped(current - 1, apps.length));
     else if (key.downArrow) setAt((current) => wrapped(current + 1, apps.length));
     else if (input === " " && app !== undefined) {
       setTicked((current) => {
@@ -189,24 +199,26 @@ function LaterApps({ apps, finish }: { apps: LaterApp[]; finish: Finish<LaterApp
     <Box flexDirection="column">
       <Line mark="ask">
         <Styled bold>Deploy which Apps?</Styled>
-        <Dim>{`  ${apps.length} in azine.json`}</Dim>
+        <Dim>{counted}</Dim>
       </Line>
-      {apps.map((app, index) => (
-        <Text key={app.name} wrap="truncate-end">
-          <Styled hue="cyan">{index === at ? "  ❯ " : "    "}</Styled>
-          {ticked.has(app.name) ? <Styled hue="green">◉ </Styled> : <Dim>◯ </Dim>}
-          {plain(app.name).padEnd(nameWidth)}
-          <Dim>{`${shownPath(app.path).padEnd(pathWidth)}${appShortLabel(app.route)}`}</Dim>
-        </Text>
-      ))}
-      <Hints>space tick · c change · ⏎ deploy · ctrl+c cancel</Hints>
+      <RowsInView rows={apps} lines={lines} at={at} room={room}>
+        {(app, index) => (
+          <Text key={app.name} wrap="truncate-end">
+            <Styled hue="cyan">{index === at ? "  ❯ " : "    "}</Styled>
+            {ticked.has(app.name) ? <Styled hue="green">◉ </Styled> : <Dim>◯ </Dim>}
+            {plain(app.name).padEnd(nameWidth)}
+            <Dim>{`${shownPath(app.path).padEnd(pathWidth)}${appShortLabel(app.route)}`}</Dim>
+          </Text>
+        )}
+      </RowsInView>
+      <Hints>{keys}</Hints>
     </Box>
   );
 }
 
 /** Asks which of azine.json's Apps to deploy; ctrl+c leaves with nothing created. */
-export async function askLaterApps(invocation: Invocation, apps: LaterApp[]): Promise<LaterAppsAnswer> {
-  return ask<LaterAppsAnswer>(invocation.io, (finish) => <LaterApps apps={apps} finish={finish} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? nothingCreated() : error));
+export async function askLaterApps(invocation: Invocation, apps: LaterApp[], { leave, before }: Turn<LaterAppsAnswer>): Promise<LaterAppsAnswer> {
+  return askOrBack<LaterAppsAnswer>(invocation.io, (finish, back) => <LaterApps apps={apps} before={before} finish={finish} back={back} />, nothingCreated(), leave);
 }
 
 /**
@@ -216,111 +228,105 @@ export async function askLaterApps(invocation: Invocation, apps: LaterApp[]): Pr
  * App (`apps: []`, `listed` false) has no others: Add deploys it and saves
  * it.
  */
-export async function askNewFolder(invocation: Invocation, folder: { name: string; path: string; route: AppRoute }, listed: boolean): Promise<"add" | "later"> {
+export async function askNewFolder(invocation: Invocation, folder: { name: string; path: string; route: AppRoute }, listed: boolean, { leave, before }: Turn<"add" | "later">): Promise<"add" | "later"> {
+  const question = newFolderQuestion(folder, listed ? "deploy it with the others and save it" : "deploy it and save it");
+
+  return chooseOrBack<"add" | "later">(invocation.io, { ...question, start: before === "later" ? 1 : 0 }, nothingCreated(), leave);
+}
+
+/** The question on a new folder: its title, its options and the line its answer leaves. */
+type NewFolderQuestion = { title: string; options: Option<"add" | "later">[]; answered: (value: "add" | "later") => ReactNode };
+
+/** The question on a folder azine.json doesn't list; `adding`: what a yes does. */
+export function newFolderQuestion(folder: { name: string; path: string; route: AppRoute }, adding: string): NewFolderQuestion {
   const shown = shownPath(folder.path);
 
-  return choose<"add" | "later">(
-    invocation.io,
-    {
-      title: `${plain(shown)} looks like an App (${appShortLabel(folder.route)}) and isn't in azine.json`,
-      options: [
-        { value: "add", label: `Add ${plain(folder.name)}`, detail: listed ? "deploy it with the others and save it" : "deploy it and save it" },
-        { value: "later", label: "Not now", detail: "ask again next time" },
-      ],
-      answered: (value) => <AnswerLine label="New folder" value={value === "add" ? `${plain(folder.name)} (${shown}) added` : `${shown} not now`} />,
-    },
-    nothingCreated(),
-  );
+  return {
+    title: `${plain(shown)} looks like an App (${appShortLabel(folder.route)}) and isn't in azine.json`,
+    options: [
+      { value: "add", label: `Add ${plain(folder.name)}`, detail: adding },
+      { value: "later", label: "Not now", detail: "ask again next time" },
+    ],
+    answered: (value) => <AnswerLine label="New folder" value={value === "add" ? `${plain(folder.name)} (${shown}) added` : `${shown} not now`} />,
+  };
 }
 
 /**
  * An Nx or Rush package's missing commands on a linked deploy: after the Apps question or a new folder's Add, each asked
  * in turn as a first deploy asks it, and saved in azine.json.
  */
-export async function askPackageCommands(invocation: Invocation, app: string, missing: CommandField[]): Promise<RailpackCommands> {
+export async function askPackageCommands(invocation: Invocation, app: string, missing: CommandField[], { leave, trail }: Turn<RailpackCommands, RailpackCommands>): Promise<RailpackCommands> {
   return askQuestions<RailpackCommands>(
     invocation.io,
     {},
     packageCommandQuestions<RailpackCommands>(app, missing, (answers, field, command) => ({ ...answers, [field]: command })),
     nothingCreated(),
+    trail,
+    leave,
   );
 }
 
 /** A Target change as its question asks it: the App, the Target it is on and the one asked for, the name suggested, and what a typed name may not be. */
 export type TargetChange = { app: string; framework: Framework; from: TargetName; to: TargetName; suggested: string; problem: (name: string) => string | null };
 
+/** What a Target change was answered: the way, and the new App's name where it is another than the one suggested. */
+export type MoveAnswers = { move?: "suggested" | "named" | "no"; name?: string };
+
 /**
  * `? api is on Azure Functions. Move it to Azure Container Apps?`: Yes
  * with the suggested name, Yes with another (the name input, the
  * suggestion filled in; esc there asks again), or No,
  * the App kept on its Target. Returns the new App's name, null for No.
+ * With no question before it, esc is a No.
  */
-export async function askTargetChange(invocation: Invocation, change: TargetChange): Promise<string | null> {
+export async function askTargetChange(invocation: Invocation, change: TargetChange, { leave, trail }: Turn<string | null, MoveAnswers>): Promise<string | null> {
   const app = plain(change.app);
   const from = targetNamed(change.from).label;
   const to = targetNamed(change.to).label;
+  const kept = <HostedOnLine value={`${app}: ${from}`} note="kept" />;
+  const moved = (name: string) => <HostedOnLine value={`${plain(name)}: ${to}`} note={`a new App · ${app} keeps running`} />;
 
-  for (;;) {
-    const answer = await choose<"suggested" | "named" | "no">(
-      invocation.io,
-      {
-        title: `${app} is on ${from}. Move it to ${to}?`,
-        about: (
-          <Box flexDirection="column">
-            <Text>
-              <Dim>{`    azine can't move an App, so it creates a new one on ${to}.`}</Dim>
-            </Text>
-            <Text>
-              <Dim>{`    The one on ${from} keeps running until you delete it.`}</Dim>
-            </Text>
-          </Box>
-        ),
-        options: [
-          { value: "suggested", label: `Yes, create it as ${plain(change.suggested)}` },
-          { value: "named", label: "Yes, with another name" },
-          { value: "no", label: `No, keep ${app} on ${from}` },
-        ],
-        escape: { value: "no", label: "back" },
-        answered: (value) => (value === "no" ? <HostedOnLine value={`${app}: ${from}`} note="kept" /> : null),
-      },
-      nothingCreated(),
-    );
+  const ways: ChoosePrompt<MoveAnswers> = {
+    title: `${app} is on ${from}. Move it to ${to}?`,
+    explanation: `azine can't move an App, so it creates a new one on ${to}. The one on ${from} keeps running until you delete it.`,
+    options: [
+      { key: "suggested", label: `Yes, create it as ${plain(change.suggested)}`, answer: () => ({ answers: { move: "suggested" }, line: moved(change.suggested) }) },
+      { key: "named", label: "Yes, with another name", answer: () => ({ answers: { move: "named" }, line: null }) },
+      { key: "no", label: `No, keep ${app} on ${from}`, answer: () => ({ answers: { move: "no" }, line: kept }) },
+    ],
+  };
 
-    if (answer === "no") return null;
+  const name: NamePrompt<MoveAnswers> = {
+    title: `Name for the new App on ${to}`,
+    subtitle: `${app} stays on ${from}`,
+    rule: appNameRule,
+    lowercase: true,
+    initial: change.suggested,
+    enter: "save",
+    check: (typed) => {
+      const problem = change.problem(typed);
 
-    if (answer === "suggested") {
-      printAnsweredMove(invocation, change, change.suggested);
+      return Promise.resolve(problem === null ? { ok: true, message: "✓ free in azine.json" } : { ok: false, message: problem });
+    },
+    answer: (typed) => ({ answers: { move: "named", name: typed }, line: moved(typed) }),
+  };
 
-      return change.suggested;
-    }
+  const questions: Question<MoveAnswers>[] = [
+    { id: "move", reading: "", ask: () => Promise.resolve({ choose: ways }) },
+    { id: "moved-name", reading: "", ask: (answers) => Promise.resolve(answers.move === "named" ? { name } : skip(answers)) },
+  ];
 
-    const prompt: NamePrompt<{ name?: string }> = {
-      title: `Name for the new App on ${to}`,
-      subtitle: `${app} stays on ${from}`,
-      rule: appNameRule,
-      lowercase: true,
-      initial: change.suggested,
-      enter: "save",
-      check: (name) => {
-        const problem = change.problem(name);
+  const first = new WentBack();
 
-        return Promise.resolve(problem === null ? { ok: true, message: "✓ free in azine.json" } : { ok: false, message: problem });
-      },
-      answer: (name) => ({ answers: { name }, line: null }),
-    };
+  const answers = await askQuestions<MoveAnswers>(invocation.io, {}, questions, nothingCreated(), trail, leave ?? first).catch((error: Error): MoveAnswers => {
+    if (error !== first) throw error;
 
-    const named = await askQuestions<{ name?: string }>(invocation.io, {}, [{ id: "moved-name", reading: "", ask: () => Promise.resolve({ name: prompt }) }], nothingCreated(), undefined, new WentBack()).catch((error: Error) => {
-      if (error instanceof WentBack) return null;
+    printLines(invocation.io, kept);
 
-      throw error;
-    });
+    return { move: "no" };
+  });
 
-    if (named?.name !== undefined) {
-      printAnsweredMove(invocation, change, named.name);
-
-      return named.name;
-    }
-  }
+  return answers.move === "no" ? null : (answers.name ?? change.suggested);
 }
 
 /** `✓ Hosted on   <app>: <Target>  <note>`, in the answers' column, as the lockfile question's answer reads. */
@@ -332,9 +338,4 @@ function HostedOnLine({ value, note }: { value: string; note: string }) {
       <Dim>{`  ${note}`}</Dim>
     </Line>
   );
-}
-
-/** The line a Target change's answer leaves: the new App on its Target, the old one kept. */
-function printAnsweredMove(invocation: Invocation, change: TargetChange, name: string): void {
-  printLines(invocation.io, <HostedOnLine value={`${plain(name)}: ${targetNamed(change.to).label}`} note={`a new App · ${plain(change.app)} keeps running`} />);
 }

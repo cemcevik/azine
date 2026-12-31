@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { basename, join, relative, resolve, sep } from "node:path";
 
-import { appName, appNameProblem, appNameRule, AzineError, detect, findApps, targetNamed, withCompanions, isJob } from "@azine/engine";
+import { appName, appNameProblem, appNameRule, AzineError, detect, findApps, imageSources, targetNamed, withCompanions, isJob } from "@azine/engine";
 
 import { appOfFolder, appRequired } from "./app-choice.tsx";
 import { folderFiles, functionsBuildIn } from "./build/detect.ts";
@@ -17,6 +17,7 @@ import { Cancelled } from "./tui/look.tsx";
 import type { FolderRoute } from "./build/route.ts";
 import type { CommandsGiven } from "./change-app.tsx";
 import type { Invocation } from "./cli.ts";
+import type { EarlyQuestions } from "./deploy-early.ts";
 import type { DeployNotice } from "./deploy-state.ts";
 import type { RailpackCommands } from "./build/detect.ts";
 import type { AppEntry, AppWorkspace, FoundApp, FoundLibrary, Link, TargetName } from "@azine/engine";
@@ -80,6 +81,9 @@ async function isFolder(path: string): Promise<boolean> {
  */
 export type ChosenApp = { name: string; path: string; found: FolderRoute; linked: AppEntry | undefined; web: boolean; workspace: AppWorkspace | null; movedFrom?: AppEntry };
 
+/** What the Apps of a deploy are chosen among: those azine.json lists, of a linked Project or of a Template's copy, which has no Link yet. */
+export type Listed = Pick<Link, "apps">;
+
 /** A folder root detection finds that azine.json doesn't list: as a new App, named after its folder. */
 type Unlisted = ChosenApp;
 
@@ -92,7 +96,7 @@ type Unlisted = ChosenApp;
 type LinkedSelection = { apps: ChosenApp[]; ask: boolean; unlisted: Unlisted[] };
 
 /** A linked App as a deploy works on it: its folder detected again, and its saved Route. */
-async function chosenLinked(root: string, entry: AppEntry, link: Link): Promise<ChosenApp> {
+async function chosenLinked(root: string, entry: AppEntry, link: Listed): Promise<ChosenApp> {
   if (entry.from === undefined) return { name: entry.name, path: entry.path, found: await routeFolder(join(root, entry.path), entry), linked: entry, web: true, workspace: null };
 
   // A `--from` job runs its App's image: its Route is the App's, saved or detected, never asked about again.
@@ -108,7 +112,7 @@ async function chosenLinked(root: string, entry: AppEntry, link: Link): Promise<
  * the App that builds comes before those that run its image; the new Apps
  * chosen after them.
  */
-async function withCompanionApps(link: Link, root: string, chosen: ChosenApp[]): Promise<ChosenApp[]> {
+async function withCompanionApps(link: Listed, root: string, chosen: ChosenApp[]): Promise<ChosenApp[]> {
   const deployable = deployableLink(link);
   const names = withCompanions(deployable.apps, chosen.map((app) => app.name));
 
@@ -139,9 +143,9 @@ async function withCompanionApps(link: Link, root: string, chosen: ChosenApp[]):
  * before any write. `linked` is azine.json as read, an App moved to
  * another Target in it (`deployableLink` leaves those out).
  */
-export async function linkedApps(invocation: Invocation, here: string, linked: Link, root: string, asked: AppsAsked): Promise<LinkedSelection> {
+export async function linkedApps(invocation: Invocation, here: string, linked: Listed, root: string, asked: AppsAsked): Promise<LinkedSelection> {
   const at = relative(root, here).split(sep).join("/");
-  const whole = (apps: Link["apps"]) => Promise.all(apps.map((entry) => chosenLinked(root, entry, linked)));
+  const whole = (apps: Listed["apps"]) => Promise.all(apps.map((entry) => chosenLinked(root, entry, linked)));
   // An App moved to another Target is kept in azine.json, running, and never deployed again.
   const link = deployableLink(linked);
 
@@ -199,7 +203,7 @@ export async function linkedApps(invocation: Invocation, here: string, linked: L
 
     if (detection === null) throw detectNone();
 
-    // A workspace's library is no App, wherever it is named.
+    // A library is no App, wherever it is named.
     const library = (await findApps(folderFiles(root))).libraries.find((entry) => entry.path === at);
 
     if (library !== undefined) throw libraryRefused(library);
@@ -225,17 +229,17 @@ export async function linkedApps(invocation: Invocation, here: string, linked: L
 }
 
 /** The Link with the Apps a deploy may deploy: those moved to another Target left out. */
-export function deployableLink(link: Link): Link {
+export function deployableLink<T extends Listed>(link: T): T {
   return { ...link, apps: link.apps.filter((entry) => entry.movedTo === undefined) };
 }
 
 /** The folders root detection finds that azine.json doesn't list, each as a new App named after its folder (`.` after the repo's), each name once. */
-async function unlistedApps(root: string, link: Link): Promise<Unlisted[]> {
+async function unlistedApps(root: string, link: Listed): Promise<Unlisted[]> {
   return (await unlistedFolders(root, link)).unlisted;
 }
 
 /** The folders root detection finds that azine.json doesn't list, as `unlistedApps` names them, and the workspace libraries it skipped. */
-async function unlistedFolders(root: string, link: Link): Promise<{ unlisted: Unlisted[]; libraries: FoundLibrary[] }> {
+export async function unlistedFolders(root: string, link: Listed): Promise<{ unlisted: Unlisted[]; libraries: FoundLibrary[] }> {
   const { apps: found, libraries } = await findApps(folderFiles(root));
   const fresh = found.filter((entry) => !link.apps.some((app) => app.path === entry.path));
   const unlisted = asNewApps(fresh, root, link.apps.map((entry) => entry.name));
@@ -266,7 +270,7 @@ function libraryNamed(libraries: FoundLibrary[], name: string): FoundLibrary | u
  *, or undefined; a workspace library by that folder name
  * is refused. `app set` adds it with its sizing.
  */
-export async function unlistedNamed(root: string, link: Link, name: string): Promise<Unlisted | undefined> {
+export async function unlistedNamed(root: string, link: Listed, name: string): Promise<Unlisted | undefined> {
   const { unlisted, libraries } = await unlistedFolders(root, link);
   const folder = unlisted.find((app) => app.name === name);
 
@@ -294,9 +298,10 @@ function newAppName(path: string, root: string, taken: string[]): string {
  * question at the root of a Project of several, with the commands its
  * Change screen set; then each folder azine.json doesn't list, offered
  * when the deploy didn't name its Apps (Add saves it, Not now asks again
- * next time), and named in a notice otherwise.
+ * next time), and named in a notice otherwise. `asks` false, for a copy:
+ * the author left that folder out, so it is named, never offered.
  */
-export async function settleApps(invocation: Invocation, link: Link, root: string, selection: LinkedSelection): Promise<{ chosen: ChosenApp[]; commands: Map<string, CommandsGiven>; notices: DeployNotice[] }> {
+export async function settleApps(invocation: Invocation, link: Listed, root: string, selection: LinkedSelection, early: EarlyQuestions, asks = true): Promise<{ chosen: ChosenApp[]; commands: Map<string, CommandsGiven>; notices: DeployNotice[] }> {
   const { values } = invocation;
   const commands = new Map<string, CommandsGiven>();
   let chosen = selection.apps;
@@ -307,9 +312,7 @@ export async function settleApps(invocation: Invocation, link: Link, root: strin
     // A workspace's package on Functions is built by azine's command from its workspace's root.
     const functionsBuilds = await Promise.all(selection.apps.map((app, index) => ((app.found.saved ?? app.found.detected).framework.targets.some((target) => !targetNamed(target).runsImage) ? (workspaceBuilds[index]?.functionsCommand ?? functionsBuildIn(join(root, app.path), (app.found.saved ?? app.found.detected).framework.functionsEntry ?? null)) : null)));
 
-    const answer = await askLaterApps(
-      invocation,
-      selection.apps.map((app, index) => ({
+    const listed = selection.apps.map((app, index) => ({
         name: app.name,
         path: app.path,
         route: app.found.saved ?? app.found.detected,
@@ -319,8 +322,9 @@ export async function settleApps(invocation: Invocation, link: Link, root: strin
         workspaceCommands: workspaceBuilds[index]?.commands ?? null,
         rootBuild: atWorkspaceRoot(workspaceBuilds[index] ?? null),
         envFiles: envFiles[index] ?? [],
-      })),
-    );
+      }));
+
+    const answer = await early.turns.ask(early.apps, (turn) => askLaterApps(invocation, listed, turn));
 
     chosen = selection.apps.filter((app) => answer.ticked.includes(app.name));
 
@@ -328,13 +332,13 @@ export async function settleApps(invocation: Invocation, link: Link, root: strin
   }
 
   // Offered only to a person who didn't name the Apps: --app, --all and --yes deploy what they say, and name the folder instead.
-  const offer = invocation.interactive && values.yes !== true && stringValues(values, "app").length === 0 && values.all !== true;
+  const offer = asks && invocation.interactive && values.yes !== true && stringValues(values, "app").length === 0 && values.all !== true;
   const notices: DeployNotice[] = [];
 
   for (const folder of selection.unlisted) {
-    if (offer && (await askNewFolder(invocation, { name: folder.name, path: folder.path, route: folder.found.detected }, link.apps.length > 0)) === "add") {
+    if (offer && (await early.turns.ask(early.folders.of(folder.path), (turn) => askNewFolder(invocation, { name: folder.name, path: folder.path, route: folder.found.detected }, link.apps.length > 0, turn))) === "add") {
       // A workspace's package added here is asked its missing commands, or refused, at once, before the next folder is asked about.
-      await settlePackages(invocation, root, [folder], commands);
+      await settlePackages(invocation, link, root, [folder], commands, early);
       chosen = [...chosen, folder];
     } else if (!offer) notices.push(notListedNotice(folder.path));
   }
@@ -347,7 +351,7 @@ export async function settleApps(invocation: Invocation, link: Link, root: strin
   // The Apps and jobs that go with those chosen: sharing their build, or running their image.
   chosen = await withCompanionApps(link, root, chosen);
 
-  await settlePackages(invocation, root, chosen, commands);
+  await settlePackages(invocation, link, root, chosen, commands, early);
 
   return { chosen, commands, notices };
 }
@@ -359,8 +363,9 @@ export async function settleApps(invocation: Invocation, link: Link, root: strin
  * in, one the new-folder question adds, one an agent's deploy of a Project
  * that lists no App takes, and an App azine.json already lists.
  */
-async function settlePackages(invocation: Invocation, root: string, apps: ChosenApp[], commands: Map<string, CommandsGiven>): Promise<void> {
+async function settlePackages(invocation: Invocation, link: Listed, root: string, apps: ChosenApp[], commands: Map<string, CommandsGiven>, early: EarlyQuestions): Promise<void> {
   const { values } = invocation;
+  const sources = imageSources(deployableLink(link).apps);
 
   for (const app of apps) {
     const set = commands.get(app.name) ?? {};
@@ -375,7 +380,11 @@ async function settlePackages(invocation: Invocation, root: string, apps: Chosen
       const found = await workspaceBuildOf(root, app.path);
       const missing = found === null ? [] : missingCommands(found.workspace, route, given);
 
-      if (missing.length > 0) commands.set(app.name, { ...set, ...(await askPackageCommands(invocation, app.name, missing)) });
+      // Jobs that share one build share the commands it is built with: asked once, for the App or job that builds. A second web App of the folder builds its own, with its own.
+      const source = sources.get(app.name);
+      const builder = source !== undefined && "runs" in source ? source.runs : app.name;
+
+      if (missing.length > 0) commands.set(app.name, { ...set, ...(await early.turns.ask(early.packages.of(builder), (turn) => askPackageCommands(invocation, app.name, missing, turn))) });
 
       continue;
     }
@@ -470,19 +479,30 @@ export async function firstDeployApps(here: string, asked: AppsAsked, asks: bool
   return { apps: picked, libraries };
 }
 
-/** INVALID_ARGUMENTS for a deploy that names a JS workspace's library, before any write: its path from the Project's root, or from its workspace's root in its own folder. */
+/** What makes the folder a library, as a sentence says it (`a library of the pnpm workspace (no start script)`), and what makes it an App. */
+function libraryWords({ path, language, workspace }: FoundLibrary) {
+  if (language === "dotnet") return { what: "a .NET library", fix: path === "." ? "add a Dockerfile to deploy it" : `add a Dockerfile to ${path}/ to deploy it` };
+
+  return { what: `a library${workspace === null ? "" : ` of the ${workspace.manager} workspace`} (no start script)`, fix: `add a "start" script to ${path === "." ? "" : `${path}/`}package.json to deploy it` };
+}
+
+/** INVALID_ARGUMENTS for a deploy that names a library, before any write: its path from the Project's root, or from its workspace's root in its own folder. */
 export function libraryRefused(library: FoundLibrary): AzineError {
-  return new AzineError("INVALID_ARGUMENTS", `${library.path} is a library of the ${library.workspace.manager} workspace (no start script), not an App`, {
-    hint: `add a "start" script to ${library.path}/package.json to deploy it`,
-    details: { path: library.path, workspace: library.workspace.path },
+  const { what, fix } = libraryWords(library);
+
+  return new AzineError("INVALID_ARGUMENTS", `${library.path === "." ? "the folder" : library.path} is ${what}, not an App`, {
+    hint: fix,
+    details: { path: library.path, ...(library.workspace !== null && { workspace: library.workspace.path }) },
   });
 }
 
-/** The notice for a workspace library a first deploy skipped, for an agent: what the Detected block's `○ skipped` line says at a terminal. */
+/** The notice for a library a first deploy skipped, for an agent: what the Detected block's `○ skipped` line says at a terminal. */
 export function librarySkippedNotice(library: FoundLibrary): DeployNotice {
+  const { what, fix } = libraryWords(library);
+
   return {
     kind: "library-skipped",
-    message: `${library.path}/ is a library of the ${library.workspace.manager} workspace (no start script), so it isn't deployed; add a "start" script to ${library.path}/package.json to deploy it`,
+    message: `${library.path === "." ? "the folder" : `${library.path}/`} is ${what}, so it isn't deployed; ${fix}`,
     path: library.path,
   };
 }
@@ -532,6 +552,18 @@ export async function checkAppNames(asked: AppsAsked, link: Link | null, root: s
       hint: `run azine deploy again with --app set to a name of ${appNameRule}`,
     });
   }
+}
+
+/**
+ * `--name` in a copy, whose Apps azine.json names already: the names are
+ * what the author's updates go by, so the flag is refused before a login.
+ */
+export function checkCopyName(name: string | undefined, apps: readonly AppEntry[]): void {
+  if (name === undefined) return;
+
+  throw new AzineError("INVALID_ARGUMENTS", `--name ${name} names a first deploy's one App, and this repo's azine.json names its Apps already: ${apps.map((app) => app.name).join(", ")}`, {
+    hint: "run azine deploy again without --name; --project-name names the Project of your copy",
+  });
 }
 
 /** The jobs a Preview deploy left out, as the deploy says it once: `seed is a job; jobs are left out of Previews.` */

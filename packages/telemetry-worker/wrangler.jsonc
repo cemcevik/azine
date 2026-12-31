@@ -1,11 +1,9 @@
-// The telemetry Worker's Wrangler configuration, deployed from GitHub
-// Actions. The production Worker is on the prod
-// account, beside the azine.dev zone, and answers at t.azine.dev, its Custom
-// Domain, and at its workers.dev address; `--env dev`
-// deploys the dev Worker, azine-telemetry-dev, on the test account, from the
-// dev container. Each has its own D1 database (the dev one made
-// 2026-12-07, the production one on the prod account); .github/workflows/telemetry-worker.yml applies the
-// migrations, then deploys.
+// The telemetry Worker's Wrangler configuration, deployed by its maintainers.
+// The production Worker is on the production account, beside the azine.dev
+// zone, and answers at t.azine.dev, its Custom Domain, and at its workers.dev
+// address; `--env dev` deploys the dev Worker, azine-telemetry-dev, on a test
+// account. Each has its own D1 database; the migrations are applied before the
+// Worker is deployed.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "azine-telemetry",
@@ -18,7 +16,7 @@
   "observability": { "enabled": false },
   // The daily roll-up and retention (src/events.ts), ten minutes into the UTC day. Free plan: 5 Cron Triggers per account (workers/platform/limits.mdx).
   "triggers": { "crons": ["10 0 * * *"] },
-  // One day; a longer window waits for the launch's privacy review.
+  // One day, the longest the Worker takes (src/daily-users.ts): a machine can't be followed from one day to the next.
   "vars": { "SALT_WINDOW_SECONDS": "86400" },
   "d1_databases": [{ "binding": "DB", "database_name": "azine-telemetry", "database_id": "53e37941-c156-4108-aa78-67286867b5ea", "migrations_dir": "migrations" }],
   "durable_objects": { "bindings": [{ "name": "DAILY_USERS", "class_name": "DailyUsers" }] },

@@ -1,5 +1,5 @@
 import { printJson } from "./json-print.ts";
-import { ArmClient, AzineError, appObject, appSettingNames, appSettingsChangeProblem, entryInOrder, fieldsListed, productionStage, projectOf, setAppSettings, settingsGiven, settingsOf, sizingOf, stagePlace, targetOf, withSettings, isJob, plural } from "@azine/engine";
+import { ArmClient, AzineError, appObject, appSettingNames, appSettingsChangeProblem, entryInOrder, fieldsListed, projectOf, setAppSettings, settingsGiven, settingsOf, sizingOf, targetOf, withSettings, isJob, plural } from "@azine/engine";
 
 import { checkCiPin, printBumped } from "./ci-pin.tsx";
 import { commandHelp } from "./help.ts";
@@ -8,7 +8,8 @@ import { inProgress, runningDeploy } from "./deploy-state.ts";
 import { unlistedNamed } from "./deploy-apps.ts";
 import { armDeps } from "./deps.ts";
 import { stringValue } from "./flag-values.ts";
-import { deployedAppOf, findLink, groupIdAt, writeLink } from "./link.ts";
+import { deployedAppOf, findLink, writeLink } from "./link.ts";
+import { printLinkNotices } from "./link-notices-printed.tsx";
 import { loginForSubscription } from "./login/project.ts";
 import { holdProject } from "./project-lock.ts";
 import { hued, inMargin, whileWorking } from "./tui/look.tsx";
@@ -16,15 +17,15 @@ import { hued, inMargin, whileWorking } from "./tui/look.tsx";
 import type { CiBump } from "./ci-pin.tsx";
 import type { Invocation } from "./cli.ts";
 import type { AppEntry, AppSettingName, AppSettings, AppSettingsSet, AppSettingsStore, Link } from "@azine/engine";
+import type { LinkNotice } from "./link-notices.ts";
 
 // `azine app set`: writes an
 // App's sizing to azine.json and, for an App already deployed, applies it
-// at once through the engine function the dashboard calls
-// (`setAppSettings`), which saves azine.json through the store
-// `app set` gives it; a never-deployed App gets azine.json
-// only, and its first deploy creates it with them. A folder root detection finds that azine.json
-// doesn't list, named as a new App would be, is added to azine.json with
-// its sizing, as a never-deployed App.
+// at once through the engine's `setAppSettings`, which saves azine.json through
+// the store `app set` gives it; a never-deployed App gets azine.json only, and
+// its first deploy creates it with them. A folder root detection finds that
+// azine.json doesn't list, named as a new App would be, is added to azine.json
+// with its sizing, as a never-deployed App.
 
 /** `azine app`: its help; with --json, which can't print help, INVALID_ARGUMENTS naming the subcommand. */
 export async function appView(invocation: Invocation): Promise<void> {
@@ -175,20 +176,23 @@ export async function appSet(invocation: Invocation): Promise<void> {
 
     if (started !== null) throw inProgress(started, "app set");
 
-    const stage = stagePlace(link, productionStage);
+    const stage = link.stages.production;
     const login = await loginForSubscription(invocation, projectOf(link), stage.subscription);
     const deps = armDeps(invocation, login.credential);
     const arm = new ArmClient(deps, invocation.cloud);
-    const app = deployedAppOf(entry, groupIdAt(stage));
+    const app = await deployedAppOf(arm, link, entry);
     // The bump, once written with azine.json: said before the result.
     let bumped: CiBump | null = null;
+    const notices: LinkNotice[] = [];
 
     // azine.json is this machine's copy of the Project's settings: the engine saves through it once Azure took the change.
     const store: AppSettingsStore = {
       saved: settingsOf(entry),
       // The answered bump goes with azine.json, once it is written.
       save: async (settings) => {
-        await writeLink(root, { ...link, apps: link.apps.map((other) => (other.name === name ? withSettings(entry, settings) : other)) }, io.formats);
+        const written = await writeLink(root, { ...link, apps: link.apps.map((other) => (other.name === name ? withSettings(entry, settings) : other)) }, io);
+
+        notices.push(...written.notices);
         await bump?.write();
         bumped = bump;
       },
@@ -198,7 +202,7 @@ export async function appSet(invocation: Invocation): Promise<void> {
     const set = await setAppSettings(arm, deps, invocation.cloud, app, given, store, { whileApplying });
 
     if (invocation.json) {
-      printJson(io, "app set", { app: appObject(name, app.id), target: target.name, applied: set.applied, revision: set.revision, settings: set.fields });
+      printJson(io, "app set", { app: appObject(name, app.id), target: target.name, applied: set.applied, revision: set.revision, settings: set.fields, ...(notices.length > 0 && { notices }) });
 
       return;
     }
@@ -215,6 +219,7 @@ export async function appSet(invocation: Invocation): Promise<void> {
           : `${["Saved " + name, ...parts, "run azine deploy to create it"].join(" · ")}\n`,
       ),
     );
+    printLinkNotices(invocation, notices);
   } finally {
     await held.release();
   }

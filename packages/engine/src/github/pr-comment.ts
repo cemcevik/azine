@@ -4,7 +4,7 @@ import { z } from "zod";
 // run for it edits in place. The comment's hidden marker carries each
 // App's last state as compact JSON, so a production run and a Preview run
 // each render the whole comment again without losing the other's rows.
-// Rendering is pure (no `node:*`): the dashboard renders the same comment.
+// Rendering is pure (no `node:*`).
 
 /** The marker's opening, by which the comment is found again among a pull request's comments, whatever its text around it says. */
 const prCommentMarker = "<!-- azine:pr-comment";
@@ -24,8 +24,8 @@ const rowSchema = z.object({
   deployed: z.string().nullable(),
 });
 
-/** A line the app registration's owner adds for sign-in on the Previews (notice `redirect-uri-needed`). */
-const signInSchema = z.object({ registration: z.string(), clientId: z.string(), line: z.string(), command: z.string() });
+/** A line the app registration's owner adds for sign-in on the Previews (notice `redirect-uri-needed`). A Template's comment has `line` alone, as anyone may read it. */
+const signInSchema = z.object({ registration: z.string().exactOptional(), clientId: z.string().exactOptional(), line: z.string(), command: z.string().exactOptional() });
 
 const productionSchema = z.object({ status: z.enum(["live", "failed"]), url: z.string().nullable(), log: z.string().nullable(), at: z.string() });
 
@@ -124,6 +124,11 @@ export function withPrChange(state: PrCommentState, change: PrCommentChange): Pr
   return { ...state, branch: change.branch, commit: change.commit, apps, signIn };
 }
 
+/** The state with each sign-in line alone: without the registration's name and client ID, and the command, which has the ID in it. */
+export function withoutSignInIds(state: PrCommentState): PrCommentState {
+  return { ...state, signIn: [...new Set(state.signIn.map(({ line }) => line))].map((line) => ({ line })) };
+}
+
 /** The marker's JSON with `<` and `>` escaped (`<`, `>`), so nothing in it closes the HTML comment. */
 function markerOf(state: PrCommentState): string {
   return `${prCommentMarker} ${JSON.stringify(state).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e")} -->`;
@@ -187,15 +192,21 @@ export function renderPrComment(state: PrCommentState): string {
 
   if (unchanged.length > 0) parts.push([`<details><summary>${unchanged.length} unchanged App${unchanged.length === 1 ? "" : "s"}</summary>`, "", ...table(unchanged), "</details>"]);
 
-  for (const line of state.signIn) {
+  for (const { registration, clientId, line, command } of state.signIn) {
+    if (registration === undefined || clientId === undefined || command === undefined) {
+      parts.push(["⚠️ Sign-in on this Preview needs one line on its app registration:", "", "```text", line, "```", "", "The same deploy on a computer shows the registration, and the command its owner can run."]);
+
+      continue;
+    }
+
     parts.push([
-      `⚠️ Sign-in on this Preview needs one line on the app registration ${cell(line.registration)} (client \`${cell(line.clientId)}\`):`,
+      `⚠️ Sign-in on this Preview needs one line on the app registration ${cell(registration)} (client \`${cell(clientId)}\`):`,
       "",
       "```text",
-      line.line,
+      line,
       "```",
       "",
-      `Its owner can run: \`${cell(line.command)}\``,
+      `Its owner can run: \`${cell(command)}\``,
     ]);
   }
 

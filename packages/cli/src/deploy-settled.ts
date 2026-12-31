@@ -9,6 +9,7 @@ import type { RailpackCommands } from "./build/detect.ts";
 import type { AppsKept, AppsPicked } from "./apps-question.tsx";
 import type { WorkspaceBuild } from "./build/route.ts";
 import type { Answers } from "./deploy-answers.ts";
+import type { SkippedKeys } from "./deploy-env-values.tsx";
 import type { DeployLog } from "./deploy-log.ts";
 import type { NetworkAnswers } from "./deploy-network.ts";
 import type { SettledRoute } from "./deploy-route.ts";
@@ -16,7 +17,8 @@ import type { Continues, DeployNotice } from "./deploy-state.ts";
 import type { EnvChoice, FoundEnvFiles } from "./env-files.ts";
 import type { Login } from "./login/logins.ts";
 import type { PrComment } from "./pr-comment.ts";
-import type { Access, AppEntry, AppWorkspace, EnvFileText, Link, Stage } from "@azine/engine";
+import type { Visibility } from "./public-repo.tsx";
+import type { Access, AppEntry, AppWorkspace, EnvFileText, Link, ProjectTags, Stage, TemplateSettings } from "@azine/engine";
 
 /**
  * What the deploy knows of an App's env files: the env flags' choice (null
@@ -32,6 +34,12 @@ export type EnvFilesState = { choice: EnvChoice | null; found: FoundEnvFiles; fo
 /** What the deploy knows once its arguments, login and build are settled. */
 export type Settled = {
   link: Link | null;
+  /** A Template's azine.json whose local file isn't here: `link` is null, and the first deploy starts from what it says. Null for any other Project. */
+  template: TemplateSettings | null;
+  /** Who can read the folder's GitHub repository, asked as the deploy began; null for a deploy whose azine.json can't newly publish anything: any but a first one, a Template's, a Preview's. */
+  seen: Promise<Visibility> | null;
+  /** The Apps azine.json lists: the Link's, or the Template's; none on any other first deploy. */
+  listed: readonly AppEntry[];
   /** The Stage the deploy deploys. */
   stage: Stage;
   /** The Preview group azine.json links, else the one `--preview-group` names. */
@@ -43,9 +51,13 @@ export type Settled = {
   network: NetworkAnswers;
   /** The network flags, for the first-deploy questions they answer. */
   networkFlags: NetworkFlags;
+  /** The Project's own tags: azine.json's, with the `--tag` flags'; undefined for none. */
+  tags: ProjectTags | undefined;
   regionFlag: string | undefined;
   linkedRegion: string | undefined;
   projectIdFlag: string | undefined;
+  /** `--project-name`: a new Project's name; undefined without it, and in a linked Project, whose azine.json has it. */
+  projectName: string | undefined;
   /** null while a person still picks the login among several (the Account question). */
   login: Login | null;
   loginChoice: LoginChoice;
@@ -71,6 +83,8 @@ export type Settled = {
   recipeHere: (picked?: AppsPicked) => Promise<void>;
   /** What the Apps question was left with, kept while the deploy asks. */
   appsKept: AppsKept;
+  /** The keys `--skip-env` deploys without a value, by App. */
+  skippedEnv: SkippedKeys;
   /** The folders azine.json doesn't list that this deploy leaves out, named under the Plan. */
   notices: DeployNotice[];
   /** `--access`: who may visit the Apps this deploy names. */
@@ -81,8 +95,9 @@ export type Settled = {
   ciBump?: CiBump | null;
 };
 
-/** One App the deploy works on: what was detected (its name, Route, recipe and folder from the root), its folder, its env files, its azine.json entry, and its Route as settled with that entry as this deploy writes it back (null on a first deploy). */
+/** One App the deploy works on: the name its questions and their answers are kept by (`askedAs`: its own before any question renames it, so two Apps of one folder never share an answer), what was detected (its name, Route, recipe and folder from the root), its folder, its env files, its azine.json entry, and its Route as settled with that entry as this deploy writes it back (null on a first deploy). */
 export type DeployApp = {
+  askedAs: string;
   detected: DetectedBuild;
   folder: string;
   env: EnvFilesState;

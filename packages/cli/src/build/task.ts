@@ -15,19 +15,20 @@
 import { AzineError, buildToolImage } from "@azine/engine";
 
 import { commandsAsFlags, railpackCommandFlags, railpackSettingFlags, wrappedStartCommand } from "./detect.ts";
+import { dotnetCopiesSed } from "./dotnet-copies.ts";
 import { envHashArg, registryCacheRefs, secretVariable } from "./local.ts";
-import { envFilePatterns } from "./pack.ts";
+import { neverBuiltPatterns } from "./pack.ts";
 import { railpackArchive, railpackVersion } from "./railpack-tool.ts";
 
 import type { RailpackCommands } from "./detect.ts";
 import type { EnvValue } from "@azine/engine";
 
-/** azine's own pinned Railpack (railpack-tool.ts) for the run's linux/amd64 agent: the one the dev container and CI install (.devcontainer/Dockerfile, .github/workflows/ci.yml). */
+/** azine's own pinned Railpack (railpack-tool.ts) for the run's linux/amd64 agent. */
 const linuxArchive = railpackArchive({ platform: "linux", arch: "x64" });
 
 if (linuxArchive === undefined) throw new AzineError("INTERNAL_ERROR", `azine pins no Railpack ${railpackVersion} for linux-x64`);
 
-/** The Railpack release the `prepare` step downloads; its SHA-256 is the release's `checksums.txt` entry, as checked on Azure and as the dev container pins it. */
+/** The Railpack release the `prepare` step downloads; its SHA-256 is the release's `checksums.txt` entry. */
 export const railpackRelease = {
   version: railpackVersion,
   file: linuxArchive.url.slice(linuxArchive.url.lastIndexOf("/") + 1),
@@ -98,7 +99,8 @@ function startCommandSed(): string {
  * plan does (Railpack puts `.dockerignore`'s lines in the plan's
  * `exclude`), runs `railpack prepare` with a placeholder per env key (the
  * plan records the names, never a value; an empty value would drop the
- * name, as seen on Azure) and wraps the start command.
+ * name, as seen on Azure), wraps the start command and, for a .NET project
+ * (`dotnet`), keeps its files' names (dotnet-copies.ts).
  * `RAILPACK_*` keys get no placeholder: Railpack would read it as its own
  * setting. Nor does a key that isn't a shell name
  * (`a.b-c`, which azine's key rule allows): Railpack records `--env
@@ -112,7 +114,7 @@ function startCommandSed(): string {
  * Next.js static export) go first, with their values, as a
  * local `railpack prepare` gets them.
  */
-export function prepareScript(keys: string[], commands: RailpackCommands = {}, settings: Record<string, string> = {}, serverConfig: string | null = null): string {
+export function prepareScript(keys: string[], commands: RailpackCommands = {}, settings: Record<string, string> = {}, serverConfig: string | null = null, dotnet = false): string {
   const placeholders = [
     ...railpackSettingFlags(settings).map((word, index) => (index % 2 === 0 ? word : quoted(word))),
     ...keys.filter((key) => !key.startsWith("RAILPACK_") && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key)).flatMap((key) => ["--env", quoted(`${key}=x`)]),
@@ -132,12 +134,13 @@ export function prepareScript(keys: string[], commands: RailpackCommands = {}, s
     `tar -xzf ${archive} -C ${railpackFolder} railpack`,
     "cd /workspace",
     ...(serverConfig === null ? [] : [`echo ${Buffer.from(serverConfig).toString("base64")} | base64 -d > ${serverConfigFile}`]),
-    `printf '\\n%s\\n' ${[planFile, ...envFilePatterns].map(quoted).join(" ")} >> .dockerignore`,
+    `printf '\\n%s\\n' ${[planFile, ...neverBuiltPatterns].map(quoted).join(" ")} >> .dockerignore`,
     `if ! ${railpackFolder}/railpack prepare . ${placeholders.join(" ")}${placeholders.length > 0 ? " " : ""}--plan-out ${planFile}; then echo "${prepareMarkers.prepareFailed}"; exit 1; fi`,
     `cat > ${railpackFolder}/start.sed <<'AZINE_SED'`,
     startCommandSed(),
     "AZINE_SED",
     `sed -i -E -f ${railpackFolder}/start.sed ${planFile}`,
+    ...(dotnet ? [`cat > ${railpackFolder}/dotnet.sed <<'AZINE_SED'`, dotnetCopiesSed(), "AZINE_SED", `sed -i -f ${railpackFolder}/dotnet.sed ${planFile}`] : []),
     ...(keys.length > 0 ? [`cat > ${railpackFolder}/secrets.sed <<'AZINE_SED'`, secretsSed(keys), "AZINE_SED", `sed -i -f ${railpackFolder}/secrets.sed ${planFile}`] : []),
     "",
   ].join("\n");
@@ -149,14 +152,14 @@ export function prepareScript(keys: string[], commands: RailpackCommands = {}, s
  * writes it (seen 2026-11-18): two-space indent, keys sorted, so a
  * top-level `"secrets": [` list (on one line or several) is followed by
  * `steps`, and is absent without `--env`. The list Railpack wrote goes;
- * the new one opens the object, before `steps` as before.
+ * the new one opens the object, before `steps`.
  */
 function secretsSed(keys: string[]): string {
   return [String.raw`/^  "secrets": \[[^]]*\],*$/d`, String.raw`/^  "secrets": \[$/,/^  \],*$/d`, `1s/^{$/{"secrets": ${sedReplacement(JSON.stringify(keys))},/`].join("\n");
 }
 
 /** What the `build` step builds: a Dockerfile (its path in the folder) or Railpack's plan. */
-export type TaskRecipe = { method: "dockerfile"; file: string } | { method: "railpack"; commands: RailpackCommands; settings: Record<string, string>; serverConfig: string | null };
+export type TaskRecipe = { method: "dockerfile"; file: string } | { method: "railpack"; commands: RailpackCommands; settings: Record<string, string>; serverConfig: string | null; dotnet: boolean };
 
 export type TaskInput = {
   recipe: TaskRecipe;
@@ -227,7 +230,7 @@ export function taskYaml(input: TaskInput): string {
 
   const prepare =
     input.recipe.method === "railpack"
-      ? ["  - id: prepare", "    cmd: >-", `      ${stepCommand("prepare", prepareScript(input.keys, input.recipe.commands, input.recipe.settings, input.recipe.serverConfig))}`, `    timeout: ${prepareTimeoutSeconds}`]
+      ? ["  - id: prepare", "    cmd: >-", `      ${stepCommand("prepare", prepareScript(input.keys, input.recipe.commands, input.recipe.settings, input.recipe.serverConfig, input.recipe.dotnet))}`, `    timeout: ${prepareTimeoutSeconds}`]
       : [];
 
   return ["version: v1.1.0", "steps:", ...prepare, "  - id: build", `    env: [${env.join(", ")}]`, "    cmd: >-", `      ${stepCommand("build", buildScript(input))}`, `    timeout: ${buildTimeoutSeconds}`, ""].join("\n");

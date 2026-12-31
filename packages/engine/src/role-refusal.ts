@@ -4,7 +4,7 @@
 // the condition on the login's role when Azure's message names one. Every
 // role assignment azine writes goes through `grantRefused`: an App's or job's
 // AcrPull, a Shared Environment's Reader, a Function App's Storage Blob Data
-// Owner, the purge Job's AcrDelete. The dashboard reads the same error.
+// Owner, the purge Job's AcrDelete.
 
 import { groupNameOf, nameOf } from "./arm/resources.ts";
 import { AzineError } from "./errors.ts";

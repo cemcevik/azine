@@ -1,7 +1,6 @@
 // What a person does next after an error, as facts each front end words:
-// the CLI says it as the command to run, a dashboard with no CLI as its
-// own button or page. The engine never words a CLI command in one;
-// `AzineError.hint` carries the hints that name no command.
+// the CLI says it as the command to run. The engine never words a CLI command
+// in one; `AzineError.hint` carries the hints that name no command.
 
 import type { EnvScope } from "./env-holder.ts";
 
@@ -37,6 +36,8 @@ export type EnvKeysWhere = "app" | "pull" | "scope";
  *   again with one of when it runs, the `azure` trigger, or a command.
  * - `job-scaling`: `field` out of the job's azine.json entry, then the
  *   trigger set to `azure` again.
+ * - `conventions-unusable`: `names` set right in the azine.json named, or
+ *   the naming conventions set one by one.
  */
 export type NextStep =
   | { kind: "grant-role"; group: string; principal: string; role: string; scope: string; conditioned: boolean; operation: Operation }
@@ -61,6 +62,7 @@ export type NextStep =
   | { kind: "job-set-what"; job: string }
   | DeployNextStep
   | EnvNextStep
+  | { kind: "conventions-unusable" }
   | { kind: "ci-previews-unscoped"; run: CiRun }
   | { kind: "ci-destroy-from-terminal" };
 
@@ -178,5 +180,8 @@ export type EnvNextStep =
   | { kind: "env-values-too-large"; files: string[] }
   | { kind: "env-scope-use"; scopes: EnvScope[] }
   | { kind: "env-scope-flags"; scopes: EnvScope[] }
+  | { kind: "env-scope-one"; command: "set" | "push"; scopes: EnvScope[] }
+  | { kind: "env-off-production" }
+  | { kind: "address-unusable"; key: string; app: string; targets: string[] }
   | { kind: "env-conflict"; keys: string[] }
   | { kind: "env-keys-unset" };

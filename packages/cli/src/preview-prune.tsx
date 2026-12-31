@@ -1,5 +1,5 @@
 import { printJson } from "./json-print.ts";
-import { ArmClient, AzineError, destroyChangesAzure, goneImagePreviews, graphClient, linkedPreviewGroup, plain, planPreviewLogins, plural, previewLeftovers, previewRegistry, previewRepositories, projectOf, pushedRecently, readPreviews, recentPushMinutes, takeOffLeftovers } from "@azine/engine";
+import { appResourceName, ArmClient, AzineError, destroyChangesAzure, goneImagePreviews, graphClient, linkedPreviewGroup, namingOf, plain, planPreviewLogins, plural, previewLeftovers, previewNames, previewRegistry, previewRepositories, projectOf, pushedRecently, readPreviews, recentPushMinutes, takeOffLeftovers } from "@azine/engine";
 
 import { previewRemovalLogins } from "./preview-access.tsx";
 import { DeployLog } from "./deploy-log.ts";
@@ -21,7 +21,7 @@ import { duration } from "./tui/time.ts";
 import type { Invocation, Io } from "./cli.ts";
 import type { DeployNotice, DestroyResult } from "./deploy-state.ts";
 import type { Login } from "./login/logins.ts";
-import type { DestroyPlan, Leftovers, Link, PreviewApp, PreviewRow, PreviewStage } from "@azine/engine";
+import type { DestroyPlan, Leftovers, Link, PreviewApp, PreviewRow, PreviewStage, RegistrationNaming } from "@azine/engine";
 
 // `azine preview prune`: the Previews whose branch is gone from `origin`, as
 // `git ls-remote --heads origin` lists its branches, offered as a
@@ -82,9 +82,9 @@ export async function previewPrune(invocation: Invocation): Promise<void> {
 
   if (holder !== null) throw envCommandInProgress(holder, "preview prune", link.name);
 
-  const group = linkedPreviewGroup(link);
-  const login = await loginForSubscription(invocation, projectOf(link), group.subscription);
+  const login = await loginForSubscription(invocation, projectOf(link), link.stages.production.subscription);
   const arm = new ArmClient(armDeps(invocation, login.credential), invocation.cloud);
+  const group = await linkedPreviewGroup(arm, link);
   const previews = await readPreviews(arm, { projectId: link.projectId, groupId: group.id }, link.apps.map((app) => app.name));
 
   const onOrigin = new Set(remote.branches);
@@ -92,7 +92,8 @@ export async function previewPrune(invocation: Invocation): Promise<void> {
   const kept = previews.filter((row) => onOrigin.has(row.stage.branch));
 
   // Redirect URIs whose Preview is gone: the first removal takes them off, a removal having kept them before.
-  const leftovers = previewLeftovers(previews, link.apps.map((entry) => entry.containerApp ?? entry.name));
+  const naming = namingOf(link);
+  const leftovers = previewLeftovers(previews, await Promise.all(link.apps.map((entry) => appResourceName(naming, entry))), await previewNames(naming));
 
   if (gone.length === 0) {
     // Nothing to prune still takes off gone Previews' images and callbacks, with no question: azine's own, of Previews that are gone.
@@ -148,7 +149,7 @@ export async function previewPrune(invocation: Invocation): Promise<void> {
     // A person detached from the removal: it goes on in the background, and the next would be refused while it runs.
     if (removed.length === before) return;
 
-    uris.push(...removalUris(plan, removed.at(-1), link.name));
+    uris.push(...removalUris(plan, removed.at(-1), naming));
   }
 
   if (invocation.json) {
@@ -313,13 +314,13 @@ async function takeOffKept(invocation: Invocation, link: Link, login: Login, lef
   const side = previewRemovalLogins(link);
   const found = await planPreviewLogins(graph, { projectId: link.projectId, brought: side.brought, signIn: link.ci?.signIn }, side.apps, [], leftovers);
   const taken = found.rows.length === 0 ? { removed: [], kept: [] } : await takeOffLeftovers(graph, deps, found.rows);
-  const words = (name: string) => registrationWords(name, found.rows.find((row) => row.name === name)?.madeByAzine ?? false, link.name);
+  const words = (name: string) => registrationWords(name, found.rows.find((row) => row.name === name)?.madeByAzine ?? false, namingOf(link));
 
   return [...taken.removed.map((entry) => ({ ...entry, words: words(entry.registration), removed: true })), ...[...found.kept, ...taken.kept].map((entry) => ({ ...entry, words: words(entry.registration), removed: false }))];
 }
 
 /** A removal's gone-Preview callbacks (its `gone`): taken off, or kept when its result names them in notice `redirect-uri-kept`. */
-function removalUris(plan: DestroyPlan, result: DestroyResult | undefined, project: string): UriLine[] {
+function removalUris(plan: DestroyPlan, result: DestroyResult | undefined, project: RegistrationNaming): UriLine[] {
   const refused = new Set((result?.notices ?? []).flatMap((notice) => (notice.kind === "redirect-uri-kept" ? [notice.uri] : [])));
 
   return (plan.registrations ?? []).flatMap((row) => (row.gone ?? []).map((uri) => ({ uri, registration: row.name, words: registrationWords(row.name, row.madeByAzine, project), removed: !refused.has(uri) })));

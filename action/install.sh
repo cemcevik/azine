@@ -61,6 +61,20 @@ version="${version#v}"
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "version must be azine's version exactly, as 0.10.0: '${AZINE_ACTION_VERSION:-}'"
 
+# An empty ID. azine's workflow holds the IDs themselves, or reads them from GitHub secrets when the repository keeps them
+# out of its files; a secret that isn't set reads as an empty string, and GitHub passes no Actions secrets to a run for a
+# pull request from a fork or by Dependabot ("Using secrets in GitHub Actions", docs.github.com). The action sees the empty
+# input alone, so the message says "if", and the page it links to holds the cases.
+empty() {
+  fail "$1 empty. If the workflow reads $2, $3 passed to this run. Run azine ci update, or azine ci init in your own copy of a repository. More: https://azine.dev/docs/ci#client-id-or-tenant-id-is-empty"
+}
+client_secret="AZINE_CLIENT_ID (AZINE_PREVIEW_CLIENT_ID for a Preview)"
+case "${AZINE_ACTION_CLIENT_ID:+client}/${AZINE_ACTION_TENANT_ID:+tenant}" in
+  /) empty "client-id and tenant-id are" "them from GitHub secrets" "AZINE_TENANT_ID and $client_secret are missing or weren't" ;;
+  /tenant) empty "client-id is" "it from a GitHub secret" "$client_secret is missing or wasn't" ;;
+  client/) empty "tenant-id is" "it from a GitHub secret" "AZINE_TENANT_ID is missing or wasn't" ;;
+esac
+
 for input in CLIENT_ID TENANT_ID; do
   value="AZINE_ACTION_${input}"
   [[ "${!value:-}" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || fail "$(tr 'A-Z_' 'a-z-' <<<"$input") must be a GUID, as azine ci init writes it: '${!value:-}'"

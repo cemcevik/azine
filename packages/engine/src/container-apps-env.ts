@@ -8,17 +8,19 @@
 
 import { z } from "zod";
 
-import { containerAppDefinition, microsoftAppApiVersion, neverRan } from "./arm/resources.ts";
+import { containerAppDefinition, containerAppSecrets, microsoftAppApiVersion, neverRan } from "./arm/resources.ts";
 import { containerAt } from "./container-apps-settings.ts";
 import { portKey } from "./env-files.ts";
 import { containerAppKeyWrite, envRecordSecret, oversized, readRecord, recordedKey, recordOver, secretNames, secretsBytes, secretValue } from "./env-record.ts";
 import { AzineError } from "./errors.ts";
+import { readOwnApp } from "./settled-names.ts";
 import { bytesOf, containerAppSecretsAt, maxSecretBytes, maxSecretsBytes, readSecrets, withSecrets } from "./secret-store.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { ContainerAppDefinition, ContainerAppSecret } from "./arm/resources.ts";
 import type { AzureEnv, AzureKey, EnvChange, EnvChangeSummary, EnvEdit } from "./env-change.ts";
-import type { EnvRecord, Written } from "./env-record.ts";
+import type { EnvValue } from "./env-files.ts";
+import type { EnvRecord, EnvWriter, Written } from "./env-record.ts";
 import type { SecretsAt } from "./secret-store.ts";
 import type { EnvApp, EnvRead } from "./target.ts";
 import type { Json } from "./http/send.ts";
@@ -77,7 +79,7 @@ export function azureEnvOf(current: ContainerAppDefinition, secrets: ContainerAp
 
 /**
  * The Container App's env (`app.id`) without values: null when it doesn't
- * exist, or its create failed before it ever ran (deploy treats such an
+ * exist or isn't the Project's (`readOwnApp`), or its create failed before it ever ran (deploy treats such an
  * App as not there, and Azure refuses its `listSecrets`). Its values come
  * with its secrets (`listSecrets`), PERMISSION_DENIED for a login refused them.
  */
@@ -93,7 +95,7 @@ export async function readContainerAppEnv(arm: ArmClient, app: EnvApp): Promise<
  * Azure has it (a job's trigger and its rules' secrets among them).
  */
 export async function readEnvAt(arm: ArmClient, app: EnvApp, at: { apiVersion: string; secrets: SecretsAt }): Promise<EnvRead | null> {
-  const current = await arm.get(app.id, at.apiVersion, containerAppDefinition);
+  const current = await readOwnApp(arm, app, at.apiVersion, containerAppDefinition);
 
   if (current === null || neverRan(current)) return null;
 
@@ -102,6 +104,24 @@ export async function readEnvAt(arm: ArmClient, app: EnvApp, at: { apiVersion: s
     tags: current.tags ?? {},
     values: async () => azureEnvOf(current, await readSecrets(arm, app.id, at.secrets), app.app),
   };
+}
+
+/**
+ * A Container App or Job as a deploy sends it on, with `keys` set in its
+ * container's env and in azine's record, as an env write sets them: its
+ * definition and its secrets. As they were for a new one (null), or with
+ * nothing to set.
+ */
+export async function withKeysSet(current: ContainerAppDefinition | null, secrets: ContainerAppSecret[], container: string, set: { keys: EnvValue[]; by: EnvWriter } | undefined, now: number): Promise<{ current: ContainerAppDefinition | null; secrets: ContainerAppSecret[] }> {
+  if (current === null || set === undefined || set.keys.length === 0) return { current, secrets };
+
+  const change = await azureEnvOf(current, secrets, container).change({ set: set.keys, remove: [] }, { at: new Date(now).toISOString(), by: set.by });
+
+  if (change === null) return { current, secrets };
+
+  const changed = containerAppDefinition.parse(change.body);
+
+  return { current: changed, secrets: containerAppSecrets.shape.value.parse(changed.properties?.configuration?.secrets ?? []) };
 }
 
 /** What the change is made from: the App's definition and secret values as read, which container is azine's, its keys and the record. */
@@ -135,7 +155,7 @@ async function containerAppEnvChange(azure: HeldEnv, edit: EnvEdit, written: Wri
 
   for (const key of edit.set) {
     const has = azure.keys.find((entry) => entry.name === key.name);
-    const { secret, env } = containerAppKeyWrite(key.name, key.value, names);
+    const { secret, env } = containerAppKeyWrite(key, names);
 
     // The value it has, kept as azine keeps it: nothing to send for this key.
     if (has !== undefined && has.value === key.value && has.secret === secret) continue;

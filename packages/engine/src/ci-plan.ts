@@ -1,10 +1,13 @@
 import { z } from "zod";
 
 import { ciConditionVersion, ciRoleTag, missingCiActions } from "./ci-setup.ts";
-import { ciWorkflowPath } from "./ci-workflow.ts";
+import { ciSecretNames, ciWorkflowPath } from "./ci-workflow.ts";
 import { sameId } from "./arm/resources.ts";
+import { isAzineTag, retagWords, tagChanges } from "./project-tags.ts";
+import { madeForProject, ownerOf, tagValue } from "./plan.ts";
 
 import type { CiIdentitySetup, CiRetiredSetup, CiRoleSetup, CiSetup, CiStage, FoundPermissions } from "./ci-setup.ts";
+import type { Tags } from "./plan.ts";
 
 // The CI Plan: what `ci init` and `ci update` would make, change or leave
 // of the CI setup, a Plan apart from a deploy's. A pure function of the
@@ -12,8 +15,8 @@ import type { CiIdentitySetup, CiRetiredSetup, CiRoleSetup, CiSetup, CiStage, Fo
 
 /**
  * A CI Plan row's kind: a CI identity, its trust rule, the CI role, an
- * identity's assignment of it, or the workflow
- * file; and the Previews' side: the Preview group, the Preview identity and
+ * identity's assignment of it, a GitHub secret a Template's workflow reads,
+ * or the workflow file; and the Previews' side: the Preview group, the Preview identity and
  * its pull right; the built-in roles the CI identities get outside their
  * groups; and how Previews sign in: azine.json's `ci.signIn`, the
  * wildcard line on each registration, and the `per-preview` grant (Graph's
@@ -35,8 +38,10 @@ export const ciPlanKinds = z.enum([
   "registration-owner",
   "directory-role",
   "role-assignment",
+  "github-secret",
   "workflow",
   "app-registration",
+  "sign-in-approval",
 ]);
 
 export type CiPlanKind = z.infer<typeof ciPlanKinds>;
@@ -54,11 +59,13 @@ const ciPlanItemSchema = z.object({
   symbol: z.enum(["+", "~", "=", "-"]),
   /** Why a row is updated. */
   reason: z.string().exactOptional(),
+  /** The Project's own tags (azine.json's `tags`) a resource is made with, or gets or has corrected where it is there. */
+  tags: z.record(z.string(), z.string()).exactOptional(),
   /** For a role: the actions it lacks, as `missingCiActions` names them. */
   missing: z.array(z.string()).exactOptional(),
   /** For a sign-in row: the app registration it is on, by its name. */
   registration: z.string().exactOptional(),
-  /** For an `app-registration` row: the Apps whose Previews sign in with it. */
+  /** For an `app-registration` or `sign-in-approval` row: the Apps whose Previews sign in with it. */
   apps: z.array(z.string()).exactOptional(),
   /** For an `app-registration` row the Previews share with production: the Apps that sign in with it in production. */
   production: z.array(z.string()).exactOptional(),
@@ -77,18 +84,18 @@ export type FoundTrustRule = { issuer: string; subject: string; audiences: strin
 /** An assignment as ARM answers it: its role, its principal, its condition (null without one). */
 export type FoundAssignment = { roleDefinitionId: string; principalId: string; condition?: string | null | undefined; conditionVersion?: string | null | undefined };
 
-/** A CI identity as the reads found it: its service principal, its trust rule (null when gone) and its `ciRoleTag` (null when it has none: made by an older azine). */
-export type FoundCiIdentity = { principalId: string; trustRule: FoundTrustRule | null; roleTag: string | null };
+/** A CI identity as the reads found it: its service principal, its trust rule (null when gone) and its tags. */
+export type FoundCiIdentity = { principalId: string; trustRule: FoundTrustRule | null; tags: Tags };
 
 /** The CI role as the reads found it. */
 export type FoundCiRole = { assignableScopes: string[]; permissions: FoundPermissions[] };
 
 /**
  * What the reads found of the Previews' side: whether the Preview group is
- * there, the Preview identity's principal (null when gone), and whether it
- * holds its pull right on the registry.
+ * there, the Preview identity's principal (null when gone), whether it
+ * holds its pull right on the registry, and the tags of each that is there.
  */
-export type FoundPreviews = { group: boolean; identity: { principalId: string } | null; pull: boolean };
+export type FoundPreviews = { group: boolean; identity: { principalId: string } | null; pull: boolean; groupTags?: Tags | null | undefined; identityTags?: Tags | null | undefined };
 
 /**
  * What the reads found of the Previews' CI parts `--previews off` removes:
@@ -112,8 +119,39 @@ const symbols = { create: "+", update: "~", keep: "=", delete: "-" } as const;
 
 type Row = { kind: CiPlanKind; id: string; name: string; stage?: CiStage; scope?: string };
 
-function row(base: Row, action: CiPlanItem["action"], extra: { reason?: string; missing?: string[] } = {}): CiPlanItem {
+function row(base: Row, action: CiPlanItem["action"], extra: { reason?: string; missing?: string[]; tags?: Tags } = {}): CiPlanItem {
   return { ...base, action, symbol: symbols[action], ...extra };
+}
+
+/**
+ * The tags a write merges into a resource of the setup that is there, whose
+ * tags are `has`: those of `wanted` it lacks or has another value for. On
+ * one azine didn't make for the Project, the CI role's alone, on an identity.
+ */
+export function ciTagChanges(has: Tags, wanted: Tags): Tags {
+  const changes = tagChanges(has, wanted);
+
+  return madeForProject(has, ownerOf(wanted) ?? "") ? changes : Object.fromEntries(Object.entries(changes).filter(([name]) => name.toLowerCase() === ciRoleTag));
+}
+
+/** The row of a resource with tags: created with `wanted`, updated where the one there, whose tags are `has` (null: gone), needs any written, else kept. */
+function taggedRow(base: Row, wanted: Tags, has: Tags | null): CiPlanItem {
+  const own = (tags: Tags) => Object.fromEntries(Object.entries(tags).filter(([name]) => !isAzineTag(name) && name.toLowerCase() !== ciRoleTag));
+  const shown = (tags: Tags) => (Object.keys(own(tags)).length === 0 ? {} : { tags: own(tags) });
+
+  if (has === null) return row(base, "create", shown(wanted));
+
+  const changes = ciTagChanges(has, wanted);
+
+  if (Object.keys(changes).length === 0) return row(base, "keep");
+
+  // Its tag naming the CI role written: one naming another role, or none, is written again, after the role (applyCiPlan).
+  const role = tagValue(changes, ciRoleTag) === undefined ? [] : [tagValue(has, ciRoleTag) === undefined ? "has no CI role tag" : "names another CI role"];
+  const retag = retagWords({ has, retag: own(changes) });
+  const reason = [...role, ...(retag === undefined ? [] : [retag])].join(", ");
+
+  // azine's own tags alone, spelled in another case or changed by someone: left as they are.
+  return reason === "" ? row(base, "keep") : row(base, "update", { reason, ...shown(changes) });
 }
 
 /** The same strings, whatever their order and case. */
@@ -163,7 +201,7 @@ const remade = "its identity is made again";
 
 /** Why an assignment found differs from the setup's, or null when it matches. */
 function assignmentChange(wanted: { condition: string | null; conditionVersion: string | null }, roleId: string, found: FoundAssignment, identity: { principalId: string } | null): string | null {
-  // Azure doesn't move an assignment to another principal: a CI identity made again needs its assignment made again (04's apply deletes and puts it).
+  // Azure doesn't move an assignment to another principal: a CI identity made again needs its assignment made again (the apply deletes and puts it).
   if (identity === null || found.principalId !== identity.principalId) return remade;
 
   if (!sameId(found.roleDefinitionId, roleId)) return "names another role";
@@ -204,9 +242,7 @@ export function diffCiPlan(setup: CiSetup, found: CiFound): CiPlan {
 
     const identityRow = { kind: "ci-identity", id: identity.id, name: identity.name, stage } as const;
 
-    // Its tag naming the CI role written: one naming another role, or none, is written again, after the role (applyCiPlan).
-    if (foundIdentity === null) identityRows.push(row(identityRow, "create"));
-    else identityRows.push(foundIdentity.roleTag === (identity.tags[ciRoleTag] ?? null) ? row(identityRow, "keep") : row(identityRow, "update", { reason: foundIdentity.roleTag === null ? "has no CI role tag" : "names another CI role" }));
+    identityRows.push(taggedRow(identityRow, identity.tags, foundIdentity?.tags ?? null));
 
     const foundRule = foundIdentity?.trustRule ?? null;
     const ruleChange = foundRule === null ? null : trustRuleChange(identity.trustRule, foundRule);
@@ -266,20 +302,34 @@ function previewsRows(setup: CiSetup, found: FoundPreviews | undefined): Preview
   if (previews === null) return { first: [], last: [] };
 
   const stage = "preview" as const;
-  const first: CiPlanItem[] = [row({ kind: "preview-group", id: previews.group.id, name: previews.group.name, stage }, found?.group === true ? "keep" : "create")];
+  const first: CiPlanItem[] = [taggedRow({ kind: "preview-group", id: previews.group.id, name: previews.group.name, stage }, previews.group.tags, found?.group === true ? (found.groupTags ?? {}) : null)];
   const last: CiPlanItem[] = [];
   const identityFound = found?.identity ?? null;
 
-  if (previews.identity !== null) first.push(row({ kind: "preview-identity", id: previews.identity.id, name: previews.identity.name, stage }, identityFound === null ? "create" : "keep"));
+  if (previews.identity !== null) first.push(taggedRow({ kind: "preview-identity", id: previews.identity.id, name: previews.identity.name, stage }, previews.identity.tags, identityFound === null ? null : (found?.identityTags ?? {})));
 
   if (previews.pull !== null) last.push(row({ kind: "pull-grant", id: previews.pull.id, name: previews.identity?.name ?? "", stage, scope: previews.pull.scope }, identityFound !== null && found?.pull === true ? "keep" : "create"));
 
   return { first, last };
 }
 
-/** Whether the CI Plan changes anything in Azure or Entra: the workflow file is the repository's, `ci.signIn` azine.json's. */
+/** The rows that are neither Azure's nor Entra's: the workflow file and the secrets are the repository's, `ci.signIn` azine.json's. */
+const outsideAzure: ReadonlySet<CiPlanKind> = new Set(["workflow", "github-secret", "sign-in"]);
+
+/** Whether the CI Plan changes anything in Azure or Entra. */
 export function ciPlanChangesAzure(plan: CiPlan): boolean {
-  return plan.items.some((entry) => entry.kind !== "workflow" && entry.kind !== "sign-in" && entry.action !== "keep");
+  return plan.items.some((entry) => !outsideAzure.has(entry.kind) && entry.action !== "keep");
+}
+
+/**
+ * The rows of the GitHub secrets a Template's CI reads, in the order they
+ * are saved, by name alone: one is always written, as GitHub never shows
+ * what it holds. `saved`: the names the repository has.
+ */
+export function secretPlanItems(saved: readonly string[], previews: boolean): CiPlanItem[] {
+  const { tenantId, production, preview, localFile } = ciSecretNames;
+
+  return [tenantId, production, ...(previews ? [preview] : []), localFile].map((name) => row({ kind: "github-secret", id: name, name }, saved.includes(name) ? "update" : "create"));
 }
 
 /**
