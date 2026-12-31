@@ -5,16 +5,17 @@ import { Box, Text, useInput } from "ink";
 
 import { isRole, kindLabel, planLabels, pullDetail, rowLabel, rowLabels, withoutRoles } from "./tui/kinds.ts";
 import { duration } from "./tui/time.ts";
-import { Cancelled, Dim, Fact, FitRow, Hints, holdAboveQuestion, Line, Sentence, Styled, ask, printLines, useCancel } from "./tui/look.tsx";
+import { Cancelled, Dim, editText, emptyField, Fact, FitRow, Hints, holdAboveQuestion, Line, Sentence, Styled, ask, printLines, replacedText, Typed, useCancel } from "./tui/look.tsx";
 import { plain } from "@azine/engine";
 import { registrationLabel } from "./deploy-screens.tsx";
 import { CiSectionLines, grantLabels, grantText } from "./ci-init-screens.tsx";
 import { ciWorkflowNext, registrationDestroyReason } from "./deploy-state.ts";
+import { linkNoticesIn } from "./link-notices.ts";
 
 import type { CiSection } from "./ci-init-screens.tsx";
 import type { Io } from "./cli.ts";
 import type { DestroyResult, Step } from "./deploy-state.ts";
-import type { Finish } from "./tui/look.tsx";
+import type { Finish, TextField } from "./tui/look.tsx";
 import type { ReactNode } from "react";
 import type { DestroyItem, DestroyKind, DestroyPlan, GoneResource, RegistrationDestroy } from "@azine/engine";
 
@@ -121,6 +122,8 @@ function goneNames(gone: GoneResource[]): string {
 
 /** The destroy Plan as a person reads it, before the question, styled as a deploy's: `-` in red for what goes, `=` dim for what stays, and why. `destroy --app`'s shows the workflow's bump the CI-pin question answered as its CI section. */
 export function printDestroyPlan(io: Io, plan: DestroyPlan, removed: Removed | null = null, ci?: CiSection): void {
+  io.hiding?.learnPlan(plan);
+
   if (removed !== null) {
     printAppPlan(io, plan, removed, ci);
 
@@ -314,7 +317,7 @@ function printAppPlan(io: Io, plan: DestroyPlan, removed: Removed, ci: CiSection
 
 /** The question that confirms a destroy: a whole one by the Project's name, `destroy --app` by the App's. */
 function ConfirmName({ name, what, finish }: { name: string; what: "project" | "app"; finish: Finish<string> }) {
-  const [typed, setTyped] = useState("");
+  const [field, setField] = useState<TextField>(emptyField);
   const [refused, setRefused] = useState<string | null>(null);
   const [answered, setAnswered] = useState(false);
   const label = what === "app" ? `Remove ${name}?` : `Type ${name} to destroy it:`;
@@ -325,26 +328,20 @@ function ConfirmName({ name, what, finish }: { name: string; what: "project" | "
     if (answered) return;
 
     if (key.return) {
-      if (typed.trim() === name) {
+      const typed = field.text.trim();
+
+      if (typed === name) {
         setAnswered(true);
         finish.done(name);
-      } else if (typed.trim() !== "") {
-        setRefused(typed.trim());
-        setTyped("");
+      } else if (typed !== "") {
+        setRefused(typed);
+        setField(replacedText(field, ""));
       }
 
       return;
     }
 
-    if (key.backspace || key.delete) {
-      setTyped((current) => current.slice(0, -1));
-
-      return;
-    }
-
-    if (key.ctrl || key.meta || key.escape || key.upArrow || key.downArrow || key.leftArrow || key.rightArrow || key.tab) return;
-
-    setTyped((current) => current + input.replaceAll(/[\r\n]/g, ""));
+    setField((current) => editText(current, input, key) ?? current);
   });
 
   if (answered) {
@@ -365,8 +362,7 @@ function ConfirmName({ name, what, finish }: { name: string; what: "project" | "
         </Line>
         <Text>
           {"    › "}
-          {typed}
-          <Styled hue="cyan">▏</Styled>
+          <Typed field={field} />
         </Text>
         {refused === null ? null : <Hints>{`✗ ${plain(refused)} isn't ${name}; type the App's name as it is, or ctrl+c to keep everything`}</Hints>}
       </Box>
@@ -377,8 +373,7 @@ function ConfirmName({ name, what, finish }: { name: string; what: "project" | "
     <Box flexDirection="column">
       <Line mark="ask">
         <Styled bold>{`${label} `}</Styled>
-        {typed}
-        <Styled hue="cyan">▏</Styled>
+        <Typed field={field} />
       </Line>
       {refused === null ? <Hints>ctrl+c keeps everything</Hints> : <Hints>{`✗ ${plain(refused)} isn't ${name}; type the Project's name as it is, or ctrl+c to keep everything`}</Hints>}
     </Box>
@@ -450,6 +445,11 @@ export function printDestroyed(io: Io, result: DestroyResult, finish: { elapsedM
       {fact("Next", <Dim>{nextLine(removed)}</Dim>, "next", true)}
       {workflowLeft(result) ? fact("", <Dim>{ciWorkflowNext}</Dim>, "workflow", true) : null}
       {fact("Log", finish.log, "log", true)}
+      {linkNoticesIn(result.notices ?? []).map((notice) => (
+        <Line key={notice.kind} mark="notice">
+          {notice.message}
+        </Line>
+      ))}
       <Text> </Text>
     </Box>,
   );
@@ -508,6 +508,7 @@ export function describeDestroyed(result: DestroyResult, finish: { elapsedMs: nu
     fact("Next", nextLine(removed)),
     ...(workflowLeft(result) ? [fact("Next", ciWorkflowNext, 1)] : []),
     fact("Log", finish.log),
+    ...linkNoticesIn(result.notices ?? []).map((notice) => `  ! ${notice.message}`),
     "",
   ];
 

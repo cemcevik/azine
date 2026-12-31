@@ -1,8 +1,8 @@
-import { ArmClient, AzineError, appResourceId, ciPreviewsPrincipal, destroyChangesAzure, grantDestroyRows, imageSources, planDestroy, planLoginDestroy, productionStage, projectOf, readSignIn, registryZoneName, removedCounts, stagePlace, targetOf } from "@azine/engine";
+import { ArmClient, AzineError, appResourceId, ciPreviewsPrincipal, destroyChangesAzure, grantDestroyRows, groupIdAt, imageSources, planDestroy, planLoginDestroy, plural, productionStage, projectOf, readSignIn, registryZoneName, removedCounts, targetOf, appResourceName, ciNames, namingOf, previewsToDestroy } from "@azine/engine";
 import { printJson } from "./json-print.ts";
 
 import { loginRegistrations } from "./ci-init.ts";
-import { bumpSection } from "./ci-init-screens.tsx";
+import { sectionAlone } from "./ci-init-screens.tsx";
 import { checkCiPin } from "./ci-pin.tsx";
 import { destroyConfirmHint } from "./commands/destroy.ts";
 import { DeployLog } from "./deploy-log.ts";
@@ -12,10 +12,11 @@ import { RegistryClient } from "./build/registry.ts";
 import { armDeps } from "./deps.ts";
 import { askConfirmName, describeDestroyed, destroySteps, printDestroyPlan, printDestroyed } from "./destroy-screens.tsx";
 import { stringValue } from "./flag-values.ts";
-import { groupIdAt, readLink } from "./link.ts";
+import { readLink } from "./link.ts";
 import { loginForSubscription } from "./login/project.ts";
 import { envCommandInProgress, envCommandRunning } from "./project-lock.ts";
 import { printContinuing, runInDriver } from "./run-in-driver.ts";
+import { kindColumn } from "./tui/kinds.ts";
 
 import type { Invocation } from "./cli.ts";
 import type { DestroyResult } from "./deploy-state.ts";
@@ -43,7 +44,7 @@ export async function destroy(invocation: Invocation): Promise<number | void> {
 
   if (link === null) throw new AzineError("NOT_LINKED", "No azine.json in this folder: azine destroy removes the Project a folder is linked to");
 
-  const stage = stagePlace(link, productionStage);
+  const stage = link.stages.production;
   const removed = removedApp(link, stringValue(values, "app"));
   const only = removed?.app;
   // What the destroy is called by: the App it removes, the Project's one App, or the Project.
@@ -80,15 +81,16 @@ export async function destroy(invocation: Invocation): Promise<number | void> {
   };
 
   const sources = imageSources(link.apps);
+  const naming = namingOf(link);
 
-  const plan = await planDestroy(arm, project, {
+  const plan = await planDestroy(arm, { ...project, naming }, {
     subscription: stage.subscription,
     resourceGroup: stage.resourceGroup,
     environment: stage.environment,
     registry: stage.registry,
     ...(stage.stagingRegistry !== undefined && { stagingRegistry: stage.stagingRegistry }),
     // An App whose build other Apps share keeps its images for them.
-    apps: link.apps.map((entry) => ({ name: entry.name, resourceName: entry.containerApp ?? entry.name, target: entry.target, kind: entry.kind, sharesImages: [...sources.values()].some((source) => "runs" in source && source.runs === entry.name) })),
+    apps: await Promise.all(link.apps.map(async (entry) => ({ name: entry.name, resourceName: await appResourceName(naming, entry), target: entry.target, kind: entry.kind, sharesImages: [...sources.values()].some((source) => "runs" in source && source.runs === entry.name) }))),
     ...(only !== undefined && { only }),
     endpointSubnet: stage.endpointSubnet,
     functionsSubnet: stage.functionsSubnet,
@@ -98,6 +100,7 @@ export async function destroy(invocation: Invocation): Promise<number | void> {
     preview: link.stages.preview === undefined ? undefined : { resourceGroup: link.stages.preview.resourceGroup, borrowed: link.stages.preview.existing?.includes("resourceGroup") === true },
     // What ci init made goes too; with azine.json's `ci`, a piece missing is "already gone".
     ci: link.ci === undefined ? undefined : { previews: link.ci.previews !== "off" },
+    tags: link.tags,
   },(registry, prefix) => registryClient(registry.loginServer).taggedUnder(prefix));
 
   // The registrations the Apps' logins sign in with: when Entra is read is the engine's rule.
@@ -108,9 +111,10 @@ export async function destroy(invocation: Invocation): Promise<number | void> {
   const registrations = await planLoginDestroy(
     arm,
     graph,
-    { projectId: link.projectId, brought: link.appRegistration },
-    link.apps.map((entry) => ({ app: entry.name, access: entry.access ?? "public", target: targetOf(entry), appId: appResourceId(entry, groupId), brought: entry.appRegistration })),
+    { projectId: link.projectId, naming, brought: link.appRegistration, environment: stage.environment ?? null, staying: plan.staying?.map((id) => ({ appId: id, target: targetOf(/\/sites\/[^/]+$/i.test(id) ? { target: "functions" } : {}) })) },
+    await Promise.all(link.apps.map(async (entry) => ({ app: entry.name, access: entry.access ?? "public", target: targetOf(entry), appId: await appResourceId(naming, entry, groupId), brought: entry.appRegistration }))),
     only,
+    await previewsToDestroy(arm, link, only),
   );
 
   if (registrations.length > 0) plan.registrations = registrations;
@@ -118,7 +122,8 @@ export async function destroy(invocation: Invocation): Promise<number | void> {
   // The Previews' sign-in grant, removed before the CI identities: read only when ci.signIn is per-preview.
   if (only === undefined && link.ci?.signIn === "per-preview") {
     const previewGroup = link.stages.preview?.resourceGroup ?? null;
-    const holder = await ciPreviewsPrincipal(arm, { projectId: link.projectId, subscription: stage.subscription, productionGroup: stage.resourceGroup, previewGroup });
+    const groups = { subscription: stage.subscription, productionGroup: stage.resourceGroup, previewGroup };
+    const holder = await ciPreviewsPrincipal(arm, { projectId: link.projectId, ...groups, names: await ciNames(arm, naming, groups) });
 
     if (holder !== null) {
       const read = await readSignIn(graph, { registrations: loginRegistrations(link), principalId: holder.principalId });
@@ -139,7 +144,7 @@ export async function destroy(invocation: Invocation): Promise<number | void> {
 
   if (invocation.interactive) {
     // The bump answered: a row of the Plan's CI section, written once the destroy goes ahead.
-    printDestroyPlan(io, plan, removed, bump === null ? undefined : bumpSection(bump, link.ci));
+    printDestroyPlan(io, plan, removed, bump === null ? undefined : sectionAlone(link.ci, { bump }));
 
     if (changes && !confirmed) await askConfirmName(io, confirmName, removed === null ? "project" : "app");
   } else if (changes && !confirmed) {
@@ -227,7 +232,7 @@ function confirmRequired(plan: DestroyPlan, link: Link, removed: Removed | null,
   if (removed === null) {
     return new AzineError(
       "CONFIRM_REQUIRED",
-      given === undefined ? `azine destroy deletes ${count} resources of ${link.name}; it goes ahead only with --confirm ${link.name}` : `--confirm ${given} doesn't name this Project, ${link.name}; nothing was deleted`,
+      given === undefined ? `azine destroy deletes ${plural(count, "resource")} of ${link.name}; it goes ahead only with --confirm ${link.name}` : `--confirm ${given} doesn't name this Project, ${link.name}; nothing was deleted`,
       details,
     );
   }
@@ -236,7 +241,7 @@ function confirmRequired(plan: DestroyPlan, link: Link, removed: Removed | null,
 
   return new AzineError(
     "CONFIRM_REQUIRED",
-    given === undefined ? `azine destroy --app ${app} deletes ${count} resources of ${app}; it goes ahead only with --confirm ${app}` : `--confirm ${given} doesn't name the App this removes, ${app}; nothing was deleted`,
+    given === undefined ? `azine destroy --app ${app} deletes ${plural(count, "resource")} of ${app}; it goes ahead only with --confirm ${app}` : `--confirm ${given} doesn't name the App this removes, ${app}; nothing was deleted`,
     { ...details, hint: destroyConfirmHint(app) },
   );
 }
@@ -244,9 +249,9 @@ function confirmRequired(plan: DestroyPlan, link: Link, removed: Removed | null,
 /** The Plan and the finish, off a terminal and without `--json`. */
 function plainResult(plan: DestroyPlan, result: DestroyResult, log: string, removed: Removed | null): string {
   const rows = [
-    ...plan.items.map((entry) => `  ${entry.symbol} ${entry.kind.padEnd(15)}${entry.name}${entry.reason === undefined ? "" : ` · ${entry.reason}`}`),
-    ...(plan.signInGrants ?? []).map((entry) => `  - ${entry.kind.padEnd(17)}${entry.name}${entry.registration === undefined ? "" : ` on ${entry.registration}`}`),
-    ...(plan.registrations ?? []).map((entry) => (entry.notOwned === true ? `  ! ${entry.name} ${registrationDestroyReason(entry)}` : `  ${entry.symbol} ${"app-registration".padEnd(17)}${entry.name} · ${registrationDestroyReason(entry)}`)),
+    ...plan.items.map((entry) => `  ${entry.symbol} ${kindColumn(entry.kind)}${entry.name}${entry.reason === undefined ? "" : ` · ${entry.reason}`}`),
+    ...(plan.signInGrants ?? []).map((entry) => `  - ${kindColumn(entry.kind)}${entry.name}${entry.registration === undefined ? "" : ` on ${entry.registration}`}`),
+    ...(plan.registrations ?? []).map((entry) => (entry.notOwned === true ? `  ! ${entry.name} ${registrationDestroyReason(entry)}` : `  ${entry.symbol} ${kindColumn("app-registration")}${entry.name} · ${registrationDestroyReason(entry)}`)),
   ];
 
   return `${rows.join("\n")}${rows.length === 0 ? "" : "\n"}${describeDestroyed(result, { elapsedMs: null, log, removed })}`;

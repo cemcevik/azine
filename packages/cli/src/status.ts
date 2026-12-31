@@ -1,6 +1,6 @@
 
 import { printJson } from "./json-print.ts";
-import { ArmClient, AzineError, appObject, appResourceId, defaultTarget, groupDeleting, linkedPreviewGroup, localTime, previewResourceName, previewStage, productionStage, projectOf, readAppHealth, readAppStatus, readProjectApps, runFailure, scheduleWords, stagePlace, subscriptionOf, targetOf, isJob, nameOf } from "@azine/engine";
+import { ArmClient, AzineError, appObject, appResourceId, defaultTarget, groupDeleting, groupIdAt, linkedPreviewGroup, localTime, previewResourceName, previewStage, productionStage, projectOf, readAppHealth, readAppStatus, readProjectApps, runFailure, scheduleWords, subscriptionOf, targetOf, isJob, nameOf, namingOf, previewPlace, previewsSide } from "@azine/engine";
 import { z } from "zod";
 
 import { commands } from "./commands.ts";
@@ -16,13 +16,14 @@ import { defaultBranch, namedOrCurrentBranch, noBranchReason } from "./git.ts";
 import { stringValue } from "./flag-values.ts";
 import { loginCell, loginStatusOf, readLoginStatus } from "./deploy-logins.tsx";
 import { regionNames } from "./deploy-screens.tsx";
-import { appPreviewLogin, previewsSide } from "./preview-access.tsx";
+import { appPreviewLogin } from "./preview-access.tsx";
 import { cancelledRun } from "./run-in-driver.ts";
 import { shownPath } from "./tui/fit.ts";
 import { loginForSubscription } from "./login/project.ts";
 import { printDestroyed } from "./destroy-screens.tsx";
 import { showsLinks } from "./tui/links.ts";
 import { hued } from "./tui/look.tsx";
+import { addressWords, internalWords } from "./app-address.ts";
 import { plain } from "@azine/engine";
 
 import type { AppEntry, AppHealth, JobRow, LastRun, Link, PreviewStage, ProjectApps, ShownIn, Stage, Target } from "@azine/engine";
@@ -150,7 +151,7 @@ async function deployStatus(invocation: Invocation, deployId: string): Promise<n
   if (follow && summary.state === "running") {
     if (invocation.interactive) return followAtTerminal(invocation, summary);
 
-    const tail = new LogTail(logFile);
+    const tail = new LogTail(logFile, io);
 
     try {
       await endingOf(tail, io, deployId);
@@ -227,7 +228,7 @@ export async function followAtTerminal(invocation: Invocation, running: DeploySu
   const { io } = invocation;
   const { deployId } = running;
   const logFile = logFileOf(io.configFolder, deployId);
-  const tail = new LogTail(logFile);
+  const tail = new LogTail(logFile, io);
 
   try {
     const ending = endingOf(tail, io, deployId);
@@ -264,7 +265,7 @@ export async function followAtTerminal(invocation: Invocation, running: DeploySu
       return 0;
     }
 
-    printFinish(io, { result: watched.result, elapsedMs, wroteLink: false, log: homeRelative(logFile, io.env), links, cloud: invocation.cloud });
+    printFinish(io, { result: watched.result, elapsedMs, toCommit: [], log: homeRelative(logFile, io.env), links, cloud: invocation.cloud });
     printFinishNotices(io, watched.result);
 
     return 0;
@@ -283,7 +284,7 @@ const pendingDetails = z.object({ resource: z.string() });
  */
 async function projectStatus(invocation: Invocation, link: Link, wanted: { stage: Stage; fallback: boolean }): Promise<void> {
   const { io } = invocation;
-  const stage = stagePlace(link, productionStage);
+  const stage = link.stages.production;
   const login = await loginForSubscription(invocation, projectOf(link), stage.subscription);
   const arm = new ArmClient(armDeps(invocation, login.credential), invocation.cloud);
   const deploys = await projectDeploys(io, link.projectId);
@@ -302,7 +303,7 @@ async function projectStatus(invocation: Invocation, link: Link, wanted: { stage
 
     // The branch's own Preview, unless it has none and status picked it alone: then production, saying so.
     if (!wanted.fallback || preview.rows.apps.some((row) => row.state !== "not-deployed")) {
-      if (invocation.json) printJson(io, "status", previewJson(link, preview, await lastOf(wanted.stage), inFlight));
+      if (invocation.json) printJson(io, "status", await previewJson(link, preview, await lastOf(wanted.stage), inFlight));
       else await printSeveral(invocation, arm, link, preview.rows, inFlight, null, { stage: wanted.stage, noPreview: null });
 
       return;
@@ -311,12 +312,12 @@ async function projectStatus(invocation: Invocation, link: Link, wanted: { stage
 
   const noPreview = wanted.stage.kind === "preview" ? wanted.stage.branch : null;
   const app = link.apps[0];
-  const running = app === undefined ? null : await readAppStatus(arm, stage, app);
+  const running = app === undefined ? null : await readAppStatus(arm, { ...stage, projectId: link.projectId }, app);
   // The App's state and when its code was deployed, in its Target's words, for its `state` line (a Function App); a Container App's one-App view reads none.
   const words = app === undefined ? null : stateWordsOf(app);
   const health = app !== undefined && running !== null && link.apps.length <= 1 && words !== null ? { words, read: await readAppHealth(arm, app, running) } : null;
   // Several Apps, or any job (whose runs only the rows show), read as rows.
-  const several = link.apps.length > 1 || link.apps.some((entry) => isJob(entry)) ? await readProjectApps(arm, { ...stage, projectId: link.projectId }, link.apps, io.clock.now()) : null;
+  const several = link.apps.length > 1 || link.apps.some((entry) => isJob(entry)) ? await readProjectApps(arm, { ...stage, projectId: link.projectId, naming: namingOf(link) }, link.apps, io.clock.now()) : null;
   // Each App's login, from Entra only when an App has one.
   const logins = await readLoginStatus(invocation, login, link);
   const last = await lastOf(productionStage);
@@ -326,8 +327,9 @@ async function projectStatus(invocation: Invocation, link: Link, wanted: { stage
       projectId: link.projectId,
       stage: productionStage,
       // The first App as every `--json` names it; null when azine.json lists none.
-      app: app === undefined ? null : appObject(app.name, appResourceId(app, `/subscriptions/${stage.subscription}/resourceGroups/${stage.resourceGroup}`)),
+      app: app === undefined ? null : appObject(app.name, await appResourceId(namingOf(link), app, groupIdAt(stage))),
       url: running?.url ?? null,
+      internalUrl: running?.internalUrl ?? null,
       revision: running?.revision ?? null,
       lastDeploy: lastDeployJson(last),
       inFlight: inFlightJson(inFlight),
@@ -381,9 +383,9 @@ async function projectStatus(invocation: Invocation, link: Link, wanted: { stage
   const shownHealth = deletingGroup === undefined ? health : null;
 
   const lines = [
-    shown?.url === null || shown?.url === undefined
+    shown === null || (shown.url === null && internalWords(shown) === null)
       ? notRunning
-      : `${shownHealth === null ? hued(io, "green", "✓") : hued(io, stateHue(shownHealth.read.state), shownHealth.words.states[shownHealth.read.state].mark)} ${name} · ${plain(shown.url)}`,
+      : `${shownHealth === null ? hued(io, "green", "✓") : hued(io, stateHue(shownHealth.read.state), shownHealth.words.states[shownHealth.read.state].mark)} ${name} · ${plain(addressWords(shown, "no URL"))}`,
     ...(shown?.revision === null || shown?.revision === undefined ? [] : [`    revision    ${plain(shown.revision)}`]),
     // A Function App's line in place of the revision's: `state       running · Functions · deployed 3m ago`.
     ...(shownHealth === null ? [] : [`    state       ${wordedCell(shownHealth.words, shownHealth.read.state, shownHealth.read.createdAt, now, io)}`]),
@@ -434,18 +436,20 @@ type PreviewRead = { stage: PreviewStage; apps: Link["apps"]; rows: ProjectApps;
  * registry, the registry named in production's group.
  */
 async function readPreview(arm: ArmClient, link: Link, stage: PreviewStage, now: number): Promise<PreviewRead> {
-  const production = stagePlace(link, productionStage);
-  const place = stagePlace(link, stage);
+  const production = link.stages.production;
+  const group = await linkedPreviewGroup(arm, link);
+  const place = previewPlace(link, group.name);
   const { registry } = place;
   const registryId = registry === undefined || registry.startsWith("/") ? registry : `/subscriptions/${production.subscription}/resourceGroups/${production.resourceGroup}/providers/Microsoft.ContainerRegistry/registries/${registry}`;
-  const apps = link.apps.filter((app) => !isJob(app)).map((app) => ({ ...app, containerApp: previewResourceName(stage, app.name) }));
-  const rows = await readProjectApps(arm, { ...place, registry: registryId }, apps, now);
+  const naming = namingOf(link);
+  const apps = await Promise.all(link.apps.filter((app) => !isJob(app)).map(async (app) => ({ ...app, containerApp: await previewResourceName(naming, stage, app.name) })));
+  const rows = await readProjectApps(arm, { ...place, projectId: link.projectId, registry: registryId }, apps, now);
 
-  return { stage, apps, rows, groupId: linkedPreviewGroup(link).id };
+  return { stage, apps, rows, groupId: group.id };
 }
 
 /** `status --json` for a Preview: production's shape, its `stage` the Preview's and its Apps' fields those of their Preview resources. */
-function previewJson(link: Link, preview: PreviewRead, last: Checked | null, inFlight: DeploySummary | null) {
+async function previewJson(link: Link, preview: PreviewRead, last: Checked | null, inFlight: DeploySummary | null) {
   const app = preview.apps[0];
   const first = preview.rows.apps[0];
   // Each App's login on its Previews: production's where it has one, else ci.previewAccess; from azine.json, no Entra read.
@@ -455,8 +459,9 @@ function previewJson(link: Link, preview: PreviewRead, last: Checked | null, inF
   return {
     projectId: link.projectId,
     stage: preview.stage,
-    app: app === undefined ? null : appObject(app.name, appResourceId(app, preview.groupId)),
+    app: app === undefined ? null : appObject(app.name, await appResourceId(namingOf(link), app, preview.groupId)),
     url: first?.url ?? null,
+    internalUrl: first?.internalUrl ?? null,
     revision: first?.revision ?? null,
     lastDeploy: lastDeployJson(last),
     inFlight: inFlightJson(inFlight),
@@ -498,7 +503,7 @@ async function printSeveral(invocation: Invocation, arm: ArmClient, link: Link, 
   const { io } = invocation;
   const now = io.clock.now();
   const { shared } = several;
-  const regions = await regionNames(arm, stagePlace(link, productionStage).subscription).catch((error: Error) => (error instanceof AzineError ? new Map<string, string>() : Promise.reject(error)));
+  const regions = await regionNames(arm, link.stages.production.subscription).catch((error: Error) => (error instanceof AzineError ? new Map<string, string>() : Promise.reject(error)));
 
   const shownIn: ShownIn = { now, timeZone: io.clock.timeZone };
 
@@ -517,7 +522,7 @@ async function printSeveral(invocation: Invocation, arm: ArmClient, link: Link, 
 
     // Each part made plain before it is coloured: the last column, padded by no other.
     const detail = app.state === "not-deployed" ? "" : [...shown, ...(login === null ? [] : [plain(login)])].join(" · ");
-    const url = app.url ?? (app.state === "not-deployed" ? (view.stage.kind === "preview" ? "not in this Preview" : "not deployed") : "no URL");
+    const url = addressWords(app, app.state === "not-deployed" ? (view.stage.kind === "preview" ? "not in this Preview" : "not deployed") : "no URL");
 
     return [plain(app.name), plain(shownPath(app.path)), plain(url), detail];
   });

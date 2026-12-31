@@ -13,6 +13,7 @@ import { z } from "zod";
 
 import { checkAppSettingNames, envRecordSetting, isAzinesSetting, recordedKey, recordOf, recordOver } from "./env-record.ts";
 import { AzineError } from "./errors.ts";
+import { readOwnApp } from "./settled-names.ts";
 import { apiVersions } from "./api-versions.ts";
 
 import type { ArmClient } from "./arm/client.ts";
@@ -66,13 +67,15 @@ export function appSettingsEnv(settings: Record<string, string>, resource: strin
 }
 
 /**
- * The Function App's env (`app.id`): null when it doesn't exist. A
+ * The Function App's env (`app.id`): null when it doesn't exist
+ * or isn't the Project's (`readOwnApp`). A
  * Function App's names come only with their values (`config/appsettings/list`),
  * so a login refused them is PERMISSION_DENIED here, before any names:
  * `env list` and the env view refuse too.
  */
 export async function readFunctionAppEnv(arm: ArmClient, app: EnvApp): Promise<EnvRead | null> {
-  const found = await arm.get(app.id, apiVersions.web, siteTags);
+  // Before its settings are listed, as their values come with them.
+  const found = await readOwnApp(arm, app, apiVersions.web, siteTags);
 
   if (found === null) return null;
 

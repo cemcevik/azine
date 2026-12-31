@@ -10,12 +10,12 @@ import { AzineError, conflictsOf, plain, settleConflicts } from "@azine/engine";
 import { fieldName, valueAlone } from "./drift-words.ts";
 import { nothingCreated } from "./deploy-screens.tsx";
 import { Dim, Line } from "./tui/look.tsx";
-import { askQuestions, WentBack } from "./tui/questions.tsx";
+import { askQuestions } from "./tui/questions.tsx";
 
 import type { ConflictSide, Plan, PlanConflict } from "@azine/engine";
 import type { FlagValues } from "./flag-values.ts";
 import type { Io } from "./cli.ts";
-import type { Question, Trail } from "./tui/questions.tsx";
+import type { Question, Trail, WentBack } from "./tui/questions.tsx";
 
 /** Each conflict's answer, by `keyOf`. */
 export type ConflictPicks = Record<string, ConflictSide>;
@@ -97,14 +97,12 @@ function conflictQuestion(conflict: PlanConflict): Question<ConflictPicks> {
  * `trail` holds an earlier asking (no to the deploy question goes back to
  * it), and returns the Plan settled with the answers. Esc goes back to the
  * conflict before; on the first it leaves without deploying, as ctrl+c
- * does.
+ * does, or goes back to what `leave` says.
  */
-export async function askConflicts(io: Io, plan: Plan, trail: Trail<ConflictPicks>): Promise<Plan> {
+export async function askConflicts(io: Io, plan: Plan, trail: Trail<ConflictPicks>, leave: WentBack | undefined): Promise<Plan> {
   const conflicts = conflictsOf(plan);
 
-  const picks = await askQuestions<ConflictPicks>(io, {}, conflicts.map(conflictQuestion), nothingCreated(), trail, new WentBack()).catch((error: Error) => {
-    throw error instanceof WentBack ? nothingCreated() : error;
-  });
+  const picks = await askQuestions<ConflictPicks>(io, {}, conflicts.map(conflictQuestion), nothingCreated(), trail, leave ?? nothingCreated());
 
   return settleConflicts(plan, (conflict) => picks[keyOf(conflict)] ?? "file");
 }

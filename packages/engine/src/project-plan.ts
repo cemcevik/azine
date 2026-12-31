@@ -5,7 +5,9 @@ import { isAppKind, isAppResource, sharesKind, targetOf, targetOfKind } from "./
 
 import type { ArmClient } from "./arm/client.ts";
 import type { InfrastructureChoices, PlanOptions } from "./infrastructure.ts";
-import type { Plan, PlanItem, ProjectIdentity } from "./plan.ts";
+import type { Plan, PlanItem } from "./plan.ts";
+import type { PlannedAddress } from "./planned-addresses.ts";
+import type { NamedProject } from "./resource-names.ts";
 import type { JobPlan } from "./job-spec.ts";
 import type { AppSettings } from "./app-settings.ts";
 import type { Target, TargetName } from "./target.ts";
@@ -17,7 +19,7 @@ import type { Target, TargetName } from "./target.ts";
 // the first App makes what they share, the next find it made.
 
 /** One App the Plan deploys: its name, the Target it runs on (the default when absent), and what `azine.json` and the source tree already say of its own resource. */
-export type AppToPlan = { app: string; target?: TargetName | undefined; containerApp?: string | undefined; imageTag?: string | undefined; job?: JobPlan | undefined; settings?: AppSettings | undefined; port?: number | undefined; registryBuild?: true | undefined };
+export type AppToPlan = { app: string; target?: TargetName | undefined; containerApp?: string | undefined; imageTag?: string | undefined; job?: JobPlan | undefined; settings?: AppSettings | undefined; internal?: true | undefined; keepsKeys?: true | undefined; port?: number | undefined; registryBuild?: true | undefined; addresses?: PlannedAddress[] | undefined };
 
 /** The kinds every Preview of a Project shares, though an App owns them in production: the Preview identity and its AcrPull. */
 const previewSharedKinds = new Set<string>(["identity", "pull-grant"]);
@@ -40,18 +42,18 @@ function ownedByApp(plan: Plan, item: PlanItem): boolean {
  * merged (`mergePlans`). Refuses before any write as `planInfrastructure`
  * does, for whichever App's reading finds it first.
  */
-export async function planProject(arm: ArmClient, project: ProjectIdentity, apps: AppToPlan[], choices: InfrastructureChoices, options: PlanOptions = {}): Promise<Plan> {
+export async function planProject(arm: ArmClient, project: NamedProject, apps: AppToPlan[], choices: InfrastructureChoices, options: PlanOptions = {}): Promise<Plan> {
   const plans: Plan[] = [];
   // A Function App among them: every App's Plan picks from the regions where Flex Consumption runs too, so they agree on one.
   const withFunctions = choices.withFunctions === true || apps.some(({ target, job }) => !sharesKind(targetOf({ target, job }), "environment"));
 
-  for (const { app, target, containerApp, imageTag, job, settings, port, registryBuild } of apps) {
-    const { target: _target, containerApp: _linked, imageTag: _tag, job: _job, settings: _settings, port: _port, ...shared } = choices;
+  for (const { app, target, containerApp, imageTag, job, settings, internal, keepsKeys, port, registryBuild, addresses } of apps) {
+    const { target: _target, containerApp: _linked, imageTag: _tag, job: _job, settings: _settings, internal: _internal, keepsKeys: _keepsKeys, port: _port, addresses: _addresses, ...shared } = choices;
     // A workspace Function App built in Azure plans the registry its build runs in.
     const appOptions: PlanOptions = registryBuild === true ? { ...options, registryBuild: true } : options;
 
     plans.push(
-      await planInfrastructure(arm, { ...project, app }, { ...shared, ...(withFunctions && { withFunctions: true as const }), ...(target !== undefined && { target }), ...(containerApp !== undefined && { containerApp }), ...(imageTag !== undefined && { imageTag }), ...(job !== undefined && { job }), ...(settings !== undefined && { settings }), ...(port !== undefined && { port }) }, appOptions),
+      await planInfrastructure(arm, { ...project, app }, { ...shared, ...(withFunctions && { withFunctions: true as const }), ...(target !== undefined && { target }), ...(containerApp !== undefined && { containerApp }), ...(imageTag !== undefined && { imageTag }), ...(job !== undefined && { job }), ...(settings !== undefined && { settings }), ...(internal !== undefined && { internal }), ...(keepsKeys !== undefined && { keepsKeys }), ...(port !== undefined && { port }), ...(addresses !== undefined && { addresses }) }, appOptions),
     );
   }
 
@@ -160,8 +162,8 @@ export function appPlan(plan: Plan, app: string, before: "all" | readonly string
 
     if (!madeBefore(item) || item.action === "keep") return [item];
 
-    // Made or changed by the App before: why it changed (`failed`, sent again) is done with.
-    const { reason: _done, ...made } = item;
+    // Made or changed by the App before: why it changed (`failed`, sent again, or its tags) is done with.
+    const { reason: _done, retag: _written, ...made } = item;
 
     return [{ ...made, action: "keep", symbol: "=" }];
   });
@@ -184,7 +186,7 @@ export function unchangedApps(plan: Plan): string[] {
 
     if (resource === undefined || targetOfKind(resource.kind)?.runsImage !== true) return false;
 
-    const registrationChanges = (plan.registrations ?? []).some((entry) => entry.action !== "keep" && [...entry.apps, ...entry.add, ...entry.remove].includes(app));
+    const registrationChanges = (plan.registrations ?? []).some((entry) => (entry.action !== "keep" && [...entry.apps, ...entry.add, ...entry.remove].includes(app)) || (entry.approval?.action === "grant" && entry.apps[0] === app));
 
     return !registrationChanges && own.every((item) => item.action === "keep");
   });

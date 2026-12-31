@@ -1,9 +1,8 @@
 import { parseEnvFiles, portIsAzines } from "@azine/engine";
 
-import { nothingCreated } from "./deploy-screens.tsx";
 import { offeredEnvFiles } from "./env-files.ts";
 import { tick, tickCells } from "./tui/checklist.tsx";
-import { scopesLine } from "./tui/scope-grid.tsx";
+import { leftOutLine, scopesLine, withoutLeftOut } from "./tui/scope-grid.tsx";
 import { ask, Cancelled, Dim, KeyLines, Line, printLines, Type } from "./tui/look.tsx";
 import { AnswerLine, answerLabelWidth, choose } from "./tui/questions.tsx";
 import { plain, plural, scopeNames, scopesOf } from "@azine/engine";
@@ -12,6 +11,7 @@ import { shownPath, writtenNote } from "./tui/fit.ts";
 import type { Invocation } from "./cli.ts";
 import type { FoundEnvFiles } from "./env-files.ts";
 import type { NoneTicked, Revealed, Ticked, TickQuestion, TickRow } from "./tui/checklist.tsx";
+import type { SettledScopes } from "./tui/scope-grid.tsx";
 import type { Settled, TickPrompt } from "./tui/questions.tsx";
 import type { AzureEnv, EnvDiff, EnvFileText, EnvKey, EnvPullDiff, EnvScope, EnvStore, KeyScopes, PullSource } from "@azine/engine";
 
@@ -87,7 +87,7 @@ function TickedKeys({ label, rows, ticked, into }: { label: string; rows: TickRo
  * name and folder from the Project's root, the
  * folder the files are from (`.` when the App's has none and the root's
  * are offered), and whether the deploy has several Apps, each asked on its
- * own. Null for one App whose files are in its own folder, asked as before.
+ * own. Null for one App whose files are in its own folder: the question then names no App.
  */
 export type EnvFilesFor = { app: string; path: string; from: string; several: boolean } | null;
 
@@ -117,7 +117,7 @@ const deployWithoutEnv: NoneTicked = {
   title: "Deploy without env?",
   subtitle: "no file is ticked, so none is uploaded",
   back: { label: "Go back to the files", detail: "space ticks a file · ⏎ there deploys with it" },
-  none: { label: "Deploy without env", detail: "the App starts with no keys; add them later with azine env push" },
+  none: { label: "Deploy without env", detail: "no file's keys are uploaded; add them later with azine env push" },
 };
 
 /** A first deploy's file question, without its esc: the files found, nothing ticked. */
@@ -138,33 +138,22 @@ function deployQuestion(files: EnvFileText[], about: EnvFilesFor, store: EnvStor
 }
 
 /**
- * A first deploy's file question as the last of its questions, after
- * "Reading Azure for the Plan…": esc goes back to the question before it.
- * `answer` gets the files ticked, none to deploy without env.
+ * A first deploy's file question, once the Plan is read. Gone back to, it
+ * has the files ticked that it was answered with. `answer` gets the files
+ * ticked, none to deploy without env.
  */
 export function envFilesPrompt<T>(found: FoundEnvFiles, about: EnvFilesFor, answer: (files: EnvFileText[]) => T, store: EnvStore = "secrets"): TickPrompt<T> {
   const files = offeredEnvFiles(found);
 
   return {
     ...deployQuestion(files, about, store),
+    keeps: true,
     answer: (ticked): Settled<T> => {
       const chosen = tickedFiles(files, ticked);
 
       return { answers: answer(chosen), line: envFilesLine(chosen, about, store) };
     },
   };
-}
-
-/**
- * A first deploy's file question asked on its own, when flags answered
- * every other question: esc has nothing to go back to. Returns the files
- * ticked, none to deploy without env; ctrl+c leaves with nothing created.
- */
-export async function askEnvFiles(invocation: Invocation, found: FoundEnvFiles, about: EnvFilesFor = null, store: EnvStore = "secrets"): Promise<EnvFileText[]> {
-  const files = offeredEnvFiles(found);
-  const ticked = await tick(invocation.io, { ...deployQuestion(files, about, store), escape: null }, (chosen) => envFilesLine(tickedFiles(files, chosen), about, store), nothingCreated());
-
-  return tickedFiles(files, ticked);
 }
 
 /**
@@ -235,9 +224,10 @@ type PushScopes = { columns: readonly EnvScope[]; recorded: KeyScopes; added: re
  * key shows its scopes dim. No columns at all when `scopes` names none (the
  * env holder isn't there, so an added key goes to Production alone).
  * Esc or ctrl+c is `cancelled`. Returns the keys
- * ticked and the scopes asked of the added keys among them.
+ * ticked, the scopes asked of the added keys among them, and the added
+ * keys ticked with no scope, which are left out of both.
  */
-export async function askPushKeys(invocation: Invocation, rows: TickRow[], cancelled: Cancelled, scopes: PushScopes): Promise<{ ticked: string[]; scopes: KeyScopes }> {
+export async function askPushKeys(invocation: Invocation, rows: TickRow[], cancelled: Cancelled, scopes: PushScopes): Promise<SettledScopes & { ticked: string[] }> {
   const meanings = (["+", "~", "!", "−"] as const).flatMap((mark) => (rows.some((row) => row.mark === mark) ? [markMeanings[mark]] : []));
   const asked = scopes.given !== null ? [] : rows.flatMap((row) => (scopes.added.includes(row.key) ? [row.key] : []));
 
@@ -247,19 +237,21 @@ export async function askPushKeys(invocation: Invocation, rows: TickRow[], cance
     return scopesOf(scopes.recorded, name);
   };
 
-  const columns = { headings: scopes.columns.map((scope) => scopeNames[scope]), ticked: Object.fromEntries(rows.map((row) => [row.key, start(row.key).map((scope) => scopeNames[scope])])), editable: asked };
+  const columns = { own: "Key", headings: scopes.columns.map((scope) => scopeNames[scope]), ticked: Object.fromEntries(rows.map((row) => [row.key, start(row.key).map((scope) => scopeNames[scope])])), editable: asked, leftOut: leftOutLine };
   // Each added key ticked, with the scopes its cells were left with.
   const chosen = (answer: Ticked): KeyScopes => Object.fromEntries(asked.flatMap((name) => (answer.ticked.includes(name) ? [[name, scopes.columns.filter((scope) => answer.cells[name]?.includes(scopeNames[scope]))]] : [])));
 
   const answer = await tickCells(
     invocation.io,
-    { title: "Push to Azure?", subtitle: "tick the keys to write; an unticked key stays as Azure has it", about: <Line>{<Dim>{`  ${meanings.join(" · ")}`}</Dim>}</Line>, rows, confirm: "push", escape: "cancel", ...(scopes.columns.length > 0 && { columns }) },
+    { title: "Push to Azure?", subtitle: "tick the keys to push; for the others nothing changes in Azure", about: meanings.join(" · "), rows, confirm: "push", escape: "cancel", ...(scopes.columns.length > 0 && { columns }) },
     (done) => {
       const added = chosen(done);
+      const { leftOut } = withoutLeftOut(added);
+      const written = done.ticked.filter((name) => !leftOut.includes(name));
 
       return (
         <>
-          <TickedKeys label="Push" rows={rows} ticked={done.ticked} into="to Azure" />
+          {written.length === 0 && leftOut.length > 0 ? null : <TickedKeys label="Push" rows={rows} ticked={written} into="to Azure" />}
           {Object.keys(added).length === 0 ? null : scopesLine(added, undefined, scopes.columns)}
         </>
       );
@@ -267,7 +259,9 @@ export async function askPushKeys(invocation: Invocation, rows: TickRow[], cance
     cancelled,
   );
 
-  return { ticked: answer.ticked, scopes: chosen(answer) };
+  const settled = withoutLeftOut(chosen(answer));
+
+  return { ticked: answer.ticked.filter((name) => !settled.leftOut.includes(name)), ...settled };
 }
 
 /**
@@ -290,7 +284,7 @@ export async function askPullKeys(invocation: Invocation, scope: string, file: s
 
   return tick(
     invocation.io,
-    { title: `These are ${plain(scope)} values`, subtitle: `tick the keys to write into ${plain(file)}`, about: <Line>{<Dim>{`  ${plain(meanings.join(" · "))}`}</Dim>}</Line>, rows, confirm: "pull", escape: "cancel" },
+    { title: `These are ${plain(scope)} values`, subtitle: `tick the keys to write into ${plain(file)}`, about: plain(meanings.join(" · ")), rows, confirm: "pull", escape: "cancel" },
     (ticked) => <TickedKeys label="Pull" rows={rows} ticked={ticked} into={`into ${plain(file)}`} />,
     cancelled,
   );
@@ -327,15 +321,17 @@ export async function askExistingFile(invocation: Invocation, file: string, tick
   return answer;
 }
 
-/** The new file's name, asked until it names one that doesn't exist (`exists` says); ctrl+c is `cancelled`. */
-export async function askNewFile(invocation: Invocation, exists: (file: string) => Promise<boolean>, cancelled: Cancelled): Promise<string> {
+/** The new file's name, asked until it names one the pull can make (`problem` says why not); ctrl+c is `cancelled`. */
+export async function askNewFile(invocation: Invocation, problem: (file: string) => Promise<string | null>, cancelled: Cancelled): Promise<string> {
   for (;;) {
     const file = await ask<string>(invocation.io, (finish) => <Type label="New file" hint="a path relative to this folder · ⏎ saves there · ctrl+c cancels" finish={finish} />).catch((error: Error) =>
       Promise.reject(error instanceof Cancelled ? cancelled : error),
     );
 
-    if (!(await exists(file))) return file;
+    const why = await problem(file);
 
-    printLines(invocation.io, <Line mark="notice">{`${plain(file)} exists too; name a file that doesn't`}</Line>);
+    if (why === null) return file;
+
+    printLines(invocation.io, <Line mark="notice">{why}</Line>);
   }
 }

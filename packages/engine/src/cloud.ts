@@ -14,6 +14,8 @@ export type CloudProfile = {
   armScope: string;
   /** Origin of the Entra authority that issues tokens, without a trailing slash. */
   authorityHost: string;
+  /** Origin of Entra's pages a person opens in a browser, without a trailing slash: the page where an administrator approves an app. */
+  entraPagesEndpoint: string;
   /** Origin of Microsoft Graph, without a trailing slash: app registrations and the tenant's name. */
   graphEndpoint: string;
   /** Scope a Graph access token is requested for, from the same login as the ARM token. */
@@ -48,8 +50,8 @@ export type CloudProfile = {
    * How long a write Azure refuses for a moment waits before it is sent
    * again: a Function App's upload through Azure's passing storage failure,
    * a new Environment's PUT while Container Apps can't see the subnet this
-   * deploy just made. 30 s on Azure, shorter on floci when the tests ask, so
-   * a test doesn't wait minutes.
+   * deploy just made. 30 s on Azure, shorter on floci when asked, so a test
+   * doesn't wait minutes.
    */
   retryWaitMs: number;
   /**
@@ -70,6 +72,7 @@ export const azureCloud: CloudProfile = {
   armEndpoint: "https://management.azure.com",
   armScope: "https://management.azure.com/.default",
   authorityHost: "https://login.microsoftonline.com",
+  entraPagesEndpoint: "https://login.microsoftonline.com",
   graphEndpoint: "https://graph.microsoft.com",
   graphScope: "https://graph.microsoft.com/.default",
   portalEndpoint: "https://portal.azure.com",
@@ -116,6 +119,8 @@ export function flociCloud(endpoint: string, registryPort: number, healthTimeout
     armEndpoint: origin,
     armScope: "https://management.azure.com/.default",
     authorityHost: origin,
+    // floci has no such pages: its links name public Azure's, as its portal links do.
+    entraPagesEndpoint: "https://login.microsoftonline.com",
     // One origin for Graph too: a test double answers it.
     graphEndpoint: origin,
     graphScope: "https://graph.microsoft.com/.default",

@@ -6,7 +6,7 @@ import { homeRelative, LogTail } from "./deploy-log.ts";
 import { factEntrySchema } from "./telemetry-facts.ts";
 import { watchDeploy } from "./deploy-progress.tsx";
 import { printGrantWaits } from "./deploy-screens.tsx";
-import { pruneDeploys, writeDriverState } from "./deploy-state.ts";
+import { appDone, pruneDeploys, writeDriverState } from "./deploy-state.ts";
 import { accepted, cancelDriver, endingOf } from "./deploy-watch.ts";
 import { startDriver } from "./driver.ts";
 import { describeEnvelope, envelopeFor, exitCodeFor } from "./envelope.ts";
@@ -18,7 +18,7 @@ import type { Invocation } from "./cli.ts";
 import type { AzineError, Stage } from "@azine/engine";
 import type { DeployLog } from "./deploy-log.ts";
 import type { Ending } from "./deploy-progress.tsx";
-import type { Continues, DeployNotice, DeployResult, DestroyResult, Operation, Step } from "./deploy-state.ts";
+import type { AppDone, Continues, DeployNotice, DeployResult, DestroyResult, Operation, Step } from "./deploy-state.ts";
 import type { DestroyHandover, Handover, HandedLogin } from "./driver.ts";
 import type { Login } from "./login/logins.ts";
 
@@ -31,11 +31,20 @@ import type { Login } from "./login/logins.ts";
 /** The URL check's entry in the log: the URL and the status it answered with. */
 const urlAnswered = z.object({ event: z.literal("url.answered"), url: z.string(), status: z.number() });
 
+/** A resource's step once it is done: a build's or a check's has no resource ID. */
+const resourceDone = z.object({ event: z.literal("step"), id: z.string().startsWith("/"), state: z.literal("done") });
+
+/** An App of several once it is done, with what it was left with. */
+const appLeft = appDone.extend({ event: z.literal("deploy.app-done") });
+
 /** Where a run's log is, as a person reads its path, and whether this terminal shows links. */
 export type FinishContext = { log: string; links: boolean };
 
 /** A failed run's finish: where its log is, whether links show, and the HTTP status each URL answered with while it ran. */
 export type FailedContext = FinishContext & { answered: ReadonlyMap<string, number> };
+
+/** A run's finish without a terminal, with what each App of several was left with, by its name. */
+export type TextContext = FinishContext & { done: ReadonlyMap<string, AppDone> };
 
 /** A deploy or destroy to run in the driver; `Result` is what it returns when it went well. */
 export type DriverRun<Result> = {
@@ -67,10 +76,14 @@ export type DriverRun<Result> = {
    * when the error's `details.apps` says so.
    */
   failedAtTerminal?: (error: AzineError, elapsedMs: number, context: FailedContext) => void;
-  /** Prints what comes before the error of a run that failed off a terminal (CI's Drift warnings). */
-  failedOffTerminal?: (error: AzineError) => void;
+  /** Told each resource the run has made or changed, by its ID, as its step ends. */
+  made?: (id: string) => void;
+  /** Whether the caller goes on after this failure at a terminal: it gets the error, and nothing is printed for it. */
+  goesOn?: (error: AzineError) => boolean;
+  /** Prints what comes before the error of a run that failed off a terminal (CI's Drift warnings, and of several Apps what became of each). */
+  failedOffTerminal?: (error: AzineError, context: TextContext) => void;
   /** Prints the outcome off a terminal (JSON with `--json`). */
-  finishOffTerminal: (result: Result, context: FinishContext) => void | Promise<void>;
+  finishOffTerminal: (result: Result, context: TextContext) => void | Promise<void>;
 };
 
 /** What each operation's messages call it. */
@@ -125,6 +138,9 @@ export async function runInDriver<Result>(invocation: Invocation, run: DriverRun
   const { io, values } = invocation;
   const words = wording[run.operation];
   const deployId = crypto.randomUUID();
+
+  io.hiding?.showDeploy(deployId);
+
   const logFile = run.log.start(deployId);
   const startedAt = io.clock.now();
   const log = homeRelative(logFile, io.env);
@@ -133,21 +149,30 @@ export async function runInDriver<Result>(invocation: Invocation, run: DriverRun
   // Running from here on, before the log says so: a second deploy of the Project started now is refused.
   await writeDriverState(io.configFolder, deployId, { driverPid: io.processes.pid, starting: true });
 
-  // A destroy's start says so; a deploy's, written before destroy existed, doesn't.
+  // A destroy's start says so; a deploy's doesn't.
   run.log.record("info", "deploy.start", run.operation === "destroy" ? { ...start, operation: run.operation } : start);
 
   // The machine keeps the Project's last 20 runs, this one among them.
   await pruneDeploys(io, run.projectId);
 
   // The driver's entries are read from here on: what this process wrote is already shown or mirrored.
-  const tail = new LogTail(logFile, { from: statSync(logFile).size, mirror: values.debug === true ? io.stderr : null });
+  const tail = new LogTail(logFile, io, { from: statSync(logFile).size, mirror: values.debug === true ? io.stderr : null });
   // The HTTP status each URL answered with, for a finish that names it after a failure.
   const answered = new Map<string, number>();
+  const done = new Map<string, AppDone>();
 
   tail.subscribe((entry) => {
     const found = urlAnswered.safeParse(entry);
 
     if (found.success) answered.set(found.data.url, found.data.status);
+
+    const resource = resourceDone.safeParse(entry);
+
+    if (resource.success) run.made?.(resource.data.id);
+
+    const app = appLeft.safeParse(entry);
+
+    if (app.success) done.set(app.data.app, app.data);
 
     // The driver's engine facts, to this command's event.
     const fact = factEntrySchema.safeParse(entry);
@@ -194,6 +219,8 @@ export async function runInDriver<Result>(invocation: Invocation, run: DriverRun
         return;
       }
 
+      if (watched.kind === "failed" && run.goesOn?.(watched.error) === true) throw watched.error;
+
       if (watched.kind === "failed" && run.failedAtTerminal !== undefined && watched.error.details?.["apps"] !== undefined) {
         // The error first, as any failure's; then what became of each part, which points at it.
         io.stderr(describeEnvelope(envelopeFor(watched.error, invocation.command), io));
@@ -227,12 +254,12 @@ export async function runInDriver<Result>(invocation: Invocation, run: DriverRun
     const result = run.succeeded(settled);
 
     if (result === null) {
-      if (settled.kind === "failed") run.failedOffTerminal?.(settled.error);
+      if (settled.kind === "failed") run.failedOffTerminal?.(settled.error, { log, links: false, done });
 
       throw endedError(settled);
     }
 
-    await run.finishOffTerminal(result, { log, links: false });
+    await run.finishOffTerminal(result, { log, links: false, done });
   } finally {
     tail.stop();
   }

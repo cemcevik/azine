@@ -1,5 +1,6 @@
 import { printJson } from "./json-print.ts";
 import { ArmClient, AzineError, linkedPreviewGroup, localTime, projectOf, readPreviews } from "@azine/engine";
+import { addressWords } from "./app-address.ts";
 import { plain, plural } from "@azine/engine";
 
 import { armDeps } from "./deps.ts";
@@ -24,10 +25,10 @@ export async function previewLs(invocation: Invocation): Promise<void> {
   if (found === null) throw new AzineError("NOT_LINKED", "No azine.json in this folder: azine preview ls lists the Previews of the Project a folder is linked to");
 
   const { link } = found;
-  const group = linkedPreviewGroup(link);
-  const resourceGroup = group.name;
-  const login = await loginForSubscription(invocation, projectOf(link), group.subscription);
+  const login = await loginForSubscription(invocation, projectOf(link), link.stages.production.subscription);
   const arm = new ArmClient(armDeps(invocation, login.credential), invocation.cloud);
+  const group = await linkedPreviewGroup(arm, link);
+  const resourceGroup = group.name;
   const previews = await readPreviews(arm, { projectId: link.projectId, groupId: group.id }, link.apps.map((app) => app.name));
 
   if (invocation.json) {
@@ -42,7 +43,7 @@ export async function previewLs(invocation: Invocation): Promise<void> {
   const header = `${plain(link.name)} · ${count} · resource group ${plain(resourceGroup)}`;
   const now = io.clock.now();
 
-  const cells = previews.flatMap((row) => row.apps.map((app, index) => [index === 0 ? plain(row.stage.branch) : "", plain(app.name), plain(app.url ?? "no URL"), deployedWords(app, now, io)]));
+  const cells = previews.flatMap((row) => row.apps.map((app, index) => [index === 0 ? plain(row.stage.branch) : "", plain(app.name), plain(addressWords(app, "no URL")), deployedWords(app, now, io)]));
   const widths = [0, 1, 2].map((column) => Math.max(...cells.map((cell) => cell[column]?.length ?? 0)) + 3);
   const lines = cells.map((cell) => cell.map((part, column) => part.padEnd(widths[column] ?? 0)).join("").trimEnd());
   // With none, how to make one.

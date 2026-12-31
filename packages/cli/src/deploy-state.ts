@@ -1,7 +1,7 @@
 import { readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { AzineError, accessValues, appSorts, ciWorkflowPath, driftConflictSchema, driftSchema, envSummarySchema, errorCodes, isErrorCode, planNoticeSchema, stageSchema, targetNames } from "@azine/engine";
+import { ownTagsOf, AzineError, accessValues, appSorts, ciWorkflowPath, driftConflictSchema, driftSchema, envSummarySchema, errorCodes, isErrorCode, plain, plannedAddressSchema, planNoticeSchema, stageSchema, targetNames } from "@azine/engine";
 import { z } from "zod";
 
 import { ciRunSchema } from "./ci-run.ts";
@@ -9,6 +9,9 @@ import { Watched } from "./deploy-progress.tsx";
 import { deployIdOfFile, isDeployId, logExtension, logFileOf, logsFolder, parseLog } from "./deploy-log.ts";
 import { writeAtomically } from "./files.ts";
 import { planReason } from "./drift-words.ts";
+import { linkNotices, localFileCompletedNotice, localFileKeepNotice } from "./link-notices.ts";
+import { publicRepoNotices } from "./public-repo-notices.ts";
+import { approvalKind, approvalWords } from "./sign-in-approval.ts";
 
 import type { LogEntry } from "./deploy-log.ts";
 import type { Io } from "./cli.ts";
@@ -39,7 +42,11 @@ export const planEntry = z.object({
   ownership: z.string().nullable(),
   id: z.string(),
   reason: z.string().exactOptional(),
+  /** The tags a resource azine creates gets, beside azine's own. */
+  tags: z.record(z.string(), z.string()).exactOptional(),
   env: envSummarySchema.exactOptional(),
+  /** The App's keys that stand for another App's address, and what the deploy does with each. */
+  addresses: z.array(plannedAddressSchema).exactOptional(),
   /** A VNet's address range. */
   addressRange: z.string().exactOptional(),
   /** A registry with public access off, fed by import from its staging registry. */
@@ -52,6 +59,10 @@ export const planEntry = z.object({
   owner: z.string().exactOptional(),
   /** An App resource's fingerprinted fields that drifted and what the deploy does about each: `drift[]`'s entries without the App, Stage and resource the row names. */
   drift: z.array(driftSchema.omit({ set: true })).exactOptional(),
+  /** A Container App with no public address: only the Project's other Apps reach it. */
+  internal: z.literal(true).exactOptional(),
+  /** Azure keeps the ASP.NET Core App's sign-in keys once this deploy wrote its Container App, so people stay signed in across deploys. */
+  keepsSignIns: z.literal(true).exactOptional(),
   /** Fields changed both in `azine.json` and in Azure that no flag settled yet, as DRIFT_CONFLICT names them: CONFIRM_REQUIRED's Plan shows them before DRIFT_CONFLICT would. */
   conflicts: z.array(driftConflictSchema.pick({ field: true, file: true, azure: true })).exactOptional(),
 });
@@ -61,24 +72,41 @@ export const planEntry = z.object({
  * stops the deploy; `message` is what to tell them as it is, `kind` lets a
  * caller that knows it treat it its own way (env commands' notices have
  * the same shape). `env-missing`: keys the env files name that Azure
- * lacks, each with the first file naming it; `azine env push` adds them.
+ * lacks, each with the first file naming it, and in a deploy of several
+ * Apps the App they are of; `azine env push` adds them.
  * `env-not-shell-name`: keys a first deploy uploads that an app started
  * through `sh` won't see, nor a Railpack App's build. The Plan's notices (`network-default`,
  * `address-range-overlap`, `networks-unseen`, `endpoint-approval`,
- * `staging-image-kept`) come from the engine.
+ * `staging-image-kept`, `sign-in-keys-refused`) come from the engine.
  */
 export const deployNotice = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("env-missing"), message: z.string(), keys: z.array(z.object({ name: z.string(), file: z.string() })) }),
+  z.object({ kind: z.literal("env-missing"), message: z.string(), app: z.string().exactOptional(), keys: z.array(z.object({ name: z.string(), file: z.string() })) }),
+  /** A Template's App deployed without a value for keys azine.json names, in production or in a Preview: `command` sets them. One per App. */
+  z.object({ kind: z.literal("env-no-value"), message: z.string(), app: z.string(), keys: z.array(z.object({ name: z.string() })), command: z.string() }),
   z.object({ kind: z.literal("env-not-shell-name"), message: z.string(), keys: z.array(z.object({ name: z.string() })) }),
   /** Keys uploaded with no terminal to ask their scopes and no --scope: Production only. */
   z.object({ kind: z.literal("env-scope-default"), message: z.string(), keys: z.array(z.object({ name: z.string() })) }),
   /** Railpack's generic path: no framework named in the folder, so Railpack works out how to build and start it. */
+  /** A first upload's key that holds a URL on this computer, where the Project has other Apps it may be: `targets`. */
+  z.object({ kind: z.literal("env-local-address"), message: z.string(), app: z.string(), key: z.string(), targets: z.array(z.string()) }),
+  /** A key that stands for another App's address (`target`), whose value was changed in Azure: the deploy leaves it. */
+  z.object({ kind: z.literal("address-changed-in-azure"), message: z.string(), app: z.string(), key: z.string(), target: z.string() }),
+  /** A key that stands for the address of an App (`target`) that isn't on this Stage yet. */
+  z.object({ kind: z.literal("address-not-deployed"), message: z.string(), app: z.string(), key: z.string(), target: z.string() }),
   z.object({ kind: z.literal("framework-unknown"), message: z.string() }),
   /** A saved Route detection no longer agrees with, kept: the saved framework's slug and the one detected. */
   z.object({ kind: z.literal("framework-disagrees"), message: z.string(), saved: z.string(), detected: z.string() }),
   /** A folder that looks like an App but isn't in azine.json, left out of a deploy that didn't ask about it: its path from the Project's root. */
   z.object({ kind: z.literal("app-not-listed"), message: z.string(), path: z.string() }),
-  /** A package of a JS workspace a first deploy skipped as a library (no start script): its path from the Project's root. */
+  /** A copy's first deploy, of a Template's folder without its local file, with nobody at a terminal: the alert a person sees above it. */
+  z.object({ kind: z.literal("new-copy"), message: z.string() }),
+  /** azine.json names another azine (`azineVersion`, the one that made the file) than the one deploying (`running`). */
+  z.object({ kind: z.literal("azine-version"), message: z.string(), azineVersion: z.string(), running: z.string() }),
+  /** A copy whose network differs from the original's, or may: azine.json names no VNet, DNS zone or private registry that someone else made. */
+  z.object({ kind: z.literal("copy-network"), message: z.string() }),
+  /** The new local file (`file`) of a Template's first deploy, which nobody else has yet: keep it. */
+  localFileKeepNotice,
+  /** A folder a first deploy skipped as a library: its path from the Project's root. */
   z.object({ kind: z.literal("library-skipped"), message: z.string(), path: z.string() }),
   /** A Function App with another package manager's lockfile and no npm one: built with npm from package.json's versions, the lockfile left out. */
   z.object({ kind: z.literal("lockfile-not-used"), message: z.string(), lockfile: z.string(), app: z.string() }),
@@ -86,6 +114,8 @@ export const deployNotice = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("local-build-ignored"), message: z.string(), app: z.string() }),
   /** A plain deploy without a terminal on a git branch other than the default one: the branch's Preview, as nothing could ask. */
   z.object({ kind: z.literal("preview-default"), message: z.string() }),
+  /** `--tag` over a saved value of the Stage this deploy isn't for (production's on a Preview deploy, the Previews' own on production's): `stage` had `from` in azine.json and gets `to`. One per tag. */
+  z.object({ kind: z.literal("tag-replaced"), message: z.string(), tag: z.string(), stage: z.enum(["production", "preview"]), from: z.string(), to: z.string() }),
   /** A production deploy's `--preview-group` naming a group that isn't there, in a Plan that needs none: its name saved in azine.json, nothing made; the first Preview deploy makes it. */
   z.object({ kind: z.literal("preview-group-saved"), message: z.string() }),
   /** A Preview deploy that left out the jobs it picked: Previews carry no jobs. Once per deploy. */
@@ -102,6 +132,11 @@ export const deployNotice = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("preview-keys-missing"), message: z.string(), keys: z.array(z.object({ name: z.string(), app: z.string() })) }),
   /** A first deploy off a terminal from a folder whose git remote is on github.com: the command that sets CI up, as nothing could ask. */
   z.object({ kind: z.literal("ci-offer"), message: z.string(), command: z.string() }),
+  /** An App's Previews limited to people whose list was just made: it starts with the login alone or empty, or is production's copied without the login on it. `command` adds someone. One per App. */
+  z.object({ kind: z.literal("preview-people"), message: z.string(), app: z.string(), command: z.string() }),
+  /** A production deploy that made a registration for its Apps' Previews and couldn't finish sign-in on it: the login couldn't give CI its right, or the Environment is made by this same deploy. */
+  z.object({ kind: z.literal("sign-in-grant-refused"), message: z.string() }),
+  z.object({ kind: z.literal("ci-update-needed"), message: z.string(), command: z.string() }),
   /** A CI run whose pull request comment GitHub refused (no `pull-requests: write`, no GITHUB_TOKEN, a token an organisation's SAML SSO hasn't authorised): the deploy or removal stands. `pullRequest` is null when the refusal came before it was found. */
   z.object({ kind: z.literal("pr-comment-failed"), message: z.string(), pullRequest: z.number().nullable() }),
   /** A destroy that removed the Project's CI setup in Azure (or found it gone): the workflow file `ci init` wrote, whose runs can no longer sign in, for the person to delete; the repository's secret is left alone. */
@@ -115,6 +150,12 @@ export const deployNotice = z.discriminatedUnion("kind", [
    * The deploy pins its own push's digest. `tag`: `<login server>/<repository>:<tag>` in the registry the build pushed to, `registry` its login server; `pushed`: the digest the build's push reported; `holds`: the digest the tag held.
    */
   z.object({ kind: z.literal("image-tag-moved"), message: z.string(), app: z.string(), tag: z.string(), registry: z.string(), pushed: z.string(), holds: z.string() }),
+  /** A Template's local file that lacked Apps azine.json lists, which this deploy found in Azure. */
+  localFileCompletedNotice,
+  /** A first deploy from a GitHub repository that anyone can read, or that GitHub gave no answer on, where nobody was asked about it. */
+  ...publicRepoNotices,
+  /** What writing a Template's files had to say: its local file changed or tracked by git, or Azure details taken out of azine.json. */
+  ...linkNotices,
   ...planNoticeSchema.options,
 ]);
 
@@ -190,7 +231,7 @@ export const appResult = z.object({
   route: routeResult,
   /** `moved`: an App azine.json keeps after a Target change made a new App beside it, not deployed again until `destroy --app` drops it. `unchanged`: one whose image and resources were already as Azure has them, nothing built or sent; it counts as deployed. */
   outcome: z.enum(["deployed", "unchanged", "failed", "skipped", "moved"]),
-  /** Whether this deploy deployed it: false for one that failed, was skipped or was moved. Absent from a deploy recorded before 0.7. */
+  /** Whether this deploy deployed it: false for one that failed, was skipped or was moved. Absent from the record of an older azine. */
   deployed: z.boolean().exactOptional(),
   /** The new App a `moved` one was made beside, on the other Target. */
   movedTo: z.string().exactOptional(),
@@ -198,7 +239,7 @@ export const appResult = z.object({
   internalUrl: z.string().nullable(),
   /** Why the App failed, or why it was skipped: its error's code, message and hint. */
   error: z.object({ code: z.string(), message: z.string(), hint: z.string().exactOptional() }).exactOptional(),
-  /** Who may visit the App: `public`, `tenant` or `people` as saved for an App this deploy deployed; null for one it didn't (failed, skipped, moved). */
+  /** Who may visit the App: `public`, `tenant`, `people` or `internal` as saved for an App this deploy deployed; null for one it didn't (failed, skipped, moved). */
   access: z.enum(accessValues).nullable(),
   /** The registration the App's login signs in with, when it has one. */
   appRegistration: appRegistrationResult.exactOptional(),
@@ -280,14 +321,31 @@ export const deployResult = z.object({
 
 export type DeployResult = z.infer<typeof deployResult>;
 
+/**
+ * What a deploy of several Apps left one of them with, as its log says once
+ * the App is done (`deploy.app-done`): the result names these of the first
+ * App alone. `revision`: a Function App's deployment, null for a job;
+ * `image`: null for a Function App.
+ */
+export const appDone = z.object({ app: z.string(), revision: z.string().nullable(), httpStatus: z.number().nullable(), image: z.object({ reference: z.string(), built: z.boolean(), digest: z.string().nullable() }).nullable() });
+
+export type AppDone = z.infer<typeof appDone>;
+
 /** A deploy Plan's items as `--json` shows them. */
 export function planSummary(plan: Plan): DeployResult["plan"] {
-  return [...itemsSummary(plan), ...(plan.registrations ?? []).map(registrationSummary)];
+  return [...itemsSummary(plan), ...(plan.registrations ?? []).flatMap((entry) => [registrationSummary(entry), ...approvalSummary(entry, plan.stage.kind === "preview")])];
 }
 
 /** A login row of the Plan as `--json` shows it, as the rows of its other resources: kind `app-registration`, Owned when azine makes it, why it changes, and the owner azine adds to one it makes. */
 function registrationSummary(entry: RegistrationItem): DeployResult["plan"][number] {
   return { symbol: entry.symbol, kind: "app-registration", name: entry.name, ownership: entry.madeByAzine ? "owned" : "borrowed", id: entry.id, reason: registrationReason(entry), ...(entry.owner !== undefined && { owner: entry.owner.objectId }) };
+}
+
+/** The approval a registration still needs, as an entry of its own after the registration's: `+` when the deploy gives it, `=` when an administrator has to. */
+function approvalSummary({ approval, ...entry }: RegistrationItem, previews: boolean): DeployResult["plan"] {
+  if (approval === undefined) return [];
+
+  return [{ symbol: approval.action === "grant" ? "+" : "=", kind: approvalKind, name: entry.name, ownership: entry.madeByAzine ? "owned" : "borrowed", id: `${entry.id}/approval`, reason: approvalWords(approval, { ...entry, previews }) }];
 }
 
 /**
@@ -315,10 +373,16 @@ function itemsSummary(plan: Plan): DeployResult["plan"] {
   return plan.items.map((entry) => {
     const summary = { symbol: entry.symbol, kind: entry.kind, name: entry.name, ownership: entry.ownership, id: entry.id };
 
+    const tags = ownTagsOf(entry);
+
     return {
       ...summary,
       ...(entry.reason !== undefined && { reason: planReason(entry) ?? entry.reason }),
+      ...(tags !== undefined && { tags }),
+      ...(entry.internal === true && { internal: true as const }),
+      ...((entry.signInKeys === "set" || entry.signInKeys === "kept") && { keepsSignIns: true as const }),
       ...(entry.env !== undefined && { env: entry.env }),
+      ...(entry.addresses !== undefined && { addresses: entry.addresses }),
       ...(entry.addressRange !== undefined && { addressRange: entry.addressRange }),
       ...(entry.private === true && { private: true as const }),
       ...(entry.sharedWith !== undefined && { sharedWith: entry.sharedWith }),
@@ -371,12 +435,17 @@ export const destroyResult = z.object({
 
 export type DestroyResult = z.infer<typeof destroyResult>;
 
+/** A purge as `--json` shows it: without the tags its Job is made with. */
+function withoutTags({ tags: _tags, ...purge }: NonNullable<DestroyPlan["items"][number]["purge"]>) {
+  return purge;
+}
+
 /** A destroy Plan's items as `--json` shows them. */
 export function destroySummary(plan: DestroyPlan): DestroyResult["plan"] {
   const items = plan.items.map((entry) => {
     const summary = { symbol: entry.symbol, kind: entry.kind, name: entry.name, ownership: entry.ownership, id: entry.id };
 
-    return { ...summary, ...(entry.reason !== undefined && { reason: entry.reason }), ...(entry.purge !== undefined && { purge: entry.purge }) };
+    return { ...summary, ...(entry.reason !== undefined && { reason: entry.reason }), ...(entry.purge !== undefined && { purge: withoutTags(entry.purge) }) };
   });
 
   // A registration's row: `-` deleted for good, or `~` with azine's redirect URIs removed, as `=` is a row kept.
@@ -394,12 +463,24 @@ const notOwnedReason = "keeps azine's redirect URIs: you don't own it any more �
 /** A destroy's notice in place of a brought registration's row when Graph won't let the login read it (a platform team's service principal): azine's redirect URIs stay on it. */
 const unreadReason = "keeps azine's redirect URIs: this login can't read it · ask your platform team to remove them";
 
+/** The same for a registration azine made for the Previews: it stays in Entra whole. */
+const madeUnreadReason = "stays in Entra ID: this login can't read it · ask your platform team to delete it";
+
+/** The same for addresses named as the Previews' on a registration someone else made, once production's Apps are gone and nothing says whose they are. */
+function unprovenReason(uris: string[]): string {
+  const them = uris.length === 1 ? "it" : "them";
+
+  return `keeps ${uris.map((uri) => plain(uri)).join(", ")}: with production's Apps gone, azine can't tell that it added ${them} · its owner can take ${them} off if nothing uses ${them}`;
+}
+
 /** What a destroy's login row says. */
 export function registrationDestroyReason(entry: RegistrationDestroy): string {
   if (entry.action === "delete") return "made by azine";
 
+  if (entry.unproven !== undefined) return unprovenReason(entry.unproven);
+
   // A brought one Graph won't let the login read, or one it doesn't own any more: kept as it is.
-  if (entry.unread === true) return unreadReason;
+  if (entry.unread === true) return entry.madeByAzine ? madeUnreadReason : unreadReason;
 
   if (entry.notOwned === true) return notOwnedReason;
 
@@ -644,7 +725,7 @@ export async function readDeploy(io: OnMachine, deployId: string): Promise<Deplo
   if (!isDeployId(deployId)) return null;
 
   // Liveness first, then the log: the driver logs its end before it goes, so a log read after it went holds that end.
-  // Read the other way round, a deploy ending between the two reads showed as interrupted.
+  // Read the other way round, a deploy ending between the two reads would show as interrupted.
   const alive = await driverAlive(io, deployId);
   const text = await readFile(logFileOf(io.configFolder, deployId), "utf8").catch(() => null);
 
@@ -675,7 +756,7 @@ export async function runningDeploy(io: OnMachine, projectId: string): Promise<D
  * machine, and how to follow it; `command` is the one refused, run again
  * once the running one has ended.
  */
-export function inProgress(running: DeploySummary, command: Operation | `env${string}` | "app set"): AzineError {
+export function inProgress(running: DeploySummary, command: Operation | `env${string}` | "app set" | "template"): AzineError {
   const follow = `azine status ${running.deployId} --follow --json`;
   const step = runningStep(running) ?? "its start";
   const rule = running.operation === "deploy" && command === "deploy" ? "one deploy of a Project runs at a time" : command.startsWith("env") ? "a Project's deploys, destroys and env commands run one at a time" : "a Project's deploys and destroys run one at a time";

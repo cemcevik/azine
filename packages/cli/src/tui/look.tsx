@@ -1,11 +1,13 @@
 import { createContext, useContext, useEffect, useState } from "react";
 
-import { Box, Text, Transform, render, renderToString, useInput, useWindowSize } from "ink";
+import { Box, Text, Transform, render, renderToString, useInput, useStdout, useWindowSize } from "ink";
 
 import { plain } from "@azine/engine";
 
 import type { Io } from "../cli.ts";
+import { markPastes, oneKeyAtATime } from "./keys.ts";
 import { followReflow } from "./reflow.ts";
+import { standingAbove, standingLines } from "./standing.ts";
 import type { Instance, Key, RenderOptions } from "ink";
 import type { ReactNode } from "react";
 
@@ -57,6 +59,62 @@ export function Styled({ hue, bold, dim, struck, underline, children }: { hue?: 
 /** Quiet text: what a line says about its subject. */
 export function Dim({ children }: { children: ReactNode }) {
   return <Styled dim>{children}</Styled>;
+}
+
+/** How many colours a chosen cell can use: 256 or more, only the 16 a terminal's theme sets, or none. */
+type CellColours = "many" | "few" | "none";
+
+/** The grey of a chosen cell: 240 of the 256 colours. */
+const cellGrey = "#585858";
+
+/** What the terminal shows of the cell's grey, read off the codes Ink sends for it: its colour library finds the terminal's depth and sends the nearest colour that has. Rendered once, before a screen opens. */
+export function cellColours(): CellColours {
+  const sent = renderToString(<Text backgroundColor={cellGrey}>x</Text>);
+
+  return sent.includes("[48;") ? "many" : sent === "x" ? "none" : "few";
+}
+
+/** What the grid on the screen draws its cells with; a screen with a grid sets it from `cellColours`. */
+export const CellColoursContext = createContext<CellColours>("none");
+
+/** The colours of the cells drawn here: none with NO_COLOR. */
+function useCellColours(): CellColours {
+  const { color } = usePaint();
+  const colours = useContext(CellColoursContext);
+
+  return color ? colours : "none";
+}
+
+/** The chosen cell of a grid, a column wider than its text on each side: a grey block with white text, both set so that it reads the same on a dark and on a light terminal. With 16 colours, where the nearest to that grey is black, it is inverted; without colour, inverted and in brackets. */
+export function Filled({ children }: { children: ReactNode }) {
+  const colours = useCellColours();
+
+  if (colours === "none") return <Text inverse>[{children}]</Text>;
+
+  if (colours === "few") {
+    return (
+      <Text inverse>
+        {" "}
+        {children}
+        {" "}
+      </Text>
+    );
+  }
+
+  return (
+    <Text bold color="#ffffff" backgroundColor={cellGrey}>
+      {" "}
+      {children}
+      {" "}
+    </Text>
+  );
+}
+
+/** The mark space acts on, of several on a row: cyan; without colour, inverted. */
+export function Chosen({ children }: { children: ReactNode }) {
+  const { color } = usePaint();
+
+  return color ? <Text color="cyan">{children}</Text> : <Text inverse>{children}</Text>;
 }
 
 /** A key to press or a command to run. */
@@ -175,7 +233,7 @@ export function Labelled({ indent, label, width, children }: { indent: number; l
 /** Lines are laid out this wide off a terminal. */
 const plainColumns = 120;
 
-/** The terminal's width, for rows that fit themselves to it; undefined off a terminal, where lines are laid out as they always were. */
+/** The terminal's width, for rows that fit themselves to it; undefined off a terminal, where lines aren't fitted to a width. */
 const ColumnsContext = createContext<number | undefined>(undefined);
 
 /** The terminal's size as it is now, which follows a resize: `io.columns` and `io.rows` are what it was at start. */
@@ -204,7 +262,7 @@ function textOf(io: Io, lines: ReactNode): string {
   );
 }
 
-/** A live screen's rows laid out to the terminal's width as it is, again at each resize (as env-view.tsx's); off a terminal, as they always were. */
+/** A live screen's rows laid out to the terminal's width as it is, again at each resize (as env-view.tsx's); off a terminal, not fitted to a width. */
 function LiveColumns({ io, children }: { io: Io; children: ReactNode }) {
   const { columns } = useWindowSize();
 
@@ -449,37 +507,50 @@ export function printHeld(io: Io): void {
   if (hold !== undefined) printLines(hold.io, hold.lines);
 }
 
+/** How going back over lines left the screen: they stay, and the question is asked again below them; they came off it, what stood above them still there; or the whole screen was cleared. */
+export type WentBackOver = "back" | "back in place" | "back cleared";
+
 /**
- * Takes the last `count` lines off the screen, the cursor left where the
- * first of them was, so a question can be drawn again in place. False,
- * with nothing taken, when they don't all show: the lines that scrolled
- * off the top can't be reached.
+ * Goes back over the last `count` lines, the answers and the Plan above a
+ * question left for the one before it: they come off the screen, the cursor
+ * left where the first of them was, so the answers are drawn again there
+ * (`back in place`). When they don't all show, the lines that scrolled off
+ * can't be reached, and the screen is cleared instead (what scrolled off
+ * stays in the scrollback). With `drawsAll` the caller then draws everything
+ * again from the top, at the width the terminal has now (`back cleared`).
+ * Without it, what stood above the lines is written again as it was, where
+ * the command kept it (`keepStanding`). Else, and off a terminal, the lines
+ * stay (`back`).
  */
-export function takeBack(io: Io, count: number): boolean {
+export function goBackOver(io: Io, count: number, drawsAll: boolean): WentBackOver {
   const rows = sizeNow(io, "rows");
   // A Plan held above a question a resize laid out again: its lines then, not as many as when it was held.
   const lines = count + (refitBy.get(io.terminal) ?? 0);
 
   refitBy.delete(io.terminal);
 
-  if (!io.tty || count === 0 || rows === undefined || lines >= rows) return false;
+  if (!io.tty) return "back";
 
-  io.stdout(`\u001B[${lines}A\r\u001B[J`);
+  if (count > 0 && rows !== undefined && lines < rows) {
+    io.stdout(`\u001B[${lines}A\r\u001B[J`);
 
-  return true;
+    return "back in place";
+  }
+
+  const above = drawsAll ? "" : standingAbove(io, lines);
+
+  if (above === null) return "back";
+
+  io.stdout(`\u001B[2J\u001B[H${above}`);
+
+  return drawsAll ? "back cleared" : "back in place";
 }
 
-/**
- * Clears what the terminal shows and puts the cursor at its top, for lines
- * `takeBack` can't reach: what scrolled off stays in the scrollback, and
- * the caller draws everything again. False off a terminal.
- */
-export function clearScreen(io: Io): boolean {
-  if (!io.tty) return false;
-
-  io.stdout("\u001B[2J\u001B[H");
-
-  return true;
+/** Goes back to where line `line` of what is kept (`keepStanding`) was the next to be written: everything below it comes off the screen. */
+export function goBackToLine(io: Io, line: number): void {
+  // Counted from what was written, a Plan laid out again among it.
+  refitBy.delete(io.terminal);
+  goBackOver(io, standingLines(io) - line, false);
 }
 
 /**
@@ -511,6 +582,9 @@ export class Cancelled extends Error {
 /** The terminals whose cursor is shown again as azine exits: a process's own exit, not a screen's. */
 const showsCursorAtExit = new WeakSet<Io>();
 
+/** The terminals a screen is up on. */
+const screenUp = new WeakSet<Io["terminal"]>();
+
 /**
  * Ink shows the terminal's cursor when a screen unmounts; another screen
  * often follows, so it is hidden again in the same tick, before anything
@@ -519,6 +593,7 @@ const showsCursorAtExit = new WeakSet<Io>();
  */
 function unmountKeepingCursorHidden(io: Io, app: Instance): void {
   app.unmount();
+  screenUp.delete(io.terminal);
 
   if (!io.tty) return;
 
@@ -530,11 +605,49 @@ function unmountKeepingCursorHidden(io: Io, app: Instance): void {
   io.atExit(() => io.stdout("\u001B[?25h"));
 }
 
-/** Ink's options for a screen on the Io's terminal: ctrl+c is the screen's own, and nothing else writes to the console meanwhile. */
-function onTerminal(io: Io): RenderOptions {
+/** A screen on the terminal: Ink's handle on it, and what draws every change React hasn't drawn yet, at once. */
+type Shown = { app: Instance; drawChanges: () => void };
+
+/**
+ * Shows `screen` on the Io's terminal: ctrl+c is the screen's own, and nothing
+ * else writes to the console meanwhile. Each key acts on what the key before
+ * it left, also when they arrive together: `drawChanges` runs before each.
+ *
+ * One screen at a time: Ink keeps one per terminal, so a second would take
+ * the first's place and end with it, and a question ended that way waits
+ * for its answer forever. A second one is a mistake in azine, thrown here.
+ */
+function show(io: Io, screen: ReactNode, options: RenderOptions = {}): Shown {
+  if (screenUp.has(io.terminal)) throw new Error("azine started a screen while another is up on the terminal");
+
   const { stdout, stdin, stderr } = io.terminal;
 
-  return { stdout, stdin, stderr, exitOnCtrlC: false, patchConsole: false, interactive: true };
+  // The first drawing takes what the key changed, the second what an effect of that drawing changed.
+  const drawChanges = () => {
+    app.rerender(screen);
+    app.rerender(screen);
+  };
+
+  const app = render(screen, { stdout, stdin: oneKeyAtATime(stdin, drawChanges), stderr, exitOnCtrlC: false, patchConsole: false, interactive: true, ...options });
+
+  screenUp.add(io.terminal);
+
+  return { app, drawChanges };
+}
+
+/** The terminal marks pasted text while a screen that takes keys shows. */
+function PasteMarks() {
+  const { stdout } = useStdout();
+
+  useEffect(() => {
+    stdout.write(markPastes.on);
+
+    return () => {
+      stdout.write(markPastes.off);
+    };
+  }, [stdout]);
+
+  return null;
 }
 
 /**
@@ -572,8 +685,9 @@ export async function ask<T>(io: Io, screen: (finish: Finish<T>) => ReactNode): 
 
   const following = followReflow(io);
 
-  const app = render(
+  const drawn = (
     <PaintContext value={paintOf(io)}>
+      <PasteMarks />
       <LiveColumns io={io}>
         {hold === undefined ? (
           shown
@@ -584,15 +698,22 @@ export async function ask<T>(io: Io, screen: (finish: Finish<T>) => ReactNode): 
           </Box>
         )}
       </LiveColumns>
-    </PaintContext>,
-    onTerminal(io),
+    </PaintContext>
   );
+
+  const { app, drawChanges } = show(io, drawn);
 
   try {
     return await promise;
   } finally {
     // Let the screen render its settled frame before it is left in the scrollback: Ink's own time, whatever the host's clock.
     await new Promise((resolve) => setTimeout(resolve, settled ? 50 : 0));
+
+    // That time alone doesn't promise the frame: React draws a change in a later turn of the event loop, which a
+    // busy machine can reach after the timer. Drawing the screen again takes every change still waiting with it,
+    // at once; the flush then writes the frame Ink's render throttle may hold back.
+    drawChanges();
+    await app.waitUntilRenderFlush().catch(() => undefined);
 
     // Gone back (esc), or a flow that showed nothing: the screen leaves nothing, not even the blank line of an empty last frame.
     if (wentBack || empty) app.clear();
@@ -610,20 +731,73 @@ export async function ask<T>(io: Io, screen: (finish: Finish<T>) => ReactNode): 
   }
 }
 
-/** A turning `label` line while `work` runs, gone once it settles: for a wait with nothing to ask. */
+/**
+ * Shows a screen on the terminal's alternate screen until it settles, for
+ * one laid out to the window's height. What stood on the terminal comes back
+ * as it leaves, so it prints what is worth keeping itself. On the ordinary
+ * screen such a frame reaches the window's top line, which VS Code covers
+ * with the running command once that has scrolled off (its sticky scroll, on
+ * by default); on the alternate screen it doesn't.
+ *
+ * https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/terminalContrib/stickyScroll/browser/terminalStickyScrollOverlay.ts
+ */
+export async function askOnWholeWindow<T>(io: Io, screen: (finish: Pick<Finish<T>, "done">) => ReactNode): Promise<T> {
+  printHeld(io);
+
+  const { promise, resolve } = Promise.withResolvers<T>();
+
+  const { app } = show(
+    io,
+    <PaintContext value={paintOf(io)}>
+      <PasteMarks />
+      <LiveColumns io={io}>
+        <WholeWindow>{screen({ done: resolve })}</WholeWindow>
+      </LiveColumns>
+    </PaintContext>,
+    { alternateScreen: true },
+  );
+
+  try {
+    return await promise;
+  } finally {
+    unmountKeepingCursorHidden(io, app);
+    await app.waitUntilExit().catch(() => undefined);
+  }
+}
+
+/** A frame cut at the window's last line but one, so a window too low for it loses its end and never its title. */
+function WholeWindow({ children }: { children: ReactNode }) {
+  const { rows } = useWindowSize();
+
+  return (
+    <Box flexDirection="column" maxHeight={Math.max(1, rows - 1)} overflowY="hidden">
+      <Box flexDirection="column" flexShrink={0}>
+        {children}
+      </Box>
+    </Box>
+  );
+}
+
+/**
+ * A turning `label` line while `work` runs, gone once it settles: for a wait
+ * with nothing to ask. Work waited on while a screen is up, as a part of what
+ * another line waits for is, shows no line of its own.
+ */
 export async function whileWorking<T>(io: Io, label: ReactNode, work: Promise<T>): Promise<T> {
+  if (screenUp.has(io.terminal)) return work;
+
   // Its line goes once the work settles, so a held Plan is printed first, not drawn with it.
   printHeld(io);
 
   const following = followReflow(io);
 
-  const app = render(
+  const { app } = show(
+    io,
     <PaintContext value={paintOf(io)}>
       <LiveColumns io={io}>
         <Waiting>{label}</Waiting>
       </LiveColumns>
     </PaintContext>,
-    onTerminal(io),
   );
 
   try {
@@ -745,37 +919,83 @@ export function Pick<T>({ title, choices, finish, start = 0 }: { title: string; 
   );
 }
 
-/** A line being typed, and where the cursor is in it. */
-export type TextField = { text: string; cursor: number };
+/** A line being typed, and where the cursor is in it. `undo`: the line before its last change, and what that change was while more of the same goes with it. `proposed`: the text was put there for the person to replace, so the first text typed takes its place. */
+export type TextField = { text: string; cursor: number; proposed?: true; undo?: { to: TextField; run: Run } };
+
+/** A change that goes on with the next key of its sort: letters typed one after another, or deletions; null for one that doesn't. */
+type Run = "typed" | "deleted" | null;
+
+/** A line nothing is typed on yet. */
+export const emptyField: TextField = { text: "", cursor: 0 };
+
+/** A line with a text azine proposes: typing replaces it, any other key edits it. */
+export function proposedField(text: string): TextField {
+  return { text, cursor: text.length, ...(text !== "" && { proposed: true }) };
+}
+
+/** `field` with its text changed: a step ctrl+z takes back, one with the change before it where both are of one run. */
+function changedText(field: TextField, text: string, cursor: number, run: Run): TextField {
+  return { text, cursor, undo: run !== null && field.undo?.run === run ? field.undo : { to: field, run } };
+}
+
+/** `field` with the cursor moved: what is typed next is a step of its own. */
+function movedTo(field: TextField, cursor: number): TextField {
+  return { text: field.text, cursor, ...(field.undo !== undefined && { undo: { to: field.undo.to, run: null } }) };
+}
+
+/** `field` with another text in place of the whole line, a step of its own for ctrl+z. */
+export function replacedText(field: TextField, text: string): TextField {
+  return text === field.text ? field : changedText(field, text, text.length, null);
+}
+
+/** `field` as it was before its last change; a text azine proposed is there to be replaced again. */
+function undone(field: TextField): TextField {
+  if (field.undo === undefined) return field;
+
+  const { to } = field.undo;
+
+  return { ...movedTo(to, to.cursor), ...(to.proposed === true && { proposed: true }) };
+}
 
 /**
  * A key on a line being typed: ←→ move the cursor, home/end (or ctrl+a/e)
  * jump to an end, backspace deletes before the cursor and delete after it,
- * and text (a paste too, line breaks dropped) goes in at it, through
- * `transform`. Null for a key it doesn't edit with, which the screen
+ * ctrl+z takes the last change back, and text (a paste too, line breaks
+ * dropped unless `breaks` keeps them) goes in at it, through `transform`,
+ * or takes the place of a proposed line. Null for a key it doesn't edit with, which the screen
  * handles itself.
  */
-export function editText(field: TextField, input: string, key: Key, transform: (text: string) => string = (text) => text): TextField | null {
+export function editText(field: TextField, input: string, key: Key, transform: (text: string) => string = (text) => text, breaks: "drop" | "keep" = "drop"): TextField | null {
   const { text, cursor } = field;
 
-  if (key.leftArrow) return { text, cursor: Math.max(0, cursor - 1) };
+  if (key.leftArrow) return movedTo(field, Math.max(0, cursor - 1));
 
-  if (key.rightArrow) return { text, cursor: Math.min(text.length, cursor + 1) };
+  if (key.rightArrow) return movedTo(field, Math.min(text.length, cursor + 1));
 
-  if (key.home || (key.ctrl && input === "a")) return { text, cursor: 0 };
+  if (key.home || (key.ctrl && input === "a")) return movedTo(field, 0);
 
-  if (key.end || (key.ctrl && input === "e")) return { text, cursor: text.length };
+  if (key.end || (key.ctrl && input === "e")) return movedTo(field, text.length);
 
-  if (key.backspace) return cursor === 0 ? field : { text: text.slice(0, cursor - 1) + text.slice(cursor), cursor: cursor - 1 };
+  if (key.ctrl && input === "z") return undone(field);
 
-  if (key.delete) return { text: text.slice(0, cursor) + text.slice(cursor + 1), cursor };
+  if (key.backspace) return cursor === 0 ? field : changedText(field, text.slice(0, cursor - 1) + text.slice(cursor), cursor - 1, "deleted");
+
+  if (key.delete) return cursor === text.length ? field : changedText(field, text.slice(0, cursor) + text.slice(cursor + 1), cursor, "deleted");
 
   if (key.ctrl || key.meta || key.escape || key.return || key.upArrow || key.downArrow || key.tab) return null;
 
-  const added = transform(input.replaceAll(/[\r\n]/g, ""));
+  // A paste's line breaks may come as the ⏎ key's character.
+  const added = transform(breaks === "keep" ? input.replaceAll(/\r\n?/g, "\n") : input.replaceAll(/[\r\n]/g, ""));
 
-  return { text: text.slice(0, cursor) + added + text.slice(cursor), cursor: cursor + added.length };
+  if (added === "") return field;
+
+  if (field.proposed === true) return changedText(field, added, added.length, runOf(added));
+
+  return changedText(field, text.slice(0, cursor) + added + text.slice(cursor), cursor + added.length, runOf(added));
 }
+
+/** Several characters at once are a paste, a step of its own. */
+const runOf = (added: string): Run => (added.length === 1 ? "typed" : null);
 
 /**
  * The typed line with its cursor, each character through `shown` (a
@@ -808,12 +1028,49 @@ export function Typed({ field, shown = (text) => text }: { field: TextField; sho
   );
 }
 
+/** The typed line in a column `width` wide, the room after it filled: of a longer one, the part round the cursor. In colour the text is underlined and the cursor cyan, so the cell differs from one that is only chosen. */
+export function TypedCell({ field, width }: { field: TextField; width: number }) {
+  const colours = useCellColours();
+  const color = colours !== "none";
+  // In an inverted cell the two change places.
+  const cursorColours = colours === "few" ? { color: "cyan", backgroundColor: "black" } : { color: "black", backgroundColor: "cyan" };
+  const room = Math.max(1, width - 1);
+  const from = Math.max(0, field.cursor - room);
+  const text = field.text.slice(from, from + room);
+  const cursor = field.cursor - from;
+  // The cursor takes a column of its own, but in colour on a character.
+  const taken = text.length + (color && cursor < text.length ? 0 : 1);
+
+  const after = " ".repeat(Math.max(0, width - taken));
+
+  if (!color) {
+    return (
+      <>
+        <Typed field={{ text, cursor }} />
+        {after}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <Text underline>{text.slice(0, cursor)}</Text>
+      <Text {...cursorColours}>
+        {text.slice(cursor, cursor + 1) || " "}
+      </Text>
+      <Text underline>{text.slice(cursor + 1)}</Text>
+      {after}
+    </>
+  );
+}
+
 /**
  * A question answered by typing; settles on `✓ <label> <answer>`. A secret
- * shows only dots, as it is typed and once answered.
+ * shows only dots, as it is typed and once answered. `initial`: what was
+ * typed before, where it is asked again.
  */
-export function Type({ label, secret, hint, finish }: { label: string; secret?: boolean; hint?: string; finish: Finish<string> }) {
-  const [field, setField] = useState<TextField>({ text: "", cursor: 0 });
+export function Type({ label, secret, hint, initial = "", finish }: { label: string; secret?: boolean; hint?: string; initial?: string; finish: Finish<string> }) {
+  const [field, setField] = useState<TextField>({ text: initial, cursor: initial.length });
   const [answered, setAnswered] = useState(false);
   const typed = field.text;
   const shown = (text: string) => (secret === true ? "•".repeat(Math.min(text.length, 12)) : text);

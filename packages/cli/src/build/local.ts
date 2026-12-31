@@ -10,7 +10,8 @@ import { plain } from "@azine/engine";
 
 import { spawnTree, startedAs } from "../command.ts";
 import { homeOf } from "../machine-state.ts";
-import { envFilePatterns, ignoreFileOf } from "./pack.ts";
+import { keepDotnetFileNames, planSteps } from "./dotnet-copies.ts";
+import { ignoreFileOf, neverBuiltPatterns } from "./pack.ts";
 import { railpackVersion } from "./railpack-tool.ts";
 import { baseImageUnreachable, baseImageWords, lostConnectionTo, sha256Digest, pushRefused, refreshTokenUser, refusedForNetwork, registryUnreachable } from "./registry.ts";
 
@@ -75,8 +76,8 @@ async function buildRecipe(build: ImageBuild, folder: string): Promise<{ file: s
     const own = await ignoreFileOf(build.folder, build.recipe.file);
 
     await copyFile(build.recipe.file, file);
-    // Last, so no rule of the user's can let an env file back in.
-    await writeFile(`${file}.dockerignore`, [own, ...envFilePatterns, ""].join("\n"));
+    // Last, so no rule of the user's can let an env file or azine.local.json back in.
+    await writeFile(`${file}.dockerignore`, [own, ...neverBuiltPatterns, ""].join("\n"));
 
     return { file, buildArgs: [] };
   }
@@ -91,14 +92,15 @@ async function buildRecipe(build: ImageBuild, folder: string): Promise<{ file: s
 }
 
 /** The parts of Railpack's plan azine changes; the rest is kept as Railpack wrote it. */
-const railpackPlan = z.looseObject({ exclude: z.array(z.string()).nullish(), secrets: z.array(z.string()).nullish() });
+const railpackPlan = z.looseObject({ exclude: z.array(z.string()).nullish(), secrets: z.array(z.string()).nullish(), steps: planSteps });
 
-/** Writes the Railpack plan at `planFile` to `file`, told to leave the env files out and the env keys it gets as secrets, by name. */
+/** Writes the Railpack plan at `planFile` to `file`, told to leave the env files out and the env keys it gets as secrets, by name, a .NET project's files keeping their names. */
 export async function writeRailpackPlan(planFile: string, file: string, secrets: string[]): Promise<void> {
   const plan = railpackPlan.parse(await Bun.file(planFile).json());
 
-  plan.exclude = [...(plan.exclude ?? []), ...envFilePatterns];
+  plan.exclude = [...(plan.exclude ?? []), ...neverBuiltPatterns];
   plan.secrets = secrets;
+  keepDotnetFileNames(plan.steps);
   await writeFile(file, JSON.stringify(plan));
 }
 
@@ -228,9 +230,9 @@ export async function buildLocally(build: ImageBuild, docker: Docker, push: Imag
 /**
  * BuildKit's line for a build whose session didn't register within the 3 s
  * BuildKit allows (`util/registrar/registrar.go:34`, BuildKit v0.34.0), as
- * on a machine under load: seen 13 s in, before the build began (runs
- * 20261207T071715Z-92b619f448f5 and 20261207T071231Z-1ca79678d5c2:
- * `ERROR: failed to build: NotFound: forwarding Ping: no such job <id>`).
+ * on a machine under load: seen 13 s in, before the build began (observed
+ * 2026-12-07: `ERROR: failed to build: NotFound: forwarding Ping: no such job
+ * <id>`).
  */
 function lostJob(line: string): boolean {
   return /^ERROR\b.*\bno such job\b/.test(line);

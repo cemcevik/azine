@@ -3,8 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit -p .",
-    "typecheck:test": "tsc --noEmit -p test"
+    "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
     "@azine/engine": "workspace:*",

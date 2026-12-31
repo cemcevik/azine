@@ -5,7 +5,7 @@ import { Box, Text, useInput, useWindowSize } from "ink";
 import { Checklist } from "./checklist.tsx";
 import { Choose } from "./choose.tsx";
 import { fittedRow } from "./fit.ts";
-import { ask, Cancelled, Dim, editText, Hints, Line, lineCount, Styled, Typed, useCancel, Waiting, wrapped } from "./look.tsx";
+import { ask, Cancelled, Dim, editText, emptyField, Hints, Line, lineCount, proposedField, replacedText, Styled, Typed, useCancel, Waiting, wrapped } from "./look.tsx";
 import { plain } from "@azine/engine";
 
 import type { Io } from "../cli.ts";
@@ -32,7 +32,7 @@ export type NameCheck = {
   later?: Promise<NameCheck>;
 };
 
-/** A prompt for a name: a new resource's, which azine never suggests, or the App's, which starts from the one detected. */
+/** A prompt for a name: a new resource's, the Project's or an App's, most of them starting from the one azine proposes. */
 export type NamePrompt<T> = {
   title: string;
   subtitle?: string;
@@ -42,7 +42,7 @@ export type NamePrompt<T> = {
   hint?: string | undefined;
   /** Typed letters become lowercase (registry, Environment and App names), but in a resource ID pasted instead (text starting with `/`). */
   lowercase?: boolean;
-  /** What the field holds to start with; empty for a new resource's name. */
+  /** What the field holds to start with; empty where azine has nothing to propose. */
   initial?: string;
   /** The first key typed replaces what the field holds to start with, rather than adding to it (a range azine picked); a key that moves the cursor or deletes edits it instead. */
   replaceOnType?: boolean;
@@ -61,6 +61,8 @@ export type PickRow<T> = RowLook &
         refused?: undefined;
         /** Its outcome, or a name prompt (a "+ New" row). */
         choose: () => Settled<T> | { name: NamePrompt<T> };
+        /** A row for a value the list doesn't have: it stays whatever the filter, and its prompt starts with what was typed. */
+        other?: true;
       }
     | {
         /** Why the row can't be picked: shown greyed out with this reason, and Enter does nothing on it. */
@@ -74,6 +76,8 @@ type RowLook = {
   key: string;
   label: string;
   detail?: string;
+  /** How many of something it has (`on 12 resources`), after the detail: typing never filters on it. */
+  count?: string;
   /** Why the row stands out: `last used`, `nearest to your time zone`. */
   tag?: string | undefined;
   tagHue?: Hue | undefined;
@@ -89,19 +93,43 @@ export type PickPrompt<T> = { title: string; subtitle?: string; rows: PickRow<T>
 export type ChoosePrompt<T> = {
   title: string;
   subtitle?: string;
+  /** What a person needs to know to answer, dim under the title. */
+  explanation?: string;
   options: { key: string; label: string; cost?: string; detail?: string; more?: Option<string>["more"]; refused?: string; answer: () => Settled<T> }[];
   /** The option highlighted to start with, by key, when the question wasn't answered before; the first otherwise. */
   start?: string;
 };
 
-/** A checklist in the flow: nothing ticked to start, ⏎ takes the ticked rows (none too), esc goes back. */
-export type TickPrompt<T> = Omit<TickQuestion, "escape"> & { answer: (ticked: string[]) => Settled<T> };
+/** A checklist in the flow: nothing ticked to start unless it says so, ⏎ takes the ticked rows (none too), esc goes back. `keeps`: gone back to, it has the rows ticked that it was answered with; without it, it starts over. */
+export type TickPrompt<T> = Omit<TickQuestion, "escape"> & { keeps?: true; answer: (ticked: string[]) => Settled<T> };
+
+/** A yes-or-no question typed as `y` or `n`, ⏎ alone taking `byDefault`; esc goes back. */
+export type YesNoPrompt<T> = { question: string; byDefault: boolean; answer: (yes: boolean) => Settled<T> };
 
 /** A screen of its own in the flow (the Apps question with its "Change…"): it settles the question, or goes back with `back` (null when there is nothing to go back to). */
 export type ScreenPrompt<T> = (flow: { back: (() => void) | null; settle: (settled: Settled<T>) => void }) => ReactNode;
 
-/** How a question is put: answered without asking (one possible answer), a picker, a name prompt, a checklist, a few fixed answers (a yes or no), or a screen of its own. */
-export type Prompt<T> = { auto: Settled<T> } | { pick: PickPrompt<T> } | { name: NamePrompt<T> } | { tick: TickPrompt<T> } | { choose: ChoosePrompt<T> } | { screen: ScreenPrompt<T> };
+/** How a question is put: answered without asking (one possible answer), a picker, a name prompt, a checklist, a few fixed answers (a yes or no), a yes or no typed, or a screen of its own. */
+export type Prompt<T> = { auto: Settled<T> } | { pick: PickPrompt<T> } | { name: NamePrompt<T> } | { tick: TickPrompt<T> } | { choose: ChoosePrompt<T> } | { yesNo: YesNoPrompt<T> } | { screen: ScreenPrompt<T> };
+
+/** A question already answered, or passed over: the answers as they are, no line on the screen. */
+export function skip<T>(answers: T): Prompt<T> {
+  return { auto: { answers, line: null } };
+}
+
+/** A question with fixed answers (`choose`'s) put in a flow: `settle` gives the flow's answers with the one picked, `start` the one highlighted at first. */
+export function chooseInFlow<T, V extends string>(question: { title: string; subtitle?: string; options: Option<V>[]; start?: V; answered: (value: V) => ReactNode }, settle: (value: V) => T): Prompt<T> {
+  const { title, subtitle, options, start, answered } = question;
+
+  return {
+    choose: {
+      title,
+      ...(subtitle !== undefined && { subtitle }),
+      options: options.map(({ value, ...option }) => ({ ...option, key: value, answer: () => ({ answers: settle(value), line: answered(value) }) })),
+      ...(start !== undefined && { start }),
+    },
+  };
+}
 
 export type Question<T> = {
   id: string;
@@ -117,6 +145,9 @@ export type Question<T> = {
       readingFor: (answers: T) => ReactNode;
     }
 );
+
+/** A flow's questions, in order: a list, or what the answers so far make of it, where one answer decides how many come after it. The questions already answered stay the same. */
+export type Questions<T> = Question<T>[] | ((answers: T) => Question<T>[]);
 
 const shownRows = 7;
 
@@ -134,7 +165,7 @@ export function AnswerLine({ label, value, note }: { label: string; value: strin
   );
 }
 
-const footer = (back: boolean, done: string) => `${done}${back ? " · esc back" : ""} · ctrl+c cancel`;
+const footer = (escape: string | null, done: string) => `${done}${escape === null ? "" : ` · esc ${escape}`} · ctrl+c cancel`;
 
 // Each name prompt's answered checks, kept as long as the prompt is: a name
 // typed again, or the prompt come back to with esc, shows its answer at once.
@@ -148,9 +179,14 @@ function checksOf(prompt: NamePrompt<unknown>): Map<string, NameCheck> {
   return known;
 }
 
+/** The name to remember a prompt by: none when it was left as put there, so the prompt asked again starts from what is proposed then, as the names after a changed Project's name do. */
+function typedOver(prompt: Pick<NamePrompt<unknown>, "initial">, name: string): string | undefined {
+  return name === prompt.initial ? undefined : name;
+}
+
 /** A name typed and checked as it goes; ⏎ takes it once the check says it is fine (⏎ before the check answers waits for it, as long as the check lets it: the registry's lets the name through after 5 s). */
 export function NameAsk<T>({ prompt, initial, back, backLabel, onSettle }: { prompt: NamePrompt<T>; initial: string; back: (() => void) | null; backLabel: string; onSettle: (settled: Settled<T>, name: string) => void }) {
-  const [field, setField] = useState<TextField>({ text: initial, cursor: initial.length });
+  const [field, setField] = useState<TextField>(prompt.replaceOnType === true ? proposedField(initial) : { text: initial, cursor: initial.length });
   const typed = field.text;
   const known = checksOf(prompt);
 
@@ -161,8 +197,6 @@ export function NameAsk<T>({ prompt, initial, back, backLabel, onSettle }: { pro
   });
 
   const [entered, setEntered] = useState(false);
-  // Untouched since it was put: a typed key replaces the whole field.
-  const [untouched, setUntouched] = useState(prompt.replaceOnType === true && initial !== "");
   const settled = useRef(false);
 
   useEffect(() => {
@@ -226,23 +260,12 @@ export function NameAsk<T>({ prompt, initial, back, backLabel, onSettle }: { pro
     }
 
     // A resource ID pasted where a name may go (a registry in another subscription) keeps its case: no name starts with `/`.
-    const transformFor = (current: TextField) => (prompt.lowercase === true && !current.text.startsWith("/") && !input.startsWith("/") ? (text: string) => text.toLowerCase() : undefined);
+    const transformFor = (current: TextField) => (prompt.lowercase === true && (current.proposed === true || !current.text.startsWith("/")) && !input.startsWith("/") ? (text: string) => text.toLowerCase() : undefined);
 
     // Keys typed faster than a render each edit the field as the last one left it.
     if (editText(field, input, key, transformFor(field)) === null) return;
 
     setEntered(false);
-
-    // The first key that adds text replaces what was put there; one that moves the cursor or deletes edits it.
-    const adds = !(key.leftArrow || key.rightArrow || key.home || key.end || key.backspace || key.delete || key.ctrl);
-
-    setUntouched(false);
-
-    if (untouched && adds) {
-      setField(editText({ text: "", cursor: 0 }, input, key, transformFor({ text: "", cursor: 0 })) ?? field);
-
-      return;
-    }
 
     setField((current) => editText(current, input, key, transformFor(current)) ?? current);
   });
@@ -271,7 +294,7 @@ export function NameAsk<T>({ prompt, initial, back, backLabel, onSettle }: { pro
         </Box>
       )}
       {prompt.hint === undefined ? null : <Hints>{plain(prompt.hint)}</Hints>}
-      <Hints>{footer(back !== null, `⏎ ${prompt.enter ?? "create"}${untouched ? " · type to replace" : ""}`).replace("esc back", backLabel)}</Hints>
+      <Hints>{footer(back === null ? null : "back", `⏎ ${prompt.enter ?? "create"}${field.proposed === true ? " · type to replace" : ""}`).replace("esc back", backLabel)}</Hints>
     </Box>
   );
 }
@@ -280,7 +303,12 @@ export function NameAsk<T>({ prompt, initial, back, backLabel, onSettle }: { pro
 function columnsOf<T>(rows: PickRow<T>[]) {
   const width = (pick: (row: PickRow<T>) => string) => Math.max(0, ...rows.map((row) => pick(row).length)) + 2;
 
-  return { label: width((row) => row.label), detail: width((row) => row.detail ?? ""), tag: width((row) => row.tag ?? "") };
+  return { label: width((row) => row.label), detail: width(detailOf), tag: width((row) => row.tag ?? "") };
+}
+
+/** A row's detail as shown, its count last. */
+function detailOf<T>(row: PickRow<T>): string {
+  return [row.detail, row.count].filter((part) => part !== undefined).join(" · ");
 }
 
 /** A row as the picker shows it: its text, which carries Azure's names and tags, without control characters. */
@@ -289,11 +317,17 @@ function plainRow<T>(row: PickRow<T>): PickRow<T> {
 
   if (row.detail !== undefined) shown.detail = plain(row.detail);
 
+  if (row.count !== undefined) shown.count = plain(row.count);
+
   if (row.tag !== undefined) shown.tag = plain(row.tag);
 
   if (row.note !== undefined) shown.note = plain(row.note);
 
   return shown;
+}
+
+function isOther<T>(row: PickRow<T>): boolean {
+  return row.refused === undefined && row.other === true;
 }
 
 /** A searchable list: type to filter, 7 rows at a time, the first row (the remembered one, else the top) highlighted to start. */
@@ -302,22 +336,25 @@ function SearchPick<T>({
   remembered,
   rememberedName,
   back,
+  escape,
   onSettle,
 }: {
   prompt: PickPrompt<T>;
   remembered: string | undefined;
-  rememberedName: string;
+  rememberedName: string | undefined;
   back: (() => void) | null;
+  escape: string;
   onSettle: (settled: Settled<T>, key: string, name?: string) => void;
 }) {
   // Labels and details carry Azure's names and tags: never a control character on the screen.
   const rows = prompt.rows.map(plainRow);
-  const [filter, setFilter] = useState("");
+  const [field, setField] = useState<TextField>(emptyField);
+  const filter = field.text;
   const [at, setAt] = useState(Math.max(0, rows.findIndex((row) => row.key === remembered)));
-  const [naming, setNaming] = useState<{ prompt: NamePrompt<T>; key: string } | null>(null);
+  const [naming, setNaming] = useState<{ prompt: NamePrompt<T>; key: string; initial: string } | null>(null);
   const terminal = useWindowSize();
   const wanted = filter.toLowerCase();
-  const visible = wanted === "" ? rows : rows.filter((row) => `${row.label} ${row.detail ?? ""}`.toLowerCase().includes(wanted));
+  const visible = wanted === "" ? rows : rows.filter((row) => isOther(row) || `${row.label} ${row.detail ?? ""}`.toLowerCase().includes(wanted));
   const highlighted = Math.min(at, Math.max(0, visible.length - 1));
 
   useInput((input, key) => {
@@ -332,19 +369,19 @@ function SearchPick<T>({
 
       const chosen = row.choose();
 
-      if ("name" in chosen) setNaming({ prompt: chosen.name, key: row.key });
+      if ("name" in chosen) setNaming({ prompt: chosen.name, key: row.key, initial: isOther(row) && filter !== "" ? filter : (rememberedName ?? chosen.name.initial ?? "") });
       else onSettle(chosen, row.key);
     } else if (key.escape) {
       if (filter !== "") {
-        setFilter("");
+        setField(replacedText(field, ""));
         setAt(0);
       } else back?.();
-    } else if (key.backspace || key.delete) {
-      setFilter((current) => current.slice(0, -1));
-      setAt(0);
-    } else if (!(key.ctrl || key.meta || key.tab || key.leftArrow || key.rightArrow) && input !== "") {
-      setFilter((current) => current + input);
-      setAt(0);
+    } else {
+      const next = editText(field, input, key);
+
+      if (next !== null && next.text !== filter) setAt(0);
+
+      setField((current) => editText(current, input, key) ?? current);
     }
   });
 
@@ -352,10 +389,10 @@ function SearchPick<T>({
     return (
       <NameAsk
         prompt={naming.prompt}
-        initial={rememberedName}
+        initial={naming.initial}
         back={() => setNaming(null)}
         backLabel="esc back to the list"
-        onSettle={(settled, name) => onSettle(settled, naming.key, name)}
+        onSettle={(settled, name) => onSettle(settled, naming.key, typedOver(naming.prompt, name))}
       />
     );
   }
@@ -379,7 +416,7 @@ function SearchPick<T>({
 
         if (row.refused !== undefined) {
           // Why the row can't be picked stands where a note would, and gives way as a note does.
-          const fitted = fittedRow({ label: row.label, detail: row.detail, note: row.refused }, { ...columns, tag: 0 }, room);
+          const fitted = fittedRow({ label: row.label, detail: detailOf(row), note: row.refused }, { ...columns, tag: 0 }, room);
 
           return (
             <Text key={row.key} wrap="truncate-end">
@@ -389,7 +426,7 @@ function SearchPick<T>({
           );
         }
 
-        const fitted = fittedRow(row, columns, room);
+        const fitted = fittedRow({ ...row, detail: detailOf(row) }, columns, room);
 
         return (
           <Text key={row.key} wrap="truncate-end">
@@ -411,9 +448,8 @@ function SearchPick<T>({
       <Text>
         {"      "}
         <Dim>filter </Dim>
-        {filter}
-        <Styled hue="cyan">▏</Styled>
-        <Dim>{`   ${footer(back !== null, "↑↓ move · ⏎ select")}`}</Dim>
+        <Typed field={field} />
+        <Dim>{`   ${footer(back === null ? null : escape, "↑↓ move · ⏎ select")}`}</Dim>
       </Text>
     </Box>
   );
@@ -423,7 +459,7 @@ function SearchPick<T>({
 const goBack = "\u0000back";
 
 /** A `choose` question in the flow: ⏎ settles the highlighted answer, esc goes back; ctrl+c is the flow's. */
-function FlowChoose<T>({ prompt, remembered, back, onSettle }: { prompt: ChoosePrompt<T>; remembered: string | undefined; back: (() => void) | null; onSettle: (settled: Settled<T>, key: string) => void }) {
+function FlowChoose<T>({ prompt, remembered, back, escape, onSettle }: { prompt: ChoosePrompt<T>; remembered: string | undefined; back: (() => void) | null; escape: string; onSettle: (settled: Settled<T>, key: string) => void }) {
   const at = (key: string | undefined) => prompt.options.findIndex((option) => option.key === key);
   const start = Math.max(0, at(remembered) === -1 ? at(prompt.start) : at(remembered));
 
@@ -432,9 +468,10 @@ function FlowChoose<T>({ prompt, remembered, back, onSettle }: { prompt: ChooseP
       question={{
         title: prompt.title,
         ...(prompt.subtitle !== undefined && { subtitle: prompt.subtitle }),
+        ...(prompt.explanation !== undefined && { explanation: prompt.explanation }),
         options: prompt.options.map((option) => ({ value: option.key, label: option.label, ...(option.cost !== undefined && { cost: option.cost }), ...(option.detail !== undefined && { detail: option.detail }), ...(option.more !== undefined && { more: option.more }), ...(option.refused !== undefined && { refused: option.refused }) })),
         start,
-        escape: back === null ? undefined : { value: goBack, label: "back" },
+        escape: back === null ? undefined : { value: goBack, label: escape },
         answered: () => null,
       }}
       finish={{
@@ -460,7 +497,7 @@ type Answered<T> = { id: string; settled: Settled<T>; asked: boolean };
 export type Trail<T> = {
   answered: Answered<T>[];
   /** What each question was answered with last, so going back starts there. */
-  memory: Map<string, { key?: string | undefined; name?: string | undefined }>;
+  memory: Map<string, { key?: string | undefined; name?: string | undefined; ticked?: string[] | undefined }>;
   /** What each question was last asked with and how it was put: going back to it puts it the same way, without reading Azure again. */
   lastAsked: Map<string, { answers: T; prompt: Prompt<T> }>;
   /** From which answer on the flow's last frame drew their lines: those before it were on the screen already. */
@@ -491,7 +528,10 @@ type FlowFinish<T> = Finish<T> & { fail: (error: Error) => void };
 /** Esc at a flow's first question, for a flow that goes back to what came before it: `askQuestions` rejects with it. */
 export class WentBack extends Error {}
 
-function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; questions: Question<T>[]; trail: Trail<T>; leave: (() => void) | null; finish: FlowFinish<T> }) {
+/** What esc does at a flow's first question, and what the keys line calls it. */
+type Leave = { act: () => void; label: string };
+
+function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; questions: Questions<T>; trail: Trail<T>; leave: Leave | null; finish: FlowFinish<T> }) {
   // Asked again: from the last question asked, the answers before it kept. Their lines are on the screen already, above what came after, unless they were taken off it to be drawn again.
   const resumed = trail.answered.slice(0, Math.max(0, trail.answered.findLastIndex((entry) => entry.asked)));
   const [answered, setAnswered] = useState<Answered<T>[]>(resumed);
@@ -501,7 +541,7 @@ function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; que
   const { memory, lastAsked } = trail;
   const answers = answered.at(-1)?.settled.answers ?? initial;
   const at = answered.length;
-  const question = questions[at];
+  const question = (Array.isArray(questions) ? questions : questions(answers))[at];
   // Left with ctrl+c: the open question goes, the answers given stay in the scrollback.
   const [left, setLeft] = useState(false);
 
@@ -542,7 +582,11 @@ function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; que
 
       lastAsked.set(question.id, { answers, prompt: next });
       show(next);
-    }, finish.fail);
+    }, (error: Error) => {
+      // What was being read goes with the question: the error is said after the answers.
+      setLeft(true);
+      finish.fail(error);
+    });
 
     return () => {
       live = false;
@@ -557,17 +601,19 @@ function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; que
         ? null
         : () => {
             setLeft(true);
-            leave();
+            leave.act();
           }
       : () => {
           setAnswered((current) => current.slice(0, asked));
           setShownFrom((current) => Math.min(current, asked));
         };
 
-  const settle = (settled: Settled<T>, key?: string, name?: string) => {
+  const escape = asked < 0 ? (leave?.label ?? "back") : "back";
+
+  const settle = (settled: Settled<T>, key?: string, name?: string, ticked?: string[]) => {
     if (question === undefined) return;
 
-    memory.set(question.id, { key, name });
+    memory.set(question.id, { key, name, ticked });
     setAnswered((current) => [...current, { id: question.id, settled, asked: true }]);
   };
 
@@ -582,14 +628,28 @@ function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; que
       {question === undefined || left ? null : current === null ? (
         <Waiting>{"readingFor" in question ? question.readingFor(answers) : question.reading}</Waiting>
       ) : "pick" in current ? (
-        <SearchPick key={`${question.id}-${at}`} prompt={current.pick} remembered={remembered?.key} rememberedName={remembered?.name ?? ""} back={back} onSettle={settle} />
+        <SearchPick key={`${question.id}-${at}`} prompt={current.pick} remembered={remembered?.key} rememberedName={remembered?.name} back={back} escape={escape} onSettle={settle} />
       ) : "name" in current ? (
-        <NameAsk key={`${question.id}-${at}`} prompt={current.name} initial={remembered?.name ?? current.name.initial ?? ""} back={back} backLabel="esc back" onSettle={(settled, name) => settle(settled, undefined, name)} />
+        <NameAsk key={`${question.id}-${at}`} prompt={current.name} initial={remembered?.name ?? current.name.initial ?? ""} back={back} backLabel={`esc ${escape}`} onSettle={(settled, name) => settle(settled, undefined, typedOver(current.name, name))} />
       ) : "choose" in current ? (
-        <FlowChoose key={`${question.id}-${at}`} prompt={current.choose} remembered={remembered?.key} back={back} onSettle={(settled, key) => settle(settled, key)} />
+        <FlowChoose key={`${question.id}-${at}`} prompt={current.choose} remembered={remembered?.key} back={back} escape={escape} onSettle={(settled, key) => settle(settled, key)} />
+      ) : "yesNo" in current ? (
+        <Confirm
+          key={`${question.id}-${at}`}
+          question={current.yesNo.question}
+          byDefault={current.yesNo.byDefault}
+          start={remembered?.key === "y" || remembered?.key === "n" ? remembered.key : ""}
+          back={back === null ? undefined : { act: back, hint: `esc ${escape}` }}
+          finish={{ done: (yes) => settle(current.yesNo.answer(yes), yes ? "y" : "n"), cancel: () => undefined }}
+        />
       ) : "tick" in current ? (
-        // Nothing ticked each time it is asked: what was ticked before going back isn't kept.
-        <Checklist key={`${question.id}-${at}`} question={{ ...current.tick, escape: back === null ? null : "back" }} onDone={(ticked) => settle(current.tick.answer(ticked))} onEscape={() => back?.()} />
+        // What was ticked before going back is kept only where the question says so.
+        <Checklist
+          key={`${question.id}-${at}`}
+          question={{ ...current.tick, ticked: (current.tick.keeps === true ? remembered?.ticked : undefined) ?? current.tick.ticked, escape: back === null ? null : escape }}
+          onDone={(ticked) => settle(current.tick.answer(ticked), undefined, undefined, ticked)}
+          onEscape={() => back?.()}
+        />
       ) : "screen" in current ? (
         <Box key={`${question.id}-${at}`} flexDirection="column">
           {current.screen({ back, settle: (settled) => settle(settled) })}
@@ -604,9 +664,11 @@ function Flow<T>({ initial, questions, trail, leave, finish }: { initial: T; que
  * from the last question asked when `trail` holds an earlier asking's
  * answers; returns the answers, and keeps them in `trail`. ctrl+c rejects
  * with `cancelled`; a question that can't read its choices rejects with
- * its error.
+ * its error. `leave`: what esc at the first question rejects with, a
+ * `WentBack` to go back to what came before the flow, a `Cancelled` to
+ * leave as ctrl+c does; without it esc does nothing there.
  */
-export async function askQuestions<T>(io: Io, initial: T, questions: Question<T>[], cancelled: Cancelled, trail: Trail<T> = newTrail(), leave?: WentBack): Promise<T> {
+export async function askQuestions<T>(io: Io, initial: T, questions: Questions<T>, cancelled: Cancelled, trail: Trail<T> = newTrail(), leave?: WentBack | Cancelled): Promise<T> {
   let failure: Error | null = null;
 
   return ask<T>(io, (finish) => (
@@ -617,9 +679,15 @@ export async function askQuestions<T>(io: Io, initial: T, questions: Question<T>
       leave={
         leave === undefined
           ? null
-          : () => {
-              failure = leave;
-              (finish.back ?? finish.cancel)();
+          : {
+              label: leave instanceof WentBack ? "back" : "leave",
+              act: () => {
+                failure = leave;
+
+                // Going back takes the flow off the screen; leaving keeps its answers there, as ctrl+c does.
+                if (leave instanceof WentBack) (finish.back ?? finish.cancel)();
+                else finish.cancel();
+              },
             }
       }
       finish={{
@@ -633,10 +701,12 @@ export async function askQuestions<T>(io: Io, initial: T, questions: Question<T>
   )).catch((error: Error) => Promise.reject(failure ?? (error instanceof Cancelled ? cancelled : error)));
 }
 
-function Confirm({ question, noGoesBack, finish, byDefault = true }: { question: string; noGoesBack: boolean; finish: Finish<boolean>; byDefault?: boolean }) {
-  const [answer, setAnswer] = useState<boolean | null>(null);
+/** `back`: what esc does, none without it; `hint`, after the field, says so. `noGoesBack`: no goes back too, and its line says so. */
+function Confirm({ question, noGoesBack = false, finish, byDefault = true, start = "", back }: { question: string; noGoesBack?: boolean; finish: Finish<boolean>; byDefault?: boolean; start?: "y" | "n" | ""; back?: { act: () => void; hint?: string } | undefined }) {
+  const [answer, setAnswer] = useState<boolean | "esc" | null>(null);
   // y or n shows in the field; only Enter answers, with the default (yes, unless the question says no) for an empty field.
-  const [typed, setTyped] = useState<"y" | "n" | "">("");
+  const [field, setField] = useState<TextField>({ text: start, cursor: start.length });
+  const typed = field.text;
 
   useCancel(finish.cancel);
 
@@ -648,12 +718,21 @@ function Confirm({ question, noGoesBack, finish, byDefault = true }: { question:
 
       setAnswer(yes);
       finish.done(yes);
+    } else if (key.escape) {
+      if (back === undefined) return;
+
+      setAnswer("esc");
+      back.act();
     } else if (key.backspace || key.delete) {
-      setTyped("");
+      setField((current) => replacedText(current, ""));
+    } else if (key.ctrl && input === "z") {
+      setField((current) => editText(current, input, key) ?? current);
     } else if (input.toLowerCase() === "y" || input.toLowerCase() === "n") {
-      setTyped(input.toLowerCase() === "y" ? "y" : "n");
+      setField((current) => replacedText(current, input.toLowerCase()));
     }
   });
+
+  if (answer === "esc") return wentBackLine(question, "esc");
 
   if (answer === false && noGoesBack) return wentBackLine(question);
 
@@ -665,6 +744,7 @@ function Confirm({ question, noGoesBack, finish, byDefault = true }: { question:
       <Dim>{byDefault ? "(Y/n) " : "(y/N) "}</Dim>
       {typed}
       <Styled hue="cyan">▏</Styled>
+      {back?.hint === undefined ? "" : <Dim>{`   ${back.hint}`}</Dim>}
     </Line>
   );
 }
@@ -695,24 +775,33 @@ export async function askNoByDefault(io: Io, question: string, cancelled: Cancel
   return ask<boolean>(io, (finish) => <Confirm question={question} noGoesBack={false} finish={finish} byDefault={false} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? cancelled : error));
 }
 
-/** What `confirmOrBack` leaves on the screen once answered no. */
-export function wentBackLine(question: string) {
+/** `confirmNoByDefault`, whose esc goes back to the question before it: false for esc. */
+export async function confirmNoByDefaultOrBack(io: Io, question: string, cancelled: Cancelled): Promise<boolean> {
+  const answer = await ask<boolean | "esc">(io, (finish) => <Confirm question={question} finish={finish} byDefault={false} back={{ act: () => finish.done("esc"), hint: "esc back" }} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? cancelled : error));
+
+  if (answer === false) throw cancelled;
+
+  return answer === true;
+}
+
+/** What a question under a Plan leaves on the screen once it went back, by no or by esc. */
+export function wentBackLine(question: string, by: "no" | "esc" = "no") {
   return (
     <Line mark="back">
       {`${question} `}
-      <Styled hue="cyan">no</Styled>
+      <Styled hue="cyan">{by}</Styled>
       <Dim> · back to the last question</Dim>
     </Line>
   );
 }
 
-/** A yes-or-no question, yes on ⏎, whose no goes back to the question before it: false for no. ctrl+c rejects with `cancelled`. */
+/** A yes-or-no question, yes on ⏎, whose no goes back to the question before it, as esc does: false for either. ctrl+c rejects with `cancelled`. */
 export async function confirmOrBack(io: Io, question: string, cancelled: Cancelled): Promise<boolean> {
   return askYesNo(io, question, true, cancelled);
 }
 
 async function askYesNo(io: Io, question: string, noGoesBack: boolean, cancelled: Cancelled): Promise<boolean> {
-  return ask<boolean>(io, (finish) => <Confirm question={question} noGoesBack={noGoesBack} finish={finish} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? cancelled : error));
+  return ask<boolean>(io, (finish) => <Confirm question={question} noGoesBack={noGoesBack} finish={finish} back={noGoesBack ? { act: () => finish.done(false) } : undefined} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? cancelled : error));
 }
 
 /**
@@ -722,4 +811,26 @@ async function askYesNo(io: Io, question: string, noGoesBack: boolean, cancelled
  */
 export async function choose<T>(io: Io, question: Choosing<T>, cancelled: Cancelled): Promise<T> {
   return ask<T>(io, (finish) => <Choose question={question} finish={finish} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? cancelled : error));
+}
+
+/** `choose`, whose esc rejects with `leave` to go back to the question before it; `choose` itself where `leave` is undefined. */
+export async function chooseOrBack<T>(io: Io, question: Choosing<T>, cancelled: Cancelled, leave: WentBack | undefined): Promise<T> {
+  return askOrBack<T>(io, (finish, back) => <Choose question={question} finish={finish} back={back} />, cancelled, leave);
+}
+
+/** A screen of its own whose esc, `back`, rejects with `leave` and takes it off the terminal; undefined where `leave` is. ctrl+c rejects with `cancelled`. */
+export async function askOrBack<T>(io: Io, screen: (finish: Finish<T>, back: (() => void) | undefined) => ReactNode, cancelled: Cancelled, leave: WentBack | undefined): Promise<T> {
+  let went = false;
+
+  return ask<T>(io, (finish) =>
+    screen(
+      finish,
+      leave === undefined
+        ? undefined
+        : () => {
+            went = true;
+            (finish.back ?? finish.cancel)();
+          },
+    ),
+  ).catch((error: Error) => Promise.reject(went ? leave : error instanceof Cancelled ? cancelled : error));
 }

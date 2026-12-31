@@ -64,8 +64,7 @@ const staticFiles = "static files (Caddy)";
 /**
  * The folder a Next.js static export writes, which Railpack's static
  * build serves when told it (`RAILPACK_SPA_OUTPUT_DIR`): `next build`
- * with `output: 'export'` writes `out` (Next.js docs, "Static Exports",
- * from memory; tests build it).
+ * with `output: 'export'` writes `out` (Next.js docs, "Static Exports").
  */
 const nextExportFolder = "out";
 

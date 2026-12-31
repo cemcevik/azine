@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 
-import { ArmClient, AzineError, accessValues, rebuilt, appObject, apply, applyDestroy, applyFunctionApp, appPlan, appSteps, destroyPlanSchema, isCiRow, functionSteps, functionsEntryFiles, infrastructureChoicesSchema, isAppResource, jobPlanSchema, mergeRedirectNotices, needsConfirmation, needsLogin, planInfrastructure, portalLink, planSchema, unchangedApps, isJob } from "@azine/engine";
+import { ArmClient, AzineError, accessValues, rebuilt, appObject, apply, applyDestroy, applyFunctionApp, appPlan, appSteps, destroyPlanSchema, isCiRow, isInternal, functionSteps, functionsEntryFiles, infrastructureChoicesSchema, isAppResource, jobPlanSchema, mergeRedirectNotices, needsConfirmation, needsLogin, planInfrastructure, portalLink, planSchema, unchangedApps, isJob, namingSchema, withoutApp } from "@azine/engine";
 import { z } from "zod";
 
 import { imageStep } from "./build/build.ts";
@@ -18,6 +18,7 @@ import { cloudProfile } from "./cloud.ts";
 import { commands } from "./commands.ts";
 import { loginGoneHint } from "./commands/shared.ts";
 import { DeployLog } from "./deploy-log.ts";
+import { withTagFlags } from "./deploy-tags.tsx";
 import { telemetryOutcome } from "./telemetry.tsx";
 import { factEvent } from "./telemetry-facts.ts";
 import { driftCiNotice, driftOf, driftSent, driftTakenNotice } from "./deploy-drift.ts";
@@ -27,8 +28,9 @@ import { envelopeFor, toAzineError } from "./envelope.ts";
 import { resolveLogin } from "./login/logins.ts";
 import { servicePrincipalSource } from "./login/service-principal.ts";
 import { loginWriter } from "./login/token.ts";
-import { linkFile, readLink, writeLink } from "./link.ts";
+import { projectFiles, readLink, writeLink } from "./link.ts";
 import { hintOf } from "./next-step.ts";
+import { withRecordedAzine } from "./recorded-azine.tsx";
 import { modeHostOf } from "./build/pack.ts";
 import { zipFolder } from "./build/zip.ts";
 
@@ -36,10 +38,12 @@ import type { BuiltImage, ImageBuild } from "./build/build.ts";
 import type { BuildHost } from "./build/detect.ts";
 import type { Invocation, Io } from "./cli.ts";
 import type { CommandDefinition } from "./command-definition.ts";
-import type { AppResult, DeployDrift, DeployNotice, DeployResult, DestroyResult, DriverState } from "./deploy-state.ts";
+import type { AppDone, AppResult, DeployDrift, DeployNotice, DeployResult, DestroyResult, DriverState } from "./deploy-state.ts";
+import type { LinkHost } from "./link.ts";
+import type { LinkNotice } from "./link-notices.ts";
 import type { Login } from "./login/logins.ts";
 import type { HandedServicePrincipal } from "./login/service-principal.ts";
-import type { AddedFile, Applied, AppliedFunctionApp, ArmDeps, DeployProgress, EnvWriter, Formats, FunctionPackage, FunctionsEntry, HolderWrites, ImagesWipe, ImageStep, ImageTarget, Plan, Portal, ProgressStore, PushedImage, RegistrationItem, TargetName, TokenCredential, Unstage } from "@azine/engine";
+import type { AddedFile, Applied, AppliedFunctionApp, ArmDeps, DeployProgress, EnvWriter, FunctionPackage, FunctionsEntry, HolderWrites, ImagesWipe, ImageStep, ImageTarget, Plan, Portal, ProgressStore, PushedImage, RegistrationItem, TargetName, TokenCredential, Unstage } from "@azine/engine";
 
 // A deploy's background driver: the same binary, started detached through
 // a hidden command,
@@ -89,6 +93,8 @@ const handedApp = z.object({
   imageTag: z.string().exactOptional(),
   /** The port its build serves on, as the Plan was read with it (its forced target port and probes follow it), to plan it again after a sleep; absent for a job. */
   port: z.number().exactOptional(),
+  /** An ASP.NET Core App whose sign-in keys Azure keeps, to plan it again after a sleep. */
+  keepsKeys: z.literal(true).exactOptional(),
   /** A job's schedule or trigger and its command, to plan it again after a sleep; absent for an App that serves. */
   job: jobPlanSchema.exactOptional(),
   /**
@@ -143,6 +149,8 @@ const handoverSchema = z.object({
   cloud: z.string().nullable(),
   /** No azine.json before this deploy: Azure refusing the region then means deleting the one it wrote. */
   firstDeploy: z.boolean(),
+  /** How the Project's resources are named, as azine.json says now. */
+  naming: namingSchema,
   /** The Plan the person or `--yes` accepted. */
   plan: planSchema,
   /** The choices, to plan again from Azure after a sleep. */
@@ -154,6 +162,8 @@ const handoverSchema = z.object({
   root: z.string(),
   /** Each App the deploy deploys, in order: one after another, the first making what they share. */
   apps: z.array(handedApp).min(1),
+  /** What the run before this one made, by resource ID, when this one goes on after a tag Azure refused: those steps are done. */
+  made: z.array(z.string()).exactOptional(),
   /** The Apps azine.json keeps after a Target change made a new App beside each: listed in `apps[]` as `moved` until `destroy --app` drops them. */
   moved: z.array(z.object({ name: z.string(), path: z.string(), route: routeResult, movedTo: z.string() })).exactOptional(),
 });
@@ -251,12 +261,13 @@ async function signInAgain(invocation: Invocation, handed: HandedLogin): Promise
   return login;
 }
 
-/** Progress kept for the driver's own run: Azure, not a file, tells a later deploy what exists. */
-function memoryProgress(): ProgressStore {
+/** Progress kept for the driver's own run, starting from what the run it goes on after `made`: Azure, not a file, tells a later deploy what exists. */
+function memoryProgress(made: readonly string[] = []): ProgressStore {
   const saved = new Map<string, DeployProgress>();
+  const start: DeployProgress | null = made.length === 0 ? null : { steps: made.map((id) => ({ id, state: "done" })) };
 
   return {
-    load: (deployId) => Promise.resolve(saved.get(deployId) ?? null),
+    load: (deployId) => Promise.resolve(saved.get(deployId) ?? start),
     save: (deployId, progress) => {
       saved.set(deployId, progress);
 
@@ -418,8 +429,10 @@ async function driveDeploy(session: Session, handover: Handover): Promise<void> 
   const { io, invocation, log, logFile } = session;
   let login: WakefulLogin | null = null;
   const builds = new Set<Promise<unknown>>();
+  // Every App's own failure, in a deploy of several.
+  const failures: AzineError[] = [];
   // The steps that finished, for a failure's drift[]: what Azure accepted before it.
-  const finished = new Set<string>();
+  const finished = new Set<string>(handover.made);
 
   const stopFinished = log.subscribe((entry) => {
     const step = doneStep.safeParse(entry);
@@ -432,7 +445,7 @@ async function driveDeploy(session: Session, handover: Handover): Promise<void> 
 
     // Built where the deploy chose: a local build needs the Docker it found still there.
     const at: ImageBuild["at"] = handover.outcome.choices.build.location === "local" ? { location: "local", docker: dockerToBuildOn(await io.findDocker()) } : { location: "remote" };
-    const progress = memoryProgress();
+    const progress = memoryProgress(handover.made);
     const several = handover.apps.length > 1;
     const outcomes: AppOutcome[] = [];
     // Whether what the Apps share is made: from the start when the Plan changes none of it, else what each App's apply made once it got past it to its own resource.
@@ -470,14 +483,22 @@ async function driveDeploy(session: Session, handover: Handover): Promise<void> 
       });
 
       try {
-        outcomes.push({ kind: "deployed", deployed: await deployApp(session, handover, { app, plan, at, login, progress, builds, several, images }) });
+        const deployed = await deployApp(session, handover, { app, plan, at, login, progress, builds, several, images });
+
+        outcomes.push({ kind: "deployed", deployed });
         made();
+
+        if (several) log.record("info", "deploy.app-done", appDoneOf(deployed));
       } catch (error) {
-        // One App deployed alone, or a cancel, ends the deploy as it always did.
+        // One App deployed alone, or a cancel, ends the deploy.
         if (!several || session.stop.signal.aborted) throw error;
 
         log.logger.log("warn", "deploy.app-failed", { app: app.name, message: error instanceof Error ? error.message : String(error) });
-        outcomes.push({ kind: "failed", app, error: toAzineError(error, io.env) });
+
+        const failure = toAzineError(error, io.env);
+
+        failures.push(failure);
+        outcomes.push({ kind: "failed", app, error: failure });
       } finally {
         passedShared();
       }
@@ -508,7 +529,10 @@ async function driveDeploy(session: Session, handover: Handover): Promise<void> 
   } catch (error) {
     if (session.stop.signal.aborted) throw error;
 
-    throw withDriftSent(toAzineError(error, io.env), driftSent(handover.plan, finished), ciRunOf(io.env) !== null);
+    const failed = toAzineError(error, io.env);
+    const said = withDriftSent(withTagFlags(failed, handover.plan, handover.choices.tags), driftSent(handover.plan, finished), ciRunOf(io.env) !== null);
+
+    throw await withRecordedAzine(said, failures.length > 0 ? failures : [failed], handover.root, io.env);
   } finally {
     stopFinished();
     // A deploy that failed elsewhere while its image built: the build tidies up (a run in Azure is cancelled) before the driver goes.
@@ -617,6 +641,15 @@ function appResultOf(entry: DrivenApp, unchanged: readonly string[]): AppResult 
   return { name: entry.app.name, path: entry.app.path, route: entry.app.route, outcome: unchanged.includes(entry.app.name) ? "unchanged" : "deployed", deployed: true, url: entry.applied.containerApp.url, internalUrl, ...loginResultOf(entry.app, entry.registrations) };
 }
 
+/** One App deployed, as the deploy's log keeps it for the text of a deploy of several. */
+function appDoneOf(entry: DrivenApp): AppDone {
+  if (entry.kind === "function-app") return { app: entry.app.name, revision: entry.applied.functionApp.deployment, httpStatus: entry.applied.functionApp.httpStatus, image: null };
+
+  const { reference, built, digest } = entry.image;
+
+  return { app: entry.app.name, revision: entry.applied.containerApp.revision, httpStatus: entry.applied.containerApp.httpStatus, image: { reference, built, digest } };
+}
+
 /** An App's login as `--json` gives it: its access, and the registration it signs in with when it has a login. */
 function loginResultOf(app: Handover["apps"][number], registrations: RegistrationItem[]): Pick<AppResult, "access" | "appRegistration"> {
   // A job serves no one, so no one visits it: no access.
@@ -671,7 +704,7 @@ async function deployApp(session: Session, handover: Handover, run: AppRun): Pro
           app: plan.app,
           recipe,
           how: app.build.how,
-          link: linkFile(handover.root),
+          leftOut: projectFiles(handover.root),
           at,
           cloud: invocation.cloud,
           deps: { credential, fetch: deps.fetch, clock: stoppedBy(stop.signal, io).clock, logger: deps.logger },
@@ -695,7 +728,7 @@ async function deployApp(session: Session, handover: Handover, run: AppRun): Pro
         log.logger.log("info", "image.unstaged", { registry: staging.name, image: `${pushed.repository}@${pushed.digest}` });
       };
 
-      return apply(plan, { ...deps, ...stoppedBy(stop.signal, io), progress }, { cloud: invocation.cloud, deployId, image, unstage, port, path: app.path, signal: stop.signal, ...(firstEnv !== null && { env: firstEnv }), ...(holder !== null && { holder }), ...(app.settings !== undefined && { settings: app.settings }), ...(run.several && { steps: appSteps(app.name) }) }).catch((error: Error) => {
+      return apply(plan, { ...deps, ...stoppedBy(stop.signal, io), progress }, { cloud: invocation.cloud, deployId, image, unstage, port, path: app.path, signal: stop.signal, goesOn: handover.made !== undefined, ...(firstEnv !== null && { env: firstEnv }), ...(holder !== null && { holder }), ...(addressesBy !== null && { addressesBy }), ...(app.settings !== undefined && { settings: app.settings }), ...(run.several && { steps: appSteps(app.name) }) }).catch((error: Error) => {
         if (error instanceof AzineError && error.code === "REGION_NOT_ALLOWED") throw regionRefused(error, handover.firstDeploy, plan.region.value);
 
         throw error;
@@ -703,6 +736,9 @@ async function deployApp(session: Session, handover: Handover, run: AppRun): Pro
     };
 
     let plan: Plan = run.plan;
+    // The App's keys that stand for another App's address, as the Plan settled them.
+    const addresses = run.plan.items.find((item) => item.addresses !== undefined)?.addresses;
+    const addressesBy = addresses === undefined ? null : (firstEnv?.by ?? holder?.by ?? (await loginWriter(invocation.cloud, credential)));
     let applied: Applied | null = null;
 
     for (let attempt = 1; applied === null; attempt += 1) {
@@ -717,7 +753,7 @@ async function deployApp(session: Session, handover: Handover, run: AppRun): Pro
         log.logger.log("info", "driver.replan", { attempt, after: error.message });
         const arm = new ArmClient(deps, invocation.cloud);
 
-        plan = await planInfrastructure(arm, { projectId: plan.projectId, stage: plan.stage, app: plan.app }, replanChoices(handover.choices, app), at.location === "remote" ? remoteBuildPlan({ arm, cloud: invocation.cloud, credential, fetch: deps.fetch }) : {});
+        plan = await planInfrastructure(arm, { projectId: plan.projectId, stage: plan.stage, app: plan.app, naming: handover.naming }, { ...replanChoices(handover.choices, app), ...(addresses !== undefined && { addresses }) }, at.location === "remote" ? remoteBuildPlan({ arm, cloud: invocation.cloud, credential, fetch: deps.fetch }) : {});
         refuseUnconfirmed(accepted, plan);
       }
     }
@@ -739,10 +775,10 @@ async function deployApp(session: Session, handover: Handover, run: AppRun): Pro
 /**
  * What an App's part of the Plan is planned again from after a sleep: the
  * deploy's choices with the App's own, as the Plan was first read with them
- * (its Target, Container App, image key, job, sizing and port), whether the
+ * (its Target, Container App, image key, job, sizing, port, whether Azure keeps its sign-in keys and whether only the other Apps reach it), whether the
  * deploy has one App or several.
  */
-export function replanChoices(choices: Handover["choices"], app: Pick<Handover["apps"][number], "containerApp" | "imageTag" | "port" | "job" | "settings"> & { route: { target: TargetName } }): Handover["choices"] {
+export function replanChoices(choices: Handover["choices"], app: Pick<Handover["apps"][number], "containerApp" | "imageTag" | "port" | "keepsKeys" | "job" | "settings" | "access"> & { route: { target: TargetName } }): Handover["choices"] {
   return {
     ...choices,
     target: app.route.target,
@@ -751,6 +787,8 @@ export function replanChoices(choices: Handover["choices"], app: Pick<Handover["
     ...(app.job !== undefined && { job: app.job }),
     ...(app.settings !== undefined && { settings: app.settings }),
     ...(app.port !== undefined && { port: app.port }),
+    ...(app.keepsKeys !== undefined && { keepsKeys: app.keepsKeys }),
+    ...(isInternal(app.access) && { internal: true as const }),
   };
 }
 
@@ -773,10 +811,9 @@ function servedPort(app: Handover["apps"][number], images: Images): number {
 
 /**
  * An App's image step, keeping the image the App ends the deploy with, and
- * the port it serves on, for the Apps that run it ("they take the image
- * their App ends the deploy with"): what it pushed or found pushed, or, for
- * an App that builds nothing, the image it runs, so a `--from` job on an App
- * sharing another's build finds it.
+ * the port it serves on, for the Apps that run it: what it pushed or found
+ * pushed, or, for an App that builds nothing, the image it runs, so a `--from`
+ * job on an App sharing another's build finds it.
  */
 function recordedImage(app: string, images: Images, built: ImageHolder, port: number, step: ImageStep): ImageStep {
   return async (target, stop) => {
@@ -887,7 +924,7 @@ async function deployFunctionApp(session: Session, handover: Handover, run: AppR
           // Railpack's plan made in the run, from the workspace's root, with the folder command and the Function App's Node; no env value reaches the build.
           recipe: { method: "railpack", planFile: null, port: recipe.port, commands: { buildCommand: prebuilt.buildCommand }, settings: { RAILPACK_NODE_VERSION: recipe.node }, serverConfig: functionsRailpackConfig(prebuilt.buildCommand) },
           how,
-          link: linkFile(handover.root),
+          leftOut: projectFiles(handover.root),
           at: { location: "remote" },
           cloud: invocation.cloud,
           deps: { credential: login.credential, fetch: deps.fetch, clock: stoppedBy(stop.signal, io).clock, logger: log.logger },
@@ -923,6 +960,7 @@ async function deployFunctionApp(session: Session, handover: Handover, run: AppR
 
       try {
         const applied = await applyFunctionApp(run.plan, { ...deps, ...stoppedBy(stop.signal, io), progress }, {
+          naming: handover.naming,
           cloud: invocation.cloud,
           deployId: handover.deployId,
           pack,
@@ -991,15 +1029,19 @@ async function driveDestroy(session: Session, handover: DestroyHandover): Promis
  * Takes the App `destroy --app` removed out of the Project's azine.json,
  * read again now: the last App's leaves `apps: []`, keeping the Project and
  * its stage for its next App. A Link that is gone,
- * names another Project or lists no such App is left as it is.
+ * names another Project or lists no such App is left as it is. Returns what
+ * the write has to say.
  */
-async function unlinkApp(root: string, projectId: string, app: string, log: DeployLog, formats: Formats): Promise<void> {
-  const link = await readLink(root, { formats });
+async function unlinkApp(root: string, projectId: string, app: string, log: DeployLog, host: LinkHost): Promise<LinkNotice[]> {
+  const link = await readLink(root, host);
 
-  if (link?.projectId !== projectId || !link.apps.some((entry) => entry.name === app)) return;
+  if (link?.projectId !== projectId || !link.apps.some((entry) => entry.name === app)) return [];
 
-  await writeLink(root, { ...link, apps: link.apps.filter((entry) => entry.name !== app) }, formats);
+  const { notices } = await writeLink(root, withoutApp(link, app), host);
+
   log.logger.log("info", "link.app-removed", { app });
+
+  return notices;
 }
 
 async function destroyAwake(session: Session, handover: DestroyHandover, login: WakefulLogin): Promise<void> {
@@ -1045,7 +1087,7 @@ async function destroyAwake(session: Session, handover: DestroyHandover, login: 
     log: logFile,
   };
 
-  // A Preview's removal names its Stage; production's destroy prints as it did.
+  // A Preview's removal names its Stage; production's destroy names none.
   if (plan.stage.kind === "preview") result.stage = plan.stage;
 
   if (handover.continues !== undefined) result.continues = handover.continues;
@@ -1062,7 +1104,9 @@ async function destroyAwake(session: Session, handover: DestroyHandover, login: 
   // CI's setup removed, or found gone: the workflow file is the person's to delete.
   if ([...plan.items, ...plan.gone].some(isCiRow)) result.notices = [...(result.notices ?? []), ciWorkflowLeft()];
 
-  if (plan.only !== undefined && handover.root !== undefined) await unlinkApp(handover.root, plan.projectId, plan.only, log, io.formats);
+  const said = plan.only === undefined || handover.root === undefined ? [] : await unlinkApp(handover.root, plan.projectId, plan.only, log, io);
+
+  if (said.length > 0) result.notices = [...(result.notices ?? []), ...said];
 
   log.record("info", "deploy.succeeded", { result });
 }

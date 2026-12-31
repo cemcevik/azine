@@ -2,8 +2,7 @@ import { AzineError } from "@azine/engine";
 
 import { runTool } from "./login/tool.ts";
 import { readState, updateState } from "./machine-state.ts";
-import { askNoByDefault } from "./tui/questions.tsx";
-import { Cancelled } from "./tui/look.tsx";
+
 
 import type { Invocation } from "./cli.ts";
 
@@ -27,18 +26,35 @@ export function isGitHubSource(value: string): value is GitHubSource {
 }
 
 /**
- * The GitHub login to read the repository with, or null to read it with
- * none (a public repository needs none). `named` (`--github-login`) uses
+ * The GitHub login to read the repository with, or null where this machine
+ * has none. `named` (`--github-login`) uses
  * that source alone, with no question and nothing saved; GITHUB_LOGIN_REQUIRED
  * when it has no login. Otherwise each source is tried in order: one this
- * machine has an OK for is used at once; at a terminal each other one is
- * asked about, a yes remembered and a no going on to the next; off a
- * terminal the first one found is GITHUB_CONSENT_REQUIRED, before anything
- * reads GitHub, even when the repository would need no login.
+ * machine has an OK for is used at once; the first other one found is
+ * GITHUB_CONSENT_REQUIRED, before anything reads GitHub. At a terminal the
+ * questions ask about it instead (`ci-questions.tsx`).
  */
 export async function githubLogin(invocation: Invocation, named: GitHubSource | undefined): Promise<GitHubLogin | null> {
-  const { io } = invocation;
+  const settled = await settledGithubLogin(invocation, named);
 
+  if (settled !== null) return settled;
+
+  for (const source of githubSources) {
+    const login = await githubLoginFrom(invocation, source);
+
+    if (login === null) continue;
+
+    throw new AzineError("GITHUB_CONSENT_REQUIRED", `azine would use the GitHub login from ${login.shown}, and this machine has no OK for it`, {
+      hint: `ask your user whether azine may use it to read the repository's IDs; once they say yes, run the same command with --github-login ${login.source}`,
+      details: { source: login.source },
+    });
+  }
+
+  return null;
+}
+
+/** The GitHub login nothing needs asking about: the one `named` names, else one this machine has an OK for; null for none. */
+export async function settledGithubLogin(invocation: Invocation, named: GitHubSource | undefined): Promise<GitHubLogin | null> {
   if (named !== undefined) {
     const found = await githubLoginFrom(invocation, named);
 
@@ -51,34 +67,7 @@ export async function githubLogin(invocation: Invocation, named: GitHubSource | 
     return found;
   }
 
-  const remembered = await rememberedGithubLogin(invocation);
-
-  if (remembered !== null) return remembered;
-
-  const found: GitHubLogin[] = [];
-
-  for (const source of githubSources) {
-    const login = await githubLoginFrom(invocation, source);
-
-    if (login !== null) found.push(login);
-  }
-
-  for (const login of found) {
-    if (!invocation.interactive) {
-      throw new AzineError("GITHUB_CONSENT_REQUIRED", `azine would use the GitHub login from ${login.shown}, and this machine has no OK for it`, {
-        hint: `ask your user whether azine may use it to read the repository's IDs; once they say yes, run the same command with --github-login ${login.source}`,
-        details: { source: login.source },
-      });
-    }
-
-    if (await askNoByDefault(io, githubOkQuestion(login), new Cancelled("Cancelled.", "Nothing was changed."))) {
-      await rememberGithubOk(invocation, login);
-
-      return login;
-    }
-  }
-
-  return null;
+  return rememberedGithubLogin(invocation);
 }
 
 /** The GitHub login this machine has an OK for, or null: nothing asked, so the CI offer may read the repository with it before "Set up GitHub Actions?". */
@@ -116,7 +105,7 @@ export async function rememberGithubOk(invocation: Invocation, login: GitHubLogi
 }
 
 /** How a person gets a GitHub login azine can use. */
-export const loginHint = "sign in with gh auth login, or set GH_TOKEN to a token that can read the repository, then run the same command again";
+export const loginHint = "sign in with gh auth login, or set GH_TOKEN to a token that can push to the repository, then run the same command again";
 
 /** The GitHub login `source` has on this machine, OK'd or not, or null when it has none: read only, nothing asked (a first deploy's CI questions). */
 export async function githubLoginFrom(invocation: Invocation, source: GitHubSource): Promise<GitHubLogin | null> {

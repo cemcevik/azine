@@ -1,9 +1,8 @@
-import { readFile, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { readFile } from "node:fs/promises";
+import { relative, resolve, sep } from "node:path";
 
 import { AzineError, envFileNames, envKeyNames, exampleEnvFileNames, localEnvFile, portKey } from "@azine/engine";
 
-import { runCommand } from "./build/run.ts";
 import { previewPlaceOf } from "./env-scopes.ts";
 import { stringValue, stringValues } from "./flag-values.ts";
 
@@ -279,28 +278,6 @@ function pullScopeOf(invocation: Invocation): PullScope {
   if (preview === undefined) return { scope: "development" };
 
   return preview.kind === "preview" ? { scope: "preview" } : { scope: "branch", branch: preview.branch };
-}
-
-/**
- * Whether git ignores `path` (relative to `folder`), by `git check-ignore`:
- * null when there is nothing to ask, outside a git repository or without git.
- */
-export async function gitIgnores(folder: string, path: string, env: Record<string, string | undefined>): Promise<boolean | null> {
-  const result = await runCommand(["git", "check-ignore", "--quiet", "--", path], { cwd: folder, env });
-
-  // 0 ignored, 1 not; anything else (128: not a repository) is nothing to check.
-  if (result === null || result.exitCode > 1) return null;
-
-  return result.exitCode === 0;
-}
-
-/** Adds `path`'s file to the `.gitignore` next to it, on a line of its own anchored there (`/.env.local`), so a file of the same name in a subfolder isn't ignored too. */
-export async function addToGitignore(folder: string, path: string): Promise<void> {
-  const target = resolve(folder, path);
-  const gitignore = join(dirname(target), ".gitignore");
-  const text = (await readFile(gitignore, "utf8").catch(() => null)) ?? "";
-
-  await writeFile(gitignore, `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}/${basename(target)}\n`);
 }
 
 /** An agent's pull keys: `--keys A,B` or `--all`, required, so no production value lands in a file because it happened to be in Azure. */

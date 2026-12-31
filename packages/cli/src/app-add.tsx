@@ -2,7 +2,7 @@ import { printJson } from "./json-print.ts";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { AzineError, appNameProblem, appNameRule, appObject, defaultTarget, entryInOrder, findApps, plain, productionStage, stagePlace, targetNamed, targetOf, isJob } from "@azine/engine";
+import { appNameProblem, appNameRule, appObject, appResourceId, AzineError, defaultTarget, entryInOrder, findApps, groupIdAt, isJob, namingOf, plain, targetNamed, targetOf } from "@azine/engine";
 import { Box, Text } from "ink";
 
 import { folderFiles } from "./build/detect.ts";
@@ -13,6 +13,7 @@ import { shownPath } from "./tui/fit.ts";
 import { readNamedEnvFiles } from "./env-files.ts";
 import { stringValue, stringValues } from "./flag-values.ts";
 import { findLink, projectPathOf, writeLink } from "./link.ts";
+import { printLinkNotices } from "./link-notices-printed.tsx";
 import { Cancelled, Dim, Styled, printLines } from "./tui/look.tsx";
 import { AnswerLine, askQuestions } from "./tui/questions.tsx";
 
@@ -34,12 +35,12 @@ import type { ReactNode } from "react";
  * `app add --json`: `job add --json`'s shape,
  * the App object and its Target, then the entry's other fields as written.
  */
-function appJson(link: Link, entry: AppEntry) {
-  const stage = stagePlace(link, productionStage);
+async function appJson(link: Link, entry: AppEntry) {
+  const stage = link.stages.production;
   const target = targetOf(entry);
   const { name, containerApp: _containerApp, target: _target, ...fields } = entry;
 
-  return { app: appObject(name, target.appId(`/subscriptions/${stage.subscription}/resourceGroups/${stage.resourceGroup}`, name), "web"), target: target.name, ...fields };
+  return { app: appObject(name, await appResourceId(namingOf({ ...link, apps: [entry] }), { name, target: target.name }, groupIdAt(stage)), "web"), target: target.name, ...fields };
 }
 
 /** `azine app add --path <folder> --name <name> [--env-file <path>]…`: checks each, writes the App into azine.json, and says to deploy it. */
@@ -84,17 +85,18 @@ export async function appAdd(invocation: Invocation): Promise<void> {
 
   const bump = await checkCiPin(invocation, { command: "app add", root, writes: ["azine.json"] });
 
-  await writeLink(root, { ...link, apps: [...link.apps, entry] }, io.formats);
+  const { notices } = await writeLink(root, { ...link, apps: [...link.apps, entry] }, io);
   // The answered bump goes with azine.json, once it is written.
   await writeBump(invocation, bump);
 
   if (invocation.json) {
-    printJson(io, "app add", appJson(link, entry));
+    printJson(io, "app add", { ...(await appJson(link, entry)), ...(notices.length > 0 && { notices }) });
 
     return;
   }
 
   printLines(io, added(name, folder.path, appShortLabel(route), envFiles));
+  printLinkNotices(invocation, notices);
 }
 
 /**
@@ -178,7 +180,7 @@ function checkName(name: string, link: Link): void {
 /**
  * The folder `--path` names, from the Project's root, with the Target
  * detection gives it; INVALID_ARGUMENTS for one outside the Project, not a
- * folder, a workspace library, or one detection finds no App in.
+ * folder, a library, or one detection finds no App in.
  */
 async function appFolder(root: string, folder: string, given: string): Promise<{ path: string; detection: Detection }> {
   const path = projectPathOf(root, folder);
@@ -195,7 +197,7 @@ async function appFolder(root: string, folder: string, given: string): Promise<{
     });
   }
 
-  // As a deploy finds the Project's Apps: a workspace's library is none.
+  // As a deploy finds the Project's Apps: a library is none.
   const { apps, libraries } = await findApps(folderFiles(root));
   const library = libraries.find((entry) => entry.path === path);
 

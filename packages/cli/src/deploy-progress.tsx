@@ -1,39 +1,44 @@
 import { useEffect, useState } from "react";
 
-import { appPlan, appSteps, armRetryReasons, functionSteps, isAssignmentKind, isLoginGrant, portalLink, previewResourceName, pullWaitEvent, registryName, targetNamed, nameOf } from "@azine/engine";
+import { appPlan, appSteps, approvalStepId, armRetryReasons, functionSteps, isAssignmentKind, isLoginGrant, portalLink, pullWaitEvent, registryName, targetNamed, nameOf } from "@azine/engine";
 import { Box, Text, useInput, useWindowSize } from "ink";
 import { z } from "zod";
 
 import { outputText } from "./build/steps.ts";
 import { sizeOf } from "./tui/count.ts";
 import { cut, linesOf } from "./tui/fit.ts";
+import { lineLines, roomFor, RowsInView, textLines } from "./tui/in-view.tsx";
 import { columnsNow, Dim, Fact, Line, Styled, WholeRow, ask, frames, lastColumnFrom, printHeld, printLines } from "./tui/look.tsx";
 import { hyperlink } from "./tui/links.ts";
+import { internalWords } from "./app-address.ts";
 import { plain, plural } from "@azine/engine";
+import { filesNamed } from "./link-notices.ts";
 import { grantedOn, jobWhen, newRegistryName, planLabels, pullDetail, rowLabel, rowLabels, triggerLines } from "./tui/kinds.ts";
+import { noValueWords } from "./deploy-env-values.tsx";
 import { ago, duration, runLength } from "./tui/time.ts";
 
 import type { HostClock, Io } from "./cli.ts";
 import type { LogEntry } from "./deploy-log.ts";
 import { buildToolsDetail, grantWaitLine, grantWaitOf } from "./deploy-screens.tsx";
+import { oneAppEnd, partialEnd, severalAppsEnd, workedOn } from "./deploy-end-lines.ts";
 import { appResult } from "./deploy-state.ts";
 import { commitTaken } from "./deploy-drift.ts";
 import { planReason } from "./drift-words.ts";
+import { approvalLabel, approvalLeft } from "./sign-in-approval.ts";
 
 import type { SubState } from "./build/steps.ts";
 import type { DetectedBuild } from "./deploy-screens.tsx";
 import type { FunctionsRecipe } from "./build/detect.ts";
 import type { Hue } from "./tui/look.tsx";
 import type { TriggerMade } from "./tui/kinds.ts";
-import type { AppResult, DeployResult, DeploySummary, DestroyResult, Step } from "./deploy-state.ts";
+import type { AppResult, DeployNotice, DeployResult, DeploySummary, DestroyResult, Step } from "./deploy-state.ts";
 import type { ArmRetryReason, AzineError, Plan, PlanItem, Portal, ResourceKind } from "@azine/engine";
 import type { ReactNode } from "react";
 
-// What a person watches once the deploy runs (TUI; prototype
-// tui-deploy.html, "Upfront note"): one row per step with its elapsed
+// What a person watches once the deploy runs: one row per step with its elapsed
 // time only, never an estimate, then the finish block once the URL
-// answers. The rows follow the deploy log's entries, the same ones
-// `azine status` will read.
+// answers. The rows follow the deploy log's entries, the same ones `azine
+// status` reads.
 
 /** The engine's progress IDs of the steps that aren't a Plan item. */
 const imageStep = "image";
@@ -65,7 +70,7 @@ function isImageStep(id: string): boolean {
 }
 
 /** What each kind's row waits for, nearest first: the first of these the deploy has a row for. */
-const before: Record<ResourceKind | "image" | "health" | "url", (ResourceKind | "image" | "health")[]> = {
+const before: Record<ResourceKind | "image" | "approval" | "health" | "url", (ResourceKind | "image" | "approval" | "health")[]> = {
   provider: [],
   "resource-group": ["provider"],
   "preview-group": ["resource-group", "provider"],
@@ -97,7 +102,8 @@ const before: Record<ResourceKind | "image" | "health" | "url", (ResourceKind | 
   "storage-account": ["identity", "resource-group", "provider"],
   "functions-plan": ["storage-account", "identity", "resource-group", "provider"],
   "function-app": ["functions-plan", "storage-account", "identity", "resource-group", "provider"],
-  health: ["container-app", "environment", "image"],
+  approval: ["container-app", "environment", "image"],
+  health: ["approval", "container-app", "environment", "image"],
   url: ["health"],
 };
 
@@ -127,7 +133,7 @@ function itemDetail(plan: Plan, item: PlanItem): string {
 
   if (item.reason === undefined) return name;
 
-  return item.reason === "failed" ? `${name} · failed before, sent again` : `${name} · ${planReason(item) ?? item.reason}`;
+  return item.reason === "failed" && item.retag === undefined ? `${name} · failed before, sent again` : `${name} · ${planReason(item) ?? item.reason}`;
 }
 
 /**
@@ -140,9 +146,9 @@ function progressSteps(plan: Plan, detected: DetectedBuild, cloud: Portal, sever
 
   const changing = plan.items.filter((item) => item.action !== "keep");
   // One App of several: its build, health and URL rows are its own, and say whose they are.
-  const ids = several ? appSteps(detected.app) : { image: imageStep, health: healthStep, url: urlStep };
+  const ids = several ? appSteps(detected.app) : { image: imageStep, approval: approvalStepId, health: healthStep, url: urlStep };
   const whose = several ? `${plain(detected.app)} · ` : "";
-  const rows: { key: ResourceKind | "image" | "health" | "url"; step: Omit<Step, "waitsFor"> }[] = [];
+  const rows: { key: ResourceKind | "image" | "approval" | "health" | "url"; step: Omit<Step, "waitsFor"> }[] = [];
 
   const add = (kinds: ResourceKind[], deletes: boolean) => {
     for (const item of changing.filter((entry) => kinds.includes(entry.kind) && (entry.action === "delete") === deletes)) {
@@ -179,8 +185,11 @@ function progressSteps(plan: Plan, detected: DetectedBuild, cloud: Portal, sever
 
   // A job serves nothing: no revision to wait for, no URL to ask.
   if (!plan.items.some((entry) => entry.kind === "job" && entry.action !== "delete")) {
+    rows.push(...approvalSteps(plan, detected.app, ids.approval, whose).map((step) => ({ key: "approval" as const, step })));
     rows.push({ key: "health", step: { id: ids.health, label: "Health check", detail: `${whose}new revision provisioned and healthy`, slow: false, tail: false } });
-    rows.push({ key: "url", step: { id: ids.url, label: "URL answers", detail: `${whose}GET / answers below HTTP 500`, slow: false, tail: false } });
+
+    // An App with no public address can't be asked from here: no row says it answered.
+    if (!plan.items.some((entry) => entry.internal === true)) rows.push({ key: "url", step: { id: ids.url, label: "URL answers", detail: `${whose}GET / answers below HTTP 500`, slow: false, tail: false } });
   }
 
   return rows.map(({ key, step }) => {
@@ -188,6 +197,11 @@ function progressSteps(plan: Plan, detected: DetectedBuild, cloud: Portal, sever
 
     return earlier === undefined ? step : { ...step, waitsFor: earlier.step.label };
   });
+}
+
+/** The row of the approval this deploy gives `app`'s sign-in for the tenant, once, with the first App on its registration; none where the Plan gives none. */
+function approvalSteps(plan: Plan, app: string, id: string, whose: string): Omit<Step, "waitsFor">[] {
+  return (plan.registrations ?? []).flatMap(({ approval, apps, tenant }) => (approval?.action === "grant" && apps[0] === app ? [{ id, label: approvalLabel, detail: `${whose}for all of ${plain(tenant.name)}`, slow: false, tail: false, whose }] : []));
 }
 
 /** What the build on Azure runs, as its row names it: `npm run build` only when `package.json` has a build script; another package manager's lockfile named as not used. */
@@ -204,7 +218,8 @@ function functionsBuildLine(recipe: FunctionsRecipe): string {
 function functionsSteps(plan: Plan, detected: DetectedBuild, recipe: FunctionsRecipe, cloud: Portal, several: boolean): Step[] {
   const ids = functionSteps(several ? detected.app : undefined);
   const { stage } = plan;
-  const app = plain(stage.kind === "preview" ? previewResourceName(stage, detected.app) : detected.app);
+  const own = plan.items.find((item) => item.kind === "function-app" && item.app === detected.app);
+  const app = plain(stage.kind === "preview" ? (own?.name ?? detected.app) : detected.app);
   // Built in Azure, the registry the build runs in and its tools come before the build, after the group; the Preview group,
   // the holder Environment and the env holder right after the group, as the apply writes them.
   const beforeBuild: ResourceKind[] = ["provider", "resource-group", "preview-group", "holder-environment", "env-holder", "registry", "staging-registry", "build-tools"];
@@ -237,6 +252,7 @@ function functionsSteps(plan: Plan, detected: DetectedBuild, recipe: FunctionsRe
     ...changing.filter((item) => beforeBuild.includes(item.kind)).map(resourceRow),
     ...(inAzure ? prebuild : []),
     ...changing.filter((item) => !beforeBuild.includes(item.kind)).map(resourceRow),
+    ...approvalSteps(plan, detected.app, ids.approval, several ? `${app} · ` : ""),
     { id: ids.upload, label: "Uploading", doneLabel: "Uploaded", detail: app, slow: false, tail: false },
     // A workspace's package goes up built: Azure deploys it as it is.
     recipe.prebuilt === null
@@ -270,8 +286,8 @@ type RowWait = { text: string; until: number; tries?: { next: number; of: number
  */
 type RowStop = { ending: string } | { note: string };
 
-/** A row's state as the log tells it; `label` in place of its step's when the row says something else (`Purge failed`). */
-type Row = { state: RowState; startedAt?: number; endedAt?: number; label?: string; detail?: string; wait?: RowWait; stopped?: RowStop };
+/** A row's state as the log tells it; `label` in place of its step's when the row says something else (`Purge failed`); `left` on one that is done with what it was for left to someone else (an approval an administrator has to give): its mark is `!`. */
+type Row = { state: RowState; left?: true; startedAt?: number; endedAt?: number; label?: string; detail?: string; wait?: RowWait; stopped?: RowStop };
 
 /** A sub-step of a build in Azure, as its `build.step` entries tell it. */
 type SubRow = { step: string; label: string; detail: string; state: SubState; cached: boolean; startedAt?: number; endedAt?: number; excerpt?: string[] };
@@ -302,6 +318,7 @@ const shownEntry = z.discriminatedUnion("event", [
   // The engine's own schema for its waits to pull.
   ...pullWaitEvent.options,
   z.object({ event: z.literal("url.skipped"), environment: z.string() }),
+  z.object({ event: z.literal("approval.refused"), app: z.string(), tenant: z.string() }),
   z.object({ event: z.literal("destroy.kept"), id: z.string(), reason: z.string() }),
   z.object({ event: z.literal("destroy.purge.failed-step"), id: z.string(), reason: z.string() }),
   z.object({ event: z.literal("entra.waiting"), since: z.string() }),
@@ -584,6 +601,19 @@ export class Watched {
         return;
       }
 
+      case "approval.refused": {
+        // Graph refused the login the approval: the deploy goes on, and the row says who has to give it.
+        const id = [approvalStepId, appSteps(entry.app).approval].find((step) => this.rows.has(step));
+        const found = id === undefined ? undefined : this.rows.get(id);
+
+        if (id === undefined || found === undefined) return;
+
+        found.left = true;
+        found.detail = `${this.#whose.get(id) ?? ""}${approvalLeft(entry.tenant)}`;
+
+        return;
+      }
+
       case "destroy.kept": {
         // A destroy that found it still in use at its turn: the row says so, not what it waited for.
         const found = this.rows.get(entry.id);
@@ -649,6 +679,11 @@ export class Watched {
   }
 }
 
+/** The lines of a wait for a grant, as wide as the label and detail columns together. */
+function grantWaitLines(group: string, labelWidth: number, columns: number | undefined): string[] {
+  return linesOf(grantWaitLine(group), labelWidth + stepDetailWidth(labelWidth, columns));
+}
+
 /**
  * The row of a wait for a grant: the waiting line whole, the group never cut
  * as a row's detail would be, then how long it has waited, in the label and
@@ -656,7 +691,7 @@ export class Watched {
  */
 function GrantWaitRow({ group, since, now, spinner, labelWidth, columns }: { group: string; since: number; now: number; spinner: string; labelWidth: number; columns: number | undefined }) {
   const detailWidth = stepDetailWidth(labelWidth, columns);
-  const [first = "", ...rest] = linesOf(grantWaitLine(group), labelWidth + detailWidth);
+  const [first = "", ...rest] = grantWaitLines(group, labelWidth, columns);
   const under = " ".repeat(rowLead);
 
   return (
@@ -742,6 +777,30 @@ export function stepLabelWidth(steps: readonly Step[]): number {
   return Math.max(16, ...steps.map((step) => step.label.length + 2));
 }
 
+/** A row that says why it failed in its own words (`Purge failed`) is read whole: its detail's lines, the first in the row and the others under it (with no detail column, every one); none for any other row. */
+function saidLines(row: Row, labelWidth: number, columns: number | undefined): string[] {
+  if (row.state !== "failed" || row.label === undefined) return [];
+
+  const detailWidth = stepDetailWidth(labelWidth, columns);
+
+  return detailWidth > 0 ? linesOf(row.detail ?? "", detailWidth) : ["", ...linesOf(row.detail ?? "", underWidth(columns, rowLead, rowWidth))];
+}
+
+/** How many lines a running deploy's row takes: its own, and those `StepRow` draws under it. */
+function stepLines({ step, row, tail, subs, subTail, labelWidth, columns }: { step: Step; row: Row; tail: string; subs: readonly SubRow[]; subTail: string; labelWidth: number; columns: number | undefined }): number {
+  const said = Math.max(1, saidLines(row, labelWidth, columns).length);
+  const notes = row.state === "running" && step.slow ? linesOf(slowNote, noteWidth(columns)).length + linesOf(detachNote, noteWidth(columns)).length : 0;
+
+  if (row.state !== "running" && row.state !== "failed") return said;
+
+  if (subs.length === 0) return said + notes + (step.tail && tail !== "" ? 1 : 0);
+
+  const { shown, earlier } = subsShown(subs, row.state === "failed");
+  const excerpts = row.state === "failed" ? shown.reduce((sum, sub) => sum + (sub.excerpt?.length ?? 0), 0) : 0;
+
+  return said + notes + shown.length + (earlier > 0 ? 1 : 0) + excerpts + (subTail === "" ? 0 : 1);
+}
+
 function StepRow({ step, row, tail, now, spinner, links, ended, labelWidth, columns, subs = [], subTail = "" }: { step: Step; row: Row; tail: string; now: number; spinner: string; links: boolean; ended: boolean; labelWidth: number; columns: number | undefined; subs?: readonly SubRow[]; subTail?: string }) {
   const detailWidth = stepDetailWidth(labelWidth, columns);
   // Where the lines under the row start: under the detail, or under the label when the terminal leaves no detail.
@@ -760,13 +819,10 @@ function StepRow({ step, row, tail, now, spinner, links, ended, labelWidth, colu
     stopped: { symbol: "○", dim: true },
   };
 
-  const icon = icons[state];
+  const icon = state === "done" && row.left === true ? { symbol: "!", hue: "yellow" as const, dim: false } : icons[state];
   const waiting = state === "waiting";
 
-  // A row that says why it failed in its own words (`Purge failed`) is read whole: its detail goes on under it.
-  const said = state === "failed" && row.label !== undefined ? linesOf(row.detail ?? "", detailWidth > 0 ? detailWidth : underWidth(columns, underAt, rowWidth)) : [];
-  // With no detail column, every line of it goes under the row.
-  const [firstLine = "", ...moreLines] = detailWidth > 0 || said.length === 0 ? said : ["", ...said];
+  const [firstLine = "", ...moreLines] = saidLines(row, labelWidth, columns);
 
   const shownDetail = detailWidth === 0 ? "" : firstLine !== "" ? firstLine : cut(
     waiting && step.waitsFor !== undefined
@@ -872,6 +928,17 @@ const waitingSubs: SubRow[] = [
   { step: "push", label: "push image", detail: "", state: "waiting", cached: false },
 ];
 
+/** The sub-steps in their order, the last of them that show, and how many earlier ones don't. */
+function subsShown(subs: readonly SubRow[], failed: boolean) {
+  const beforePush = subs.filter((sub) => sub.step !== "push");
+  const all = [...beforePush, ...waitingSubs.filter((waiting) => !subs.some((sub) => sub.step === waiting.step) && (waiting.step === "push" || !failed)), ...subs.filter((sub) => sub.step === "push")];
+  // A waiting `queued` belongs right after the upload.
+  const ordered = all.toSorted((a, b) => order(a) - order(b));
+  const shown = ordered.slice(-shownSubs);
+
+  return { ordered, shown, earlier: ordered.length - shown.length };
+}
+
 /**
  * A build in Azure's sub-steps: each with its state,
  * label, detail and,
@@ -880,12 +947,7 @@ const waitingSubs: SubRow[] = [
  * excerpt under the step that failed; at most 8, the earlier ones counted.
  */
 function SubSteps({ subs, tail, spinner, failed, columns }: { subs: readonly SubRow[]; tail: string; spinner: string; failed: boolean; columns: number | undefined }) {
-  const beforePush = subs.filter((sub) => sub.step !== "push");
-  const all = [...beforePush, ...waitingSubs.filter((waiting) => !subs.some((sub) => sub.step === waiting.step) && (waiting.step === "push" || !failed)), ...subs.filter((sub) => sub.step === "push")];
-  // A waiting `queued` belongs right after the upload.
-  const ordered = all.toSorted((a, b) => order(a) - order(b));
-  const shown = ordered.slice(-shownSubs);
-  const earlier = ordered.length - shown.length;
+  const { ordered, shown, earlier } = subsShown(subs, failed);
   const started = ordered.filter((sub) => sub.state !== "waiting");
   const under = started.findLast((sub) => sub.state === "running") ?? started.at(-1);
   const pad = " ".repeat(subIndent + 2 + subLabelWidth);
@@ -1046,38 +1108,52 @@ function ProgressScreen({ what, steps, watched, links, startedAt, ending, finish
   // Detaching leaves the deploy running: its rows keep their state, never `stopped`.
   const stopped = ended !== null && ended.kind !== "detached";
 
-  const { columns } = useWindowSize();
+  const { columns, rows: windowRows } = useWindowSize();
   const { entraSince, grantWait } = watched;
   // A wait for Entra widens every row's label column while it shows: the columns stay aligned.
   const labelWidth = Math.max(stepLabelWidth(steps), entraSince !== null && !stopped ? entraWaitStep.label.length + 2 : 0);
 
+  const rowOf = (step: Step): Row => watched.rows.get(step.id) ?? { state: "waiting" };
+  const tailOf = (step: Step) => (step.tail ? (watched.tails.get(step.id) ?? "") : "");
+  const begun = lastBegun(steps, watched);
+  const running = steps.findIndex((step) => rowOf(step).state === "running");
+  const waitLines = (entraSince === null ? 0 : 1) + (grantWait === null ? 0 : grantWaitLines(grantWait.group, labelWidth, columns).length);
+  const lines = steps.map((step, index) => stepLines({ step, row: rowOf(step), tail: tailOf(step), subs: isImageStep(step.id) ? watched.subs : [], subTail: watched.subTail, labelWidth, columns }) + (index === begun ? waitLines : 0));
+  const elapsed = `  elapsed ${duration(now - startedAt)} · `;
+  const question = `Leave the ${what}? `;
+  const answers = what === "deploy" ? "Detach keeps it running on this machine; cancel keeps what exists." : "Detach keeps it running on this machine; cancel stops it, and what is deleted stays deleted.";
+  // Besides the rows: an empty line over them and one under, then the keys or the question.
+  const others = 2 + (asking ? lineLines(question + answers, columns) + textLines(`      [d] detach · [c] cancel ${what} · [esc] back`, columns) : textLines(`${elapsed}ctrl+c detach or cancel`, columns));
+  // The last frame stays in the scrollback, so it has every row; one still running keeps the step at work in the window.
+  const room = ended === null ? roomFor({ windowRows, others, rows: lines }).rows : Infinity;
+
   return (
     <Box flexDirection="column">
       <Line> </Line>
-      {steps.map((step, index) => {
-        const row = watched.rows.get(step.id) ?? { state: "waiting" };
-        const shown = <StepRow key={step.id} step={step} row={row} tail={step.tail ? (watched.tails.get(step.id) ?? "") : ""} now={now} spinner={spinner} links={links} ended={stopped} labelWidth={labelWidth} columns={columns} {...(isImageStep(step.id) ? { subs: watched.subs, subTail: watched.subTail } : {})} />;
+      <RowsInView rows={steps} lines={lines} at={running === -1 ? Math.max(0, begun) : running} room={room}>
+        {(step, index) => {
+          const shown = <StepRow key={step.id} step={step} row={rowOf(step)} tail={tailOf(step)} now={now} spinner={spinner} links={links} ended={stopped} labelWidth={labelWidth} columns={columns} {...(isImageStep(step.id) ? { subs: watched.subs, subTail: watched.subTail } : {})} />;
 
-        // A wait for Entra, or for a grant: its row under the last step begun (the App's, on a deploy).
-
-        return (entraSince !== null || grantWait !== null) && stopped === false && index === lastBegun(steps, watched) ? (
-          <Box key={step.id} flexDirection="column">
-            {shown}
-            {entraSince === null ? null : <StepRow step={entraWaitStep} row={{ state: "running", startedAt: entraSince }} tail="" now={now} spinner={spinner} links={false} ended={false} labelWidth={labelWidth} columns={columns} />}
-            {grantWait === null ? null : <GrantWaitRow group={grantWait.group} since={grantWait.since} now={now} spinner={spinner} labelWidth={labelWidth} columns={columns} />}
-          </Box>
-        ) : (
-          shown
-        );
-      })}
+          // A wait for Entra, or for a grant: its row under the last step begun (the App's, on a deploy).
+          return (entraSince !== null || grantWait !== null) && stopped === false && index === begun ? (
+            <Box key={step.id} flexDirection="column">
+              {shown}
+              {entraSince === null ? null : <StepRow step={entraWaitStep} row={{ state: "running", startedAt: entraSince }} tail="" now={now} spinner={spinner} links={false} ended={false} labelWidth={labelWidth} columns={columns} />}
+              {grantWait === null ? null : <GrantWaitRow group={grantWait.group} since={grantWait.since} now={now} spinner={spinner} labelWidth={labelWidth} columns={columns} />}
+            </Box>
+          ) : (
+            shown
+          );
+        }}
+      </RowsInView>
       <Line> </Line>
       {ended === null ? (
         <Box flexDirection="column">
           {asking ? (
             <Box flexDirection="column">
               <Line mark="ask">
-                {`Leave the ${what}? `}
-                <Dim>{what === "deploy" ? "Detach keeps it running on this machine; cancel keeps what exists." : "Detach keeps it running on this machine; cancel stops it, and what is deleted stays deleted."}</Dim>
+                {question}
+                <Dim>{answers}</Dim>
               </Line>
               <Text>
                 {"      "}
@@ -1095,7 +1171,7 @@ function ProgressScreen({ what, steps, watched, links, startedAt, ending, finish
             </Box>
           ) : (
             <Text>
-              <Dim>{`  elapsed ${duration(now - startedAt)} · `}</Dim>
+              <Dim>{elapsed}</Dim>
               <Styled hue="blue">ctrl+c</Styled>
               <Dim>{" detach or cancel"}</Dim>
             </Text>
@@ -1160,8 +1236,10 @@ export async function watchDeploy(
 type Finished = {
   result: DeployResult;
   elapsedMs: number;
-  /** Whether this deploy wrote or changed azine.json, so it wants committing. */
-  wroteLink: boolean;
+  /** The files this deploy changed that want committing, by name: none also where the end of the command names them later. */
+  toCommit: readonly string[];
+  /** Whether the Project is a Template, whose azine.json doesn't say where it is deployed. */
+  template?: boolean;
   log: string;
   links: boolean;
   /** The cloud the deploy ran in, whose portal the finish block's links name. */
@@ -1192,10 +1270,8 @@ function printTriggers(io: Io, finished: Finished): void {
  *
  * The page is the registry's Tasks page, which lists its runs (Learn,
  * "View task run logs", 2026-06-12: "In Services, select Tasks > Runs",
- * then a Run Id for its status and log). Learn documents no link to one
- * run, nor the `/tasks` blade name in the portal's `#resource<id>/<blade>`
- * form: that part is a guess that a run on real
- * Azure checks.
+ * then a Run Id for its status and log). Learn documents no link to one run,
+ * nor the `/tasks` blade name in the portal's `#resource<id>/<blade>` form.
  */
 export function buildRunUrl(result: Pick<DeployResult, "build" | "plan"> & { infrastructure: { registry: { id: string } } }, cloud: Portal): string | null {
   if (result.build.runId === undefined) return null;
@@ -1219,16 +1295,84 @@ function MovedLines({ result }: { result: DeployResult }) {
 }
 
 /**
+ * What a deploy's finish says of each notice: its `message` on a line, lines
+ * of its `own` in `printFinishNotices`, or nothing (`elsewhere`): the Plan,
+ * the apply or the finish block has said it, only `--json` has it, or no
+ * deploy gives it. Every kind is here, so a new one can't go unsaid unseen.
+ */
+const atFinish: Record<DeployNotice["kind"], "message" | "own" | "elsewhere"> = {
+  "address-changed-in-azure": "elsewhere",
+  "address-not-deployed": "elsewhere",
+  "address-range-overlap": "elsewhere",
+  "app-not-listed": "elsewhere",
+  "apps-unchanged": "elsewhere",
+  "azure-details-removed": "message",
+  "ci-offer": "elsewhere",
+  "ci-update-needed": "elsewhere",
+  "ci-workflow-left": "elsewhere",
+  "copy-network": "elsewhere",
+  "drift-ci": "elsewhere",
+  "drift-taken": "elsewhere",
+  "endpoint-approval": "elsewhere",
+  "env-local-address": "elsewhere",
+  "env-missing": "elsewhere",
+  "env-no-value": "own",
+  "env-not-shell-name": "elsewhere",
+  "env-scope-default": "elsewhere",
+  "environment-name-taken": "elsewhere",
+  "environment-outside-vnet": "elsewhere",
+  "framework-disagrees": "elsewhere",
+  "framework-unknown": "elsewhere",
+  "image-tag-moved": "own",
+  "jobs-not-in-preview": "elsewhere",
+  "library-skipped": "elsewhere",
+  "local-build-ignored": "elsewhere",
+  "local-file-changed": "message",
+  "local-file-completed": "elsewhere",
+  "local-file-keep": "message",
+  "local-file-tracked": "message",
+  "lockfile-not-used": "elsewhere",
+  "network-default": "elsewhere",
+  "networks-unseen": "elsewhere",
+  "new-copy": "elsewhere",
+  "pr-comment-failed": "elsewhere",
+  "preview-default": "elsewhere",
+  "preview-group-saved": "elsewhere",
+  "preview-images-unreachable": "elsewhere",
+  "preview-keys-missing": "elsewhere",
+  "preview-people": "elsewhere",
+  "prune-skipped-recent": "elsewhere",
+  "redirect-uri-kept": "elsewhere",
+  "redirect-uri-needed": "own",
+  "repository-public": "elsewhere",
+  "sign-in-approval-needed": "own",
+  "sign-in-grant-refused": "elsewhere",
+  "sign-in-keys-refused": "message",
+  "staging-image-kept": "elsewhere",
+  "tag-replaced": "elsewhere",
+  "tags-not-set": "elsewhere",
+  "azine-version": "elsewhere",
+  "timers-off": "elsewhere",
+  "visibility-unknown": "elsewhere",
+};
+
+/**
  * Under a deploy's finish, each notice `redirect-uri-needed`: the sign-in
  * that waits on a line on its registration, then the line
  * and the command its owner runs, printed as they are (a URL wrapped at the
- * terminal's width can't be copied). Then each notice `image-tag-moved`:
+ * terminal's width can't be copied). Then each notice
+ * `sign-in-approval-needed`: who waits for an administrator's approval, with
+ * its page and command the same way. Then each notice `env-no-value`: an
+ * App's keys left without a value, and the command that sets them, whole to
+ * copy. Then each notice `image-tag-moved`:
  * what was seen, the tag and the two digests on lines of
  * their own for the same reason, that the deploy runs the image it pushed,
- * and what to check.
+ * and what to check. `later`: kinds the end of the command says.
  */
-export function printFinishNotices(io: Io, result: DeployResult): void {
-  for (const notice of result.notices ?? []) {
+export function printFinishNotices(io: Io, given: DeployResult, later: readonly DeployNotice["kind"][] = []): void {
+  const result = { ...given, notices: (given.notices ?? []).filter((notice) => !later.includes(notice.kind)) };
+
+  for (const notice of result.notices) {
     if (notice.kind !== "redirect-uri-needed") continue;
 
     const on = notice.stage.kind === "preview" ? "this Preview" : notice.apps.map(plain).join(", ");
@@ -1237,7 +1381,29 @@ export function printFinishNotices(io: Io, result: DeployResult): void {
     io.stdout(`      ${notice.line}\n    Its owner can run: ${notice.command}\n`);
   }
 
-  for (const notice of result.notices ?? []) {
+  for (const notice of result.notices) {
+    // One for the Previews' registration a production deploy made is said as it is made.
+    if (notice.kind !== "sign-in-approval-needed" || (notice.stage === "preview" && result.stage?.kind !== "preview")) continue;
+
+    const apps = notice.apps.map(plain).join(", ");
+    const waiting = notice.access === "people" ? `The people you add to ${apps} can't sign in` : `People in your tenant can't sign in to ${apps}`;
+
+    printLines(io, <Line mark="notice">{`${waiting} until an administrator approves the app registration ${plain(notice.registration.name)} (client ${notice.registration.clientId}).`}</Line>);
+    io.stdout(notice.link === null ? `    They can run: ${notice.command}\n` : `    They can approve it here:\n      ${notice.link}\n    Or run: ${notice.command}\n`);
+  }
+
+  for (const notice of result.notices) {
+    if (atFinish[notice.kind] === "message") printLines(io, <Line mark="notice">{plain(notice.message)}</Line>);
+  }
+
+  for (const notice of result.notices) {
+    if (notice.kind !== "env-no-value") continue;
+
+    printLines(io, <Line mark="notice">{noValueWords(plain(notice.app), notice.keys.map((key) => plain(key.name)), result.stage?.kind ?? "production")}</Line>);
+    io.stdout(`      ${notice.command}\n`);
+  }
+
+  for (const notice of result.notices) {
     if (notice.kind !== "image-tag-moved") continue;
 
     printLines(io, <Line mark="notice">{`Another image was under ${plain(notice.app)}'s tag right after this deploy pushed it:`}</Line>);
@@ -1246,8 +1412,20 @@ export function printFinishNotices(io: Io, result: DeployResult): void {
 }
 
 /** The `Commit` line: the values taken from Azure, when the deploy took some, else why azine.json is worth committing. */
-function commitLine(result: DeployResult): string {
-  return commitTaken(result.drift) ?? "azine.json, so the next deploy, from here or a clone, finds this Project";
+function commitLine({ result, template, toCommit }: Finished): string {
+  return commitTaken(result.drift, toCommit) ?? commitWords(toCommit, template === true, "this Project");
+}
+
+/** What to commit and why: azine.json leads a clone to `found`, and a Template's gives a copy the same setup. */
+export function commitWords(files: readonly string[], template: boolean, found: string): string {
+  return `${filesNamed(files)}, so ${template ? "a copy of this repo gets the same setup" : `the next deploy, from here or a clone, finds ${found}`}`;
+}
+
+/** The first App's address when only the other Apps reach it, as the finish says it in its URL's place; null for any other. */
+function internalAddress(result: DeployResult): string | null {
+  const app = result.apps?.find((entry) => entry.name === result.app.name);
+
+  return app === undefined ? null : internalWords(app);
 }
 
 /**
@@ -1270,7 +1448,9 @@ export function printFinish(io: Io, finished: Finished): void {
   }
 
   // A Function App: no revision, image or Environment to name; a job: no URL or revision.
-  if (environment === null || registry === null || image === null || result.url === null || result.revision === null) {
+  const address = internalAddress(result);
+
+  if (environment === null || registry === null || image === null || (result.url === null && address === null) || result.revision === null) {
     printFinishWithoutRevision(io, finished);
 
     return;
@@ -1306,7 +1486,7 @@ export function printFinish(io: Io, finished: Finished): void {
       {/* The URL is never cut: it goes on under itself. */}
       <WholeRow head="    " lead={4} under={4}>
         <Styled hue="blue" bold>
-          {finished.links ? hyperlink(plain(result.url), result.url) : plain(result.url)}
+          {result.url === null ? plain(address ?? "") : finished.links ? hyperlink(plain(result.url), result.url) : plain(result.url)}
         </Styled>
       </WholeRow>
       {finished.logins?.[result.detected.app] === undefined ? null : (
@@ -1318,7 +1498,9 @@ export function printFinish(io: Io, finished: Finished): void {
       {fact("Revision", `${plain(result.revision)} · healthy`)}
       {/* The tag shortened as git shortens a hash; --json keeps the full reference and digest. */}
       {fact("Image", `${plain(result.detected.app)}:${image.sourceHash.slice(0, 12)} · in ${plain(registryName(result.choices.registry ?? ""))}${result.build.runId === undefined ? "" : ` · built in Azure, run ${plain(result.build.runId)}`}`)}
-      {result.httpStatus === null
+      {result.url === null
+        ? null
+        : result.httpStatus === null
         ? fact("URL", <Styled hue="yellow">{`not checked: ${plain(result.choices.environment ?? "")} is private, reachable only inside its virtual network`}</Styled>)
         : fact("URL", `answered HTTP ${result.httpStatus}`)}
       {finished.links
@@ -1343,7 +1525,7 @@ export function printFinish(io: Io, finished: Finished): void {
   printLines(
     io,
     <Box flexDirection="column">
-      {finished.wroteLink ? fact("Commit", <Dim>{commitLine(finished.result)}</Dim>, true) : null}
+      {finished.toCommit.length > 0 ? fact("Commit", <Dim>{commitLine(finished)}</Dim>, true) : null}
       {fact("Log", finished.log, true)}
     </Box>,
   );
@@ -1361,7 +1543,7 @@ export function printFinish(io: Io, finished: Finished): void {
 function printFinishWithoutRevision(io: Io, finished: Finished): void {
   const { result } = finished;
   const app = plain(result.detected.app);
-  const width = Math.max(app.length, finished.wroteLink ? "Commit".length : "Log".length) + 3;
+  const width = Math.max(app.length, finished.toCommit.length > 0 ? "Commit".length : "Log".length) + 3;
 
   const fact = (label: string, value: ReactNode, whole = false) => (
     <Fact label={label} width={width} whole={whole}>
@@ -1389,7 +1571,7 @@ function printFinishWithoutRevision(io: Io, finished: Finished): void {
       {finished.logins?.[result.detected.app] === undefined ? null : fact("", finished.logins[result.detected.app] ?? "")}
       <MovedLines result={result} />
 
-      {finished.wroteLink ? fact("Commit", <Dim>{commitLine(finished.result)}</Dim>, true) : null}
+      {finished.toCommit.length > 0 ? fact("Commit", <Dim>{commitLine(finished)}</Dim>, true) : null}
       {fact("Log", finished.log, true)}
     </Box>,
   );
@@ -1404,7 +1586,7 @@ function printFinishWithoutRevision(io: Io, finished: Finished): void {
  */
 export function printFinishApps(io: Io, finished: Finished): void {
   const apps = (finished.result.apps ?? []).filter((app) => app.outcome !== "moved");
-  const width = Math.max(...apps.map((app) => plain(app.name).length), finished.wroteLink ? "Commit".length : "Log".length) + 3;
+  const width = Math.max(...apps.map((app) => plain(app.name).length), finished.toCommit.length > 0 ? "Commit".length : "Log".length) + 3;
 
   const fact = (label: string, value: ReactNode, whole = false) => (
     <Fact label={label} width={width} whole={whole}>
@@ -1426,16 +1608,16 @@ export function printFinishApps(io: Io, finished: Finished): void {
             : fact(
                 plain(app.name),
                 <Styled hue="blue" bold>
-                  {app.url === null ? "" : finished.links ? hyperlink(plain(app.url), app.url) : plain(app.url)}
+                  {app.url === null ? plain(internalWords(app) ?? "") : finished.links ? hyperlink(plain(app.url), app.url) : plain(app.url)}
                 </Styled>,
                 true,
               )}
           {finished.logins?.[app.name] === undefined ? null : fact("", finished.logins[app.name] ?? "")}
-          {app.internalUrl === null ? null : fact("", <Dim>{`other Apps reach it at ${plain(app.internalUrl)}`}</Dim>, true)}
+          {app.internalUrl === null || app.url === null ? null : fact("", <Dim>{`other Apps reach it at ${plain(app.internalUrl)}`}</Dim>, true)}
         </Box>
       ))}
       <MovedLines result={finished.result} />
-      {finished.wroteLink ? fact("Commit", <Dim>{commitLine(finished.result)}</Dim>, true) : null}
+      {finished.toCommit.length > 0 ? fact("Commit", <Dim>{commitLine(finished)}</Dim>, true) : null}
       {fact("Log", finished.log, true)}
     </Box>,
   );
@@ -1476,7 +1658,7 @@ export function printFinishPreview(io: Io, finished: Finished): void {
           {fact(
             plain(app.name),
             <Styled hue="blue" bold>
-              {app.url === null ? "" : finished.links ? hyperlink(plain(app.url), app.url) : plain(app.url)}
+              {app.url === null ? plain(internalWords(app) ?? "") : finished.links ? hyperlink(plain(app.url), app.url) : plain(app.url)}
             </Styled>,
             true,
           )}
@@ -1485,7 +1667,7 @@ export function printFinishPreview(io: Io, finished: Finished): void {
       {leftOut.length > 0 ? fact("Left out", <Dim>{`${leftOut.map(plain).join(", ")} · jobs don't run in Previews`}</Dim>) : null}
       {timers.length > 0 ? fact("Timers", <Dim>{`off in this Preview: ${timers.map(plain).join(", ")}`}</Dim>) : null}
       {fact("Remove", <Dim>{`azine preview rm, once ${branch} is merged`}</Dim>, true)}
-      {finished.wroteLink ? fact("Commit", <Dim>{`azine.json, so the next deploy, from here or a clone, finds ${group}`}</Dim>, true) : null}
+      {finished.toCommit.length > 0 ? fact("Commit", <Dim>{commitWords(finished.toCommit, finished.template === true, group)}</Dim>, true) : null}
       {fact("Log", finished.log, true)}
     </Box>,
   );
@@ -1533,6 +1715,13 @@ export function printPartialApps(io: Io, failed: PartlyFailed): void {
         <Dim>{` in ${duration(failed.elapsedMs)}`}</Dim>
       </Line>
       {apps.map((app) => {
+        const internal = internalWords(app);
+
+        if (app.deployed === true && internal !== null) return fact(plain(app.name), <Styled hue="blue" bold>{plain(internal)}</Styled>, true);
+
+        // A job, which serves nobody.
+        if (app.deployed === true && app.url === null) return fact(plain(app.name), "deployed");
+
         if (app.deployed !== true || app.url === null) return fact(plain(app.name), <Styled hue="red">{why(app)}</Styled>);
 
         const status = failed.answered.get(app.url);
@@ -1551,6 +1740,21 @@ export function printPartialApps(io: Io, failed: PartlyFailed): void {
       {retry.length === 0 ? null : fact("Next", `azine deploy ${retry.map((app) => `--app ${plain(app.name)}`).join(" ")} tries ${retry.length === 1 ? plain(retry[0]?.name ?? "") : "them"} again`, true)}
     </Box>,
   );
+}
+
+/** How a deploy that succeeded ended: its App's address, or each of several Apps with its own. */
+function deployedLines(result: DeployResult): string[] {
+  const apps = workedOn(result.apps ?? []);
+  const only = { name: result.app.name, url: result.url, internalUrl: apps.find((app) => app.name === result.app.name)?.internalUrl ?? null };
+
+  return (apps.length > 1 ? severalAppsEnd(result.stage, apps) : [oneAppEnd(result.stage, only)]).map((line) => `  ${line}`);
+}
+
+/** What became of each App of a deploy of several that one failed, as its error's details list them; none for any other failure. */
+function partialLines(summary: DeploySummary): string[] {
+  const apps = z.array(appResult).safeParse(summary.error?.details?.["apps"]);
+
+  return apps.success && summary.operation === "deploy" ? partialEnd(summary.stage, apps.data).map((line) => `  ${line}`) : [];
 }
 
 /**
@@ -1579,10 +1783,10 @@ export function printDeploy(io: Io, summary: DeploySummary, log: string): void {
 
   // Printed as they are, not laid out: a message, URL or path wrapped at the terminal's width reads worse.
   const lines = [
-    ...(result === undefined ? [] : [`  ✓ Deployed to production · ${plain(result.url ?? result.app.name)}`]),
+    ...(result === undefined ? [] : deployedLines(result)),
     ...(summary.destroyed === undefined ? [] : [`  ✓ Destroyed ${plain(summary.app)} · kept ${summary.destroyed.kept.length}`]),
     ...(summary.state === "deleting" && summary.destroyed?.deleting !== undefined ? [`    Azure is still deleting the resource group ${plain(summary.destroyed.deleting.name)}`] : []),
-    ...(error === undefined ? [] : [`  ✗ ${plain(error.message)} (${error.code})`, `    ${plain(error.hint ?? `run azine ${summary.operation}`)}`]),
+    ...(error === undefined ? [] : [`  ✗ ${plain(error.message)} (${error.code})`, `    ${plain(error.hint ?? `run azine ${summary.operation}`)}`, ...partialLines(summary)]),
     ...(running ? [`    follow it: azine status ${summary.deployId} --follow`] : []),
     `    log ${log}`,
   ];

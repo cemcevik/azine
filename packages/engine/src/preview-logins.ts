@@ -1,8 +1,9 @@
-import { appTagged, applyLoginDestroy, callbackUri, domainOf, findRegistration, notOwnedMarked, previewCallbackOf, projectRegistrations, registrationId, registrationStateOf } from "./easy-auth.ts";
+import { appTagged, applyLoginDestroy, callbackHost, callbackUri, domainOf, findRegistration, notOwnedMarked, previewCallbackOf, projectRegistrations, registrationId, registrationStateOf } from "./easy-auth.ts";
 import { isRequestDenied } from "./graph/client.ts";
 import { needsLogin } from "./login-plan.ts";
 import { targetOfKind } from "./target.ts";
 
+import type { PreviewNames } from "./resource-names.ts";
 import type { ArmClient } from "./arm/client.ts";
 import type { DestroyPlan } from "./destroy.ts";
 import type { Application, Leftovers } from "./easy-auth.ts";
@@ -96,6 +97,14 @@ export async function planPreviewLogins(
 
     if (own === null) continue;
 
+    const had = registrations.find((entry) => entry.found.appId === own.appId);
+
+    // One that several Apps' Previews share: one row for all of them.
+    if (had !== undefined) {
+      if (!had.apps.includes(app.app)) had.apps.push(app.app);
+      continue;
+    }
+
     registrations.push({
       found: own,
       madeByAzine: app.brought === undefined,
@@ -148,10 +157,9 @@ export async function planPreviewLogins(
  */
 function withProductionDomains(leftovers: Leftovers, uris: string[]): Leftovers {
   const domains = uris.flatMap((uri) => {
-    const host = /^https:\/\/([^/]+)\/\.auth\/login\/aad\/callback$/.exec(uri)?.[1] ?? "";
-    const dot = host.indexOf(".");
+    const host = callbackHost(uri);
 
-    return dot > 0 && leftovers.production.has(host.slice(0, dot)) ? [host.slice(dot + 1)] : [];
+    return host !== null && leftovers.production.has(host.label) ? [host.domain] : [];
   });
 
   return { ...leftovers, domains: new Set([...leftovers.domains, ...domains]) };
@@ -161,16 +169,17 @@ function withProductionDomains(leftovers: Leftovers, uris: string[]): Leftovers 
  * What tells a gone Preview's callback in a prune:
  * the domains the Previews still there are served on and their hosts,
  * from what `readPreviews` gives, and production's App names (each App's
- * Container App name, `production`). Built here so a dashboard's prune
- * needs nothing of the CLI's.
+ * own resource's name, `production`), and how the Project names a Preview's
+ * Apps. Built here so a prune needs nothing of the CLI's.
  */
-export function previewLeftovers(previews: { apps: { url: string | null }[] }[], production: string[]): Leftovers {
+export function previewLeftovers(previews: { apps: { url: string | null }[] }[], production: string[], names: PreviewNames): Leftovers {
   const served = previews.flatMap((row) => row.apps.map((app) => app.url));
 
   return {
     domains: new Set(served.flatMap((url) => domainOf(url) ?? [])),
     production: new Set(production),
     living: new Set(served.flatMap((url) => (url === null ? [] : [new URL(url).host]))),
+    names,
   };
 }
 
@@ -198,7 +207,7 @@ export async function previewHosts(arm: ArmClient, plan: DestroyPlan): Promise<P
     own.map(async (item) => {
       const status = await targetOfKind(item.kind)?.status(arm, item.id);
 
-      return { app: item.app ?? item.name, host: status?.url === null || status?.url === undefined ? null : new URL(status.url).host };
+      return { app: item.app ?? item.name, host: status?.host ?? null };
     }),
   );
 }

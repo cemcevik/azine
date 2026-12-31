@@ -5,6 +5,7 @@ import type { CommandDefinition, Flag } from "./command-definition.ts";
 
 import { accessCommands } from "./commands/access.ts";
 import { appCommands, jobCommands, settingsCommands } from "./commands/apps.ts";
+import { defaultsCommands } from "./commands/defaults.ts";
 import { choicesCommands, deployCommands } from "./commands/deploy.ts";
 import { ciCommands } from "./commands/ci.ts";
 import { destroyCommands } from "./commands/destroy.ts";
@@ -13,6 +14,7 @@ import { loginCommands } from "./commands/login.ts";
 import { previewCommands } from "./commands/preview.ts";
 import { skillCommands } from "./commands/skill.ts";
 import { telemetryCommands } from "./commands/telemetry.ts";
+import { templateCommands } from "./commands/template.ts";
 
 /** Flags every command takes. */
 export const globalFlags: readonly Flag[] = [
@@ -56,7 +58,9 @@ export const commands = {
   ...appCommands,
   ...previewCommands,
   ...ciCommands,
+  ...templateCommands,
   ...settingsCommands,
+  ...defaultsCommands,
   ...telemetryCommands,
   ...skillCommands,
 } as const satisfies Record<string, CommandDefinition>;

@@ -9,7 +9,7 @@ export type Flag = {
   /** Placeholder for the flag's value, such as `<id>`; absent for a boolean flag. */
   value?: string;
   description: string;
-  /** Parsed but not shown in help: a name reserved for a later release. */
+  /** Parsed but not shown in help. */
   hidden?: true;
   /** A login flag that only means something with --service-principal. */
   servicePrincipalOnly?: true;
@@ -42,8 +42,7 @@ export type Positional = {
 export type Access = "read-only" | "writes" | "destructive";
 
 /**
- * A part of a command's help past its lead, under a heading of its own (a
- * description of one paragraph had grown to 900 words). Each
+ * A part of a command's help past its lead, under a heading of its own. Each
  * entry of `body` is a paragraph, or a list item when it starts with "- ".
  */
 export type Section = { heading: string; body: readonly string[] };

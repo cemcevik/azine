@@ -3,9 +3,8 @@
 // way a change is made from its Target's read (`env-apply.ts` reads them) and
 // never calls Azure. `env set` and `env rm` change keys the caller names; a
 // push diffs the files' keys against Azure and the record (`envDiff`,
-// `envPush`) and writes the keys its caller selects: env push, later its
-// checklist and the dashboard. A deploy only names the keys the files have
-// and Azure lacks (`envMissing`).
+// `envPush`) and writes the keys its caller selects. A deploy only names the
+// keys the files have and Azure lacks (`envMissing`).
 
 import { z } from "zod";
 
@@ -42,8 +41,9 @@ export type AzureEnv = {
  * A key as `env list` shows it: when and by whom azine last wrote it (null
  * for one it never wrote), and whether its value changed in Azure since.
  * All three null when the secret values can't be read. Never its value.
+ * `addressOf`: the App whose address the key stands for in azine.json.
  */
-export type EnvListed = { name: string; writtenAt: string | null; writtenBy: EnvWriter | null; changedInAzure: boolean | null };
+export type EnvListed = { name: string; writtenAt: string | null; writtenBy: EnvWriter | null; changedInAzure: boolean | null; addressOf?: string };
 
 /** Keys to set to these values and keys to delete, as `env set` and `env rm` name them. */
 export type EnvEdit = { set: EnvValue[]; remove: string[] };
@@ -321,8 +321,8 @@ export async function envPush(azure: AzureEnv, files: EnvValue[], choices: EnvPu
 }
 
 /**
- * A push's choices made before a checklist is shown (a CLI's flags; none
- * for the dashboard): `keys` is null when the checklist asks which rows to push.
+ * A push's choices made before a checklist is shown (the CLI's flags): `keys` is
+ * null when the checklist asks which rows to push.
  */
 export type EnvPushGiven = Omit<EnvPushChoices, "keys"> & { keys: EnvPushChoices["keys"] | null };
 

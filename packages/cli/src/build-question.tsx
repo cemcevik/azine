@@ -1,17 +1,17 @@
-import { registryName } from "@azine/engine";
+import { AzineError, registryName } from "@azine/engine";
 
 import { buildLocationLabels, cantBuildHere, tasksIn } from "./build/choice.ts";
 import { cantBuildInAzure, tasksRefusalAt } from "./build/no-tasks.ts";
 import { dockerVersion, nothingCreated } from "./deploy-screens.tsx";
 import { Dim, Line } from "./tui/look.tsx";
-import { answerLabelWidth, choose } from "./tui/questions.tsx";
+import { answerLabelWidth, askQuestions } from "./tui/questions.tsx";
 
 import type { BuildChoice } from "./deploy-state.ts";
 import type { DockerLookup } from "./build/docker.ts";
 import type { TasksRefusal } from "./build/no-tasks.ts";
 import type { Invocation } from "./cli.ts";
 import type { FirstDeployAnswers, FirstDeployStart } from "./deploy-screens.tsx";
-import type { Question, Settled } from "./tui/questions.tsx";
+import type { Question, Settled, Trail, WentBack } from "./tui/questions.tsx";
 
 // Where the container image is built: "Build the image" among a first deploy's questions, or on its
 // own when nothing else is asked, and its `✓` line. Then, for a build on
@@ -51,6 +51,9 @@ function buildOptions(docker: DockerLookup, registry: string, tasks: TasksRefusa
 
   return { options: [local, remote], start: refused === null || tasks !== null ? ("local" as const) : ("remote" as const), docker: local.detail };
 }
+
+/** The build question's answer, where it is asked on its own. */
+export type BuildAnswer = { location?: BuildChoice["location"] };
 
 const buildTitle = { title: buildLabel, subtitle: "where the container image is built" };
 
@@ -111,20 +114,20 @@ export function recipeQuestion(start: FirstDeployStart): Question<FirstDeployAns
 /**
  * The build question on its own, when no other question is asked: a
  * linked Project's first deploy from this machine, or flags that answer
- * every other question. Before the
- * Plan, with no way back; ctrl+c leaves with nothing created.
+ * every other question. ctrl+c leaves with nothing created.
  */
-export async function askBuildAlone(invocation: Invocation, docker: DockerLookup, registry: string, tasks: TasksRefusal | null): Promise<BuildChoice["location"]> {
+export async function askBuildAlone(invocation: Invocation, docker: DockerLookup, registry: string, tasks: TasksRefusal | null, trail: Trail<BuildAnswer>, leave: WentBack | undefined): Promise<BuildChoice["location"]> {
   const offered = buildOptions(docker, registry, tasks);
 
-  return choose<BuildChoice["location"]>(
-    invocation.io,
-    {
-      ...buildTitle,
-      options: offered.options.map(({ key, ...option }) => ({ value: key, ...option })),
-      start: offered.options.findIndex((option) => option.key === offered.start),
-      answered: (location) => <BuildLine location={location} detail={{ docker: offered.docker, registry }} />,
-    },
-    nothingCreated(),
-  );
+  const question: Question<BuildAnswer> = {
+    id: "build",
+    reading: "",
+    ask: () => Promise.resolve({ choose: { ...buildTitle, start: offered.start, options: offered.options.map((option) => ({ ...option, answer: () => ({ answers: { location: option.key }, line: <BuildLine location={option.key} detail={{ docker: offered.docker, registry }} /> }) })) } }),
+  };
+
+  const { location } = await askQuestions<BuildAnswer>(invocation.io, {}, [question], nothingCreated(), trail, leave);
+
+  if (location === undefined) throw new AzineError("INTERNAL_ERROR", "The build question was left without an answer");
+
+  return location;
 }

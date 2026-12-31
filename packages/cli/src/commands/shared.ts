@@ -3,7 +3,7 @@
 
 import type { ErrorCode } from "@azine/engine";
 
-import type { Flag } from "../command-definition.ts";
+import type { Flag, Notice } from "../command-definition.ts";
 
 /**
  * Flags that pick the login, on every command that calls Azure. They come
@@ -60,12 +60,13 @@ export const loginErrors = {
 
 
 /**
- * The hint of the code every command that reads azine.json can return;
- * the error's own hint names the version CI deploys with
+ * The hints of the codes every command that reads azine.json can return;
+ * FORMAT_NEWER's own hint names the version CI deploys with
  * when the workflow pins one newer than this azine.
  */
 export const formatErrors = {
   FORMAT_NEWER: "update azine (to details.ciVersion or newer, if it is set), then run the same command again",
+  LOCAL_FILE_MISSING: "if details.restorable is true, run azine template --restore: azine.local.json is gone from the folder, and azine kept a copy of it (details.projects). If details.mainCheckout is set, the folder is a git worktree that had a copy of its own, and the main checkout deploys that other Project: ask your user before you use it with --restore --project-id. To set up a new copy instead, run azine deploy --new-copy. In CI, the GitHub secret AZINE_LOCAL_FILE is missing or empty: run azine ci update on a computer that has azine.local.json, then run the job again. azine changed nothing",
 } as const satisfies Partial<Record<ErrorCode, string>>;
 
 /**
@@ -91,3 +92,23 @@ export const ownershipErrors = {
 export const ciRoleOutdatedHint =
   "ask an Owner of the Project's groups to run azine ci update, then run the workflow again. In CI, the CI role, the CI identity's assignment or one of its built-in roles outside its group lacks what this azine needs (details.missing, details.role). azine changed nothing";
 
+
+/** The notices of a command that writes a Template's `azine.local.json`. */
+/** Notice `local-file-completed` of the commands that save CI's copy of the local file. */
+export const localFileCompletedNotice: Notice = { kind: "local-file-completed", when: "`azine.local.json` lacked Apps, or the sign-in of Apps, that a teammate deployed. azine found them in Azure and added them to the file. `apps` lists them." };
+
+/** Notice `ci-copy-gone` of the same commands. */
+export const ciCopyGoneNotice: Notice = { kind: "ci-copy-gone", when: "Someone deleted the GitHub secret `AZINE_LOCAL_FILE`, and azine saves `azine.local.json` there again. The deleted copy was possibly newer than your file. `file` names it." };
+
+/** The flag that lets a save replace GitHub secrets that azine can't tell are this Project's, or as old as this file. */
+export const replaceSecretsFlag: Flag = {
+  name: "replace-secrets",
+  description:
+    "For a Template: replace the GitHub secrets also if they possibly belong to a different Project, or if CI's copy of `azine.local.json` is possibly newer than yours. Without the flag, azine asks at a terminal, and elsewhere the command fails with `GITHUB_SECRETS_IN_USE` or `LOCAL_FILE_OUTDATED`. `--yes` does not include it",
+};
+
+export const localFileNotices: readonly Notice[] = [
+  { kind: "local-file-changed", when: "The command changed `azine.local.json`, in a Project that is a Template. Your team's copies of the file are now out of date. `file` names it." },
+  { kind: "local-file-tracked", when: "git tracks `azine.local.json`, so a commit would publish where the Project is deployed. `command` takes the file out of git." },
+  { kind: "azure-details-removed", when: "`azine.json` of a Template had Azure details in it again, for example after a merge from an older branch. azine did not use them and removed them. `fields` lists them. Commit `azine.json`." },
+];

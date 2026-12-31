@@ -3,7 +3,7 @@ import {
   AzineError,
   apiVersions,
   appNameProblem,
-  appNameRule,
+  appNameRule, proposedNameChoice,
   containerApp,
   madeForProject,
   defaultTarget,
@@ -23,17 +23,18 @@ import { armDeps } from "./deps.ts";
 import { wrap } from "./help.ts";
 import { inUseOf } from "./login/logins.ts";
 import { registrationReason } from "./deploy-state.ts";
-import { grantedOn, jobWhen, newRegistryName, planLabel, planLabelWidth, pullDetail, withoutRoles } from "./tui/kinds.ts";
+import { approvalLabel, approvalWords } from "./sign-in-approval.ts";
+import { grantedOn, jobWhen, newRegistryName, planLabel, planLabelWidth, pullDetail, pullRole, withoutRoles } from "./tui/kinds.ts";
 import { CiSectionLines, ciSectionHasRows } from "./ci-init-screens.tsx";
 import { shownPath } from "./tui/fit.ts";
-import { ask, Cancelled, clearScreen, columnsNow, Dim, FitRow, Hints, holdAboveQuestion, Key, Line, lineCount, printLines, Styled, takeBack, useCancel, useColumns, whileWorking, WholeRow } from "./tui/look.tsx";
-import { driftConflictReason, driftTakenReason, environmentForJobs, forcedResetReason, isLoginGrant, plain, plural, nameOf } from "@azine/engine";
+import { ask, Cancelled, columnsNow, Dim, FitRow, Hints, holdAboveQuestion, Key, Line, lineCount, printLines, Styled, useCancel, useColumns, whileWorking, WholeRow } from "./tui/look.tsx";
+import { addressReason, retagWords, signInKeysReason, tagsCreated, driftConflictReason, driftTakenReason, environmentForJobs, forcedResetReason, isLoginGrant, plain, plural, nameOf } from "@azine/engine";
 import { keptRow, replacedRow, resetRow, takenRow } from "./deploy-drift.ts";
 import { planReason } from "./drift-words.ts";
-import { AnswerLine, answerLabelWidth, askQuestions, choose, confirm, confirmOrBack, wentBackLine } from "./tui/questions.tsx";
+import { AnswerLine, answerLabelWidth, askOrBack, askQuestions, chooseOrBack, confirm, confirmOrBack, wentBackLine } from "./tui/questions.tsx";
 import { AppsPicker, packageCommandQuestions, startingSchedule } from "./apps-question.tsx";
 import { buildQuestion, recipeQuestion } from "./build-question.tsx";
-import { fromFlag, accountQuestion, subscriptionQuestion, groupQuestion, environmentQuestion, regionQuestion, registryQuestion, privateRegistryQuestion, vnetQuestion, rangeQuestion } from "./azure-questions.tsx";
+import { accountQuestion, environmentQuestion, firstRegionQuestion, fromFlag, groupQuestion, privateRegistryQuestion, rangeQuestion, regionQuestion, registryQuestion, subscriptionQuestion, vnetQuestion } from "./azure-questions.tsx";
 
 import type { BuildDecision, ChosenBuild } from "./build/choice.ts";
 import type { BuildRecipe, FunctionsRecipe, RailpackCommands } from "./build/detect.ts";
@@ -43,12 +44,16 @@ import type { Invocation } from "./cli.ts";
 import type { BuildChoice, DeployNotice } from "./deploy-state.ts";
 import type { Listed, Login, LoginSourceName } from "./login/logins.ts";
 import type { MachineState } from "./machine-state.ts";
-import type { NameCheck, Question, Settled, Trail } from "./tui/questions.tsx";
-import type { Finish } from "./tui/look.tsx";
+import type { Turn } from "./tui/question-groups.ts";
+import type { NameCheck, Question, Settled, Trail, WentBack } from "./tui/questions.tsx";
+import type { Finish, WentBackOver } from "./tui/look.tsx";
 import type { AppChange, AppsKept, AppsPicked, JobChange, PickedRow } from "./apps-question.tsx";
-import type { Access, AppWorkspace, ChoiceName, Drift, EnvFileText, EnvSummary, KeyScopes, Plan, PlanItem, RegistrationItem, ShownIn, Stage, Tags, TargetName } from "@azine/engine";
+import type { Access, AppWorkspace, ChoiceName, CreatedTags, Drift, EnvFileText, EnvSummary, FoundLibrary, KeyScopes, Plan, PlanItem, RegistrationItem, ShownIn, Stage, Tags, TargetName, Naming } from "@azine/engine";
 import type { ReactNode } from "react";
 import type { GivenRegistration } from "./deploy-logins.tsx";
+import type { AddressAnswers } from "./deploy-addresses.tsx";
+import type { EnvValueAnswers } from "./deploy-env-values.tsx";
+import type { TagAnswers } from "./deploy-tags.tsx";
 import type { CiAnswers } from "./ci-init.ts";
 import type { CiSection } from "./ci-init-screens.tsx";
 import type { LogEntry } from "./deploy-log.ts";
@@ -64,15 +69,15 @@ import type { LogEntry } from "./deploy-log.ts";
  * `route`: what the folder is and where it goes, as the App and Hosted on lines say it.
  * `path`: the App's folder from the Project's root (`.` when absent: the folder azine runs in).
  */
-export type DetectedBuild = { app: string; docker: DockerLookup; location: BuildChoice["location"] | null; recipe: BuildRecipe; route: AppRoute; path?: string; libraries?: string[] };
+export type DetectedBuild = { app: string; docker: DockerLookup; location: BuildChoice["location"] | null; recipe: BuildRecipe; route: AppRoute; path?: string; libraries?: FoundLibrary[] };
 
-/** A line for each workspace library a first deploy skipped, under Detected. */
-function skippedLines(libraries: string[] | undefined) {
-  return (libraries ?? []).map((path) => (
+/** A line for each library a first deploy skipped, under Detected. */
+function skippedLines(libraries: FoundLibrary[] | undefined) {
+  return (libraries ?? []).map(({ path, language }) => (
     <Line key={path} mark="skipped">
       <Dim>{"skipped".padEnd(11)}</Dim>
-      {`${path}  `}
-      <Dim>library: no start script</Dim>
+      {`${path === "." ? "/" : path}  `}
+      <Dim>{language === "dotnet" ? ".NET library" : "library: no start script"}</Dim>
     </Line>
   ));
 }
@@ -130,13 +135,13 @@ function PlanRow({ lead, children }: { lead?: number; children: ReactNode }) {
   );
 }
 
-/** `✓ Logins 3 on this machine · this Project hasn't picked one yet`: the Account question comes after the Detected summary. */
-export function printLoginsLine(invocation: Invocation, count: number): void {
+/** `✓ Logins 3 on this machine · this Project hasn't picked one yet`: the Account question comes after the Detected summary. `seeing`: only those that see `--subscription`'s are counted. */
+export function printLoginsLine(invocation: Invocation, count: number, seeing: boolean): void {
   printLines(
     invocation.io,
     <Line mark="ok">
       <Dim>{"Logins".padEnd(answerLabelWidth)}</Dim>
-      {`${count} on this machine `}
+      {`${count} on this machine ${seeing ? "see the subscription " : ""}`}
       <Dim>· this Project hasn't picked one yet</Dim>
     </Line>,
   );
@@ -155,15 +160,19 @@ function functionsBuildSource(recipe: FunctionsRecipe): string {
  * goes to Azure Functions built with npm, or to Container Apps where
  * Railpack uses that lockfile.
  */
-export async function askLockfileTarget(invocation: Invocation, app: string, lockfile: string): Promise<TargetName> {
-  return choose<TargetName>(
+export async function askLockfileTarget(invocation: Invocation, app: string, lockfile: string, { leave, before }: Turn<TargetName>): Promise<TargetName> {
+  const options = lockfileOptions(lockfile).map(({ key, ...option }) => ({ value: key, ...option }));
+
+  return chooseOrBack<TargetName>(
     invocation.io,
     {
       title: lockfileTitle(app, lockfile),
-      options: lockfileOptions(lockfile).map(({ key, ...option }) => ({ value: key, ...option })),
+      options,
+      start: Math.max(0, options.findIndex((option) => option.value === before)),
       answered: (value) => lockfileLine(app, lockfile, value),
     },
     nothingCreated(),
+    leave,
   );
 }
 
@@ -192,11 +201,11 @@ function lockfileLine(app: string, lockfile: string, target: TargetName) {
 }
 
 /**
- * The Stage question (approved 2026-11-25): a plain deploy at a terminal on a branch other than git's
+ * The Stage question: a plain deploy at a terminal on a branch other than git's
  * default one, Preview first so ⏎ alone never replaces production.
  */
-export async function askStage(invocation: Invocation, branch: string, previewGroup: string): Promise<"preview" | "production"> {
-  return choose<"preview" | "production">(
+export async function askStage(invocation: Invocation, branch: string, previewGroup: string, { leave, before }: Turn<"preview" | "production">): Promise<"preview" | "production"> {
+  return chooseOrBack<"preview" | "production">(
     invocation.io,
     {
       title: `Deploy ${plain(branch)} as a Preview, or to production?`,
@@ -204,9 +213,11 @@ export async function askStage(invocation: Invocation, branch: string, previewGr
         { value: "preview", label: "Preview", detail: `its own Apps in ${plain(previewGroup)}; production stays as it is` },
         { value: "production", label: "Production", detail: "replaces what users see" },
       ],
+      start: before === "production" ? 1 : 0,
       answered: (value) => stageLine(value === "preview" ? `Preview of ${plain(branch)}` : "production"),
     },
     nothingCreated(),
+    leave,
   );
 }
 
@@ -227,7 +238,7 @@ function stageLine(stage: string, note?: string) {
 }
 
 /** One App of a first deploy as its questions route it: its folder from the root, its detected name and Route, and the lockfile the lockfile question asks about (null for none). */
-type AppTarget = { path: string; name: string; route: AppRoute; lockfile: string | null };
+export type AppTarget = { path: string; name: string; route: AppRoute; lockfile: string | null };
 
 /** The Route a "Change…" answer gives an App: to the Target its Hosted on row picked, else as detected. */
 function routeOfChange(route: AppRoute, change: AppChange | undefined): AppRoute {
@@ -235,12 +246,12 @@ function routeOfChange(route: AppRoute, change: AppChange | undefined): AppRoute
 }
 
 /** Where the App in folder `path` goes by a first deploy's answers so far: its Hosted on pick, else its lockfile answer; undefined when neither sends it anywhere, so detection's Target stands. */
-export function answeredTarget(answers: FirstDeployAnswers | null, path: string): TargetName | undefined {
+export function answeredTarget(answers: ProjectAnswers | null, path: string): TargetName | undefined {
   return answers?.changes?.[path]?.target ?? answers?.targets?.[path];
 }
 
 /** Whether an App the deploy takes goes to Container Apps by the answers so far (every App found until the Apps question ticks some). */
-export function someContainerApp(start: FirstDeployStart, answers: FirstDeployAnswers): boolean {
+export function someContainerApp(start: Pick<FirstDeployStart, "routes" | "functionsOnly">, answers: ProjectAnswers): boolean {
   if (start.routes === undefined) return start.functionsOnly !== true;
 
   return start.routes.some((app) => (answers.ticked === undefined || answers.ticked.includes(app.path)) && targetNamed(answeredTarget(answers, app.path) ?? app.route.target).runsImage);
@@ -267,7 +278,7 @@ function forContainerApps(start: FirstDeployStart, question: Question<FirstDeplo
  * The lockfile question in the first deploy's flow: asked for an App the deploy takes whose Hosted on row picked
  * nothing, as a choice whose esc goes back to the question before it.
  */
-function lockfileQuestion(app: AppTarget & { lockfile: string }): Question<FirstDeployAnswers> {
+export function lockfileQuestion<T extends ProjectAnswers>(app: AppTarget & { lockfile: string }): Question<T> {
   return {
     id: `lockfile-${app.path}`,
     reading: "",
@@ -278,7 +289,7 @@ function lockfileQuestion(app: AppTarget & { lockfile: string }): Question<First
 
       const name = change?.name ?? app.name;
 
-      const settle = (target: TargetName): Settled<FirstDeployAnswers> => ({ answers: { ...answers, targets: { ...answers.targets, [app.path]: target } }, line: lockfileLine(name, app.lockfile, target) });
+      const settle = (target: TargetName): Settled<T> => ({ answers: { ...answers, targets: { ...answers.targets, [app.path]: target } }, line: lockfileLine(name, app.lockfile, target) });
 
       return Promise.resolve({ choose: { title: lockfileTitle(name, app.lockfile), options: lockfileOptions(app.lockfile).map((option) => ({ ...option, answer: () => settle(option.key) })) } });
     },
@@ -348,13 +359,12 @@ function dockerLine(docker: DockerLookup, location: BuildChoice["location"] | nu
 
 /**
  * The Detected summary before a first deploy of several Apps (the Apps
- * question's rows win over a block per App): the lines
- * the Apps share, once; each App's framework and port are its row of the
- * Apps question that follows. The build and Hosted on lines only when
- * every App goes to Container Apps; else each App's row of the Apps
- * question shows its Target.
+ * question's rows stand in for a block per App): the lines the Apps share,
+ * once; each App's framework and port are its row of the Apps question that
+ * follows. The build and Hosted on lines only when every App goes to Container
+ * Apps; else each App's row of the Apps question shows its Target.
  */
-export function printDetectedApps(invocation: Invocation, detected: Pick<DetectedBuild, "docker" | "location" | "libraries">, containerApps: boolean): void {
+export function printDetectedApps(invocation: Invocation, detected: Pick<DetectedBuild, "docker" | "location" | "libraries">, containerApps: boolean, listed: readonly string[] = []): void {
   printLines(
     invocation.io,
     <Box flexDirection="column">
@@ -363,6 +373,14 @@ export function printDetectedApps(invocation: Invocation, detected: Pick<Detecte
         <Styled bold>Detected</Styled>
         <Dim>{"  in ./"}</Dim>
       </Row>
+      {/* A copy's, which no question lists. */}
+      {listed.length > 0 && (
+        <Line mark="ok">
+          <Dim>{"Apps".padEnd(11)}</Dim>
+          {`${plain(listed.join(", "))}  `}
+          <Dim>from azine.json</Dim>
+        </Line>
+      )}
       {containerApps && dockerLine(detected.docker, detected.location)}
       {containerApps && (
         <Line mark="step">
@@ -378,6 +396,17 @@ export function printDetectedApps(invocation: Invocation, detected: Pick<Detecte
 
 /** The Detected summary before a first deploy's questions: the App, how it is built, the Docker it builds on, where it runs. */
 export function printDetected(invocation: Invocation, detected: DetectedBuild): void {
+  printDetectedWith(invocation, detected, buildLines(detected));
+}
+
+/** The same where nothing is built: the App, and where it runs. */
+export function printDetectedAlone(invocation: Invocation, detected: DetectedApp): void {
+  printDetectedWith(invocation, detected, []);
+}
+
+type DetectedApp = Pick<DetectedBuild, "app" | "path" | "route" | "libraries">;
+
+function printDetectedWith(invocation: Invocation, detected: DetectedApp, build: ReactNode[]): void {
   const notice = genericNotice(detected.route);
 
   printLines(
@@ -394,7 +423,7 @@ export function printDetected(invocation: Invocation, detected: DetectedBuild): 
         {`${plain(detected.app)}  `}
         <Dim>{`${shownPath(detected.path ?? ".")} · ${frameworkLabel(detected.route)}`}</Dim>
       </Line>
-      {...buildLines(detected)}
+      {...build}
       {/* The Route line: where the App goes, and why. */}
       <Line mark="step">
         <Dim>{"Hosted on".padEnd(11)}</Dim>
@@ -436,12 +465,8 @@ async function subscriptionName(arm: ArmClient, subscription: string): Promise<s
  * <subscription> · <group> · <region>`; the one-line Detected follows once
  * the build is known (`printLinkedApp`), after the saved-Route question when asked.
  */
-export async function printLinked(invocation: Invocation, arm: ArmClient, stage: { subscription: string; resourceGroup: string; region: string }): Promise<void> {
-  const [name, regions] = await whileWorking(
-    invocation.io,
-    "Reading the linked subscription…",
-    Promise.all([subscriptionName(arm, stage.subscription), regionNames(arm, stage.subscription).catch(() => new Map<string, string>())]),
-  );
+export async function printLinked(invocation: Invocation, namesOf: Promise<LinkedNames>, stage: { resourceGroup: string; region: string }): Promise<void> {
+  const [name, regions] = await whileWorking(invocation.io, "Reading the linked subscription…", namesOf);
 
   printLines(
     invocation.io,
@@ -485,25 +510,25 @@ function commandShown(app: AppRoute, field: "startCommand" | "buildCommand", com
   return command ?? (field === "startCommand" ? defaultStartShown(app) : "Railpack's default");
 }
 
-/** Switch's review: what the new detection gives, beside what is saved; ⏎ switches, esc keeps. */
-function SwitchReview({ disagreement, finish }: { disagreement: RouteDisagreement; finish: Finish<"keep" | "switch"> }) {
+/** Switch's review: what the new detection gives, beside what is saved; ⏎ switches, esc goes back to the question. */
+function SwitchReview({ disagreement, finish }: { disagreement: RouteDisagreement; finish: Finish<"back" | "switch"> }) {
   const { app, saved, detected, commands, envFiles } = disagreement;
-  const [answer, setAnswer] = useState<"keep" | "switch" | null>(null);
+  const [answer, setAnswer] = useState<"back" | "switch" | null>(null);
 
   useCancel(finish.cancel);
 
   useInput((_input, key) => {
     if (answer !== null) return;
 
-    const picked = key.return ? "switch" : key.escape ? "keep" : null;
+    const picked = key.return ? "switch" : key.escape ? "back" : null;
 
     if (picked === null) return;
 
     setAnswer(picked);
-    finish.done(picked);
+    finish.done(picked, picked === "back");
   });
 
-  if (answer !== null) return answer === "switch" ? <FrameworkLine shown={detected} note={switchedNote(saved)} /> : <FrameworkLine shown={saved} note={keptNote(disagreement)} />;
+  if (answer !== null) return answer === "switch" ? <FrameworkLine shown={detected} note={switchedNote(saved)} /> : null;
 
   const was = (before: string | undefined, after: string | undefined) => (before === undefined || before === after ? undefined : `was ${before}`);
 
@@ -536,7 +561,7 @@ function SwitchReview({ disagreement, finish }: { disagreement: RouteDisagreemen
           {note === undefined ? "" : <Dim>{plain(note)}</Dim>}
         </Row>
       ))}
-      <Hints>{`⏎ switch and save · esc keep ${routeName(saved)}`}</Hints>
+      <Hints>{"⏎ switch and save · esc back · ctrl+c cancel"}</Hints>
     </Box>
   );
 }
@@ -544,12 +569,25 @@ function SwitchReview({ disagreement, finish }: { disagreement: RouteDisagreemen
 /**
  * The saved-Route question at a terminal: a saved Route detection no longer
  * agrees with is a question, Keep first; Switch shows what changes, for ⏎
- * to switch or esc to keep. ctrl+c leaves with nothing created.
+ * to switch or esc to go back to the question, as going back to a Switch
+ * does to its review. ctrl+c leaves with nothing created.
  */
-export async function askSavedRoute(invocation: Invocation, disagreement: RouteDisagreement): Promise<"keep" | "switch"> {
+export async function askSavedRoute(invocation: Invocation, disagreement: RouteDisagreement, { leave, before }: Turn<"keep" | "switch">): Promise<"keep" | "switch"> {
+  const review = () => ask<"back" | "switch">(invocation.io, (finish) => <SwitchReview disagreement={disagreement} finish={finish} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? nothingCreated() : error));
+
+  if (before === "switch" && (await review()) === "switch") return "switch";
+
+  for (let start = before === "switch" ? 1 : 0; ; start = 1) {
+    if ((await keepOrSwitch(invocation, disagreement, start, leave)) === "keep") return "keep";
+
+    if ((await review()) === "switch") return "switch";
+  }
+}
+
+function keepOrSwitch(invocation: Invocation, disagreement: RouteDisagreement, start: number, leave: WentBack | undefined): Promise<"keep" | "switch"> {
   const { app, saved, detected } = disagreement;
 
-  const answer = await choose<"keep" | "switch">(
+  return chooseOrBack<"keep" | "switch">(
     invocation.io,
     {
       title: `${plain(app)} is saved as ${routeName(saved)}, but now looks like ${routeName(detected)}`,
@@ -557,14 +595,12 @@ export async function askSavedRoute(invocation: Invocation, disagreement: RouteD
         { value: "keep", label: `Keep ${routeName(saved)}`, detail: "as saved in azine.json" },
         { value: "switch", label: `Switch to ${routeName(detected)}`, detail: "review what changes" },
       ],
+      start,
       answered: (value) => (value === "keep" ? <FrameworkLine shown={saved} note={keptNote(disagreement)} /> : null),
     },
     nothingCreated(),
+    leave,
   );
-
-  if (answer === "keep") return "keep";
-
-  return ask<"keep" | "switch">(invocation.io, (finish) => <SwitchReview disagreement={disagreement} finish={finish} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? nothingCreated() : error));
 }
 
 /** `--redetect` at a terminal, when detection names another framework than the one saved: what it switches to. */
@@ -618,8 +654,34 @@ export function printLinkedApp(invocation: Invocation, detected: DetectedBuild):
   );
 }
 
+/** What the questions on the project alone build up: those that need nothing of Azure, which `azine template` asks of a folder nobody has deployed too. */
+export type ProjectAnswers = AddressAnswers & {
+  /** The new Project's name, as the person typed or kept it. */
+  project?: string;
+  /** The App's name, as the person typed or kept it. */
+  app?: string;
+  /** The Apps ticked in the Apps question, by path from the root, in their order: a first deploy of several. */
+  ticked?: string[];
+  /** What "Change…" set in the Apps question, by path: each App's name and commands. */
+  changes?: Record<string, AppChange>;
+  /** Whether the existing Environment picked is in a VNet; absent for a new one. */
+  environmentVnet?: boolean;
+  /** Whether the existing registry picked is private; absent for a new one. */
+  registryPrivate?: boolean;
+  /** The network questions' answers: absent where a flag, the Environment or the registry decided. */
+  network?: NetworkAsked;
+  /** Each App's answer to the login questions, by what it is asked as (`askedAs`). */
+  access?: Record<string, Access>;
+  /** The registration given for an App in the flow where the login may not create one, by what it is asked as. */
+  registrations?: Record<string, GivenRegistration>;
+  /** The lockfile question's answers, by the App's folder from the Project's root. */
+  targets?: Record<string, TargetName>;
+  /** The commands an Nx or Rush package's questions named, with no Apps question, by the App's folder from the Project's root. */
+  packageCommands?: Record<string, RailpackCommands>;
+};
+
 /** The answers a first deploy's questions build up. */
-export type FirstDeployAnswers = {
+export type FirstDeployAnswers = TagAnswers & EnvValueAnswers & ProjectAnswers & {
   login: Login;
   arm: ArmClient;
   /** The subscription, resource group, Environment and registry, as flags name them. */
@@ -627,13 +689,9 @@ export type FirstDeployAnswers = {
   subscriptionName?: string;
   /** A region picked from the list; absent when an existing group or Environment fixes it. */
   region?: string;
-  /** The App's name, as the person typed or kept it. */
-  app?: string;
-  /** The Apps ticked in the Apps question, by path from the root, in their order: a first deploy of several. */
-  ticked?: string[];
-  /** What "Change…" set in the Apps question, by path: each App's name and commands. */
-  changes?: Record<string, AppChange>;
-  /** The env files ticked for each App of several, by path, in its own env question. */
+  /** The region the names after it have, wherever it comes from. */
+  namesRegion?: string;
+  /** The env files ticked for each App of several, by what it is asked as, in its own env question. */
   envFiles?: Record<string, EnvFileText[]>;
   regionNames: Map<string, string>;
   groupExists?: boolean;
@@ -641,23 +699,9 @@ export type FirstDeployAnswers = {
   sharedWith: Partial<Record<"resource-group" | "environment" | "registry", string>>;
   /** The subscription's Container Apps, as the Environment question read them: the App resources a Shared registry's Project is named from. */
   apps?: { id: string; tags?: Tags | null | undefined }[];
-  /** Whether the existing Environment picked is in a VNet; absent for a new one. */
-  environmentVnet?: boolean;
-  /** Whether the existing registry picked is private; absent for a new one. */
-  registryPrivate?: boolean;
-  /** The network questions' answers: absent where a flag, the Environment or the registry decided. */
-  network?: NetworkAsked;
   /** Where the image is built, as decided or as the build question answered. */
   build?: ChosenBuild;
-  /** Each App's answer to the login questions, by its folder from the Project's root. */
-  access?: Record<string, Access>;
-  /** The registration given for an App in the flow where the login may not create one, by its folder. */
-  registrations?: Record<string, GivenRegistration>;
-  /** The lockfile question's answers, by the App's folder from the Project's root. */
-  targets?: Record<string, TargetName>;
-  /** The commands an Nx or Rush package's questions named, with no Apps question, by the App's folder from the Project's root. */
-  packageCommands?: Record<string, RailpackCommands>;
-  /** Each App's key scopes, asked in the flow after its env files, by its folder: absent where the grid wasn't asked there. */
+  /** Each App's key scopes, asked in the flow after its env files, by what it is asked as: absent where the grid wasn't asked there. */
   scopes?: Record<string, KeyScopes>;
   /** The CI questions' answers: absent where they weren't asked, null at a no. */
   ci?: CiAnswers | null;
@@ -667,7 +711,10 @@ export type FirstDeployAnswers = {
 export type NetworkAsked = { privateRegistry?: boolean; vnet?: boolean; addressRange?: string; rangeAsked?: boolean };
 
 /** The network flags, which answer the network questions: `--network`, `--subnet` (azine makes no VNet), `--address-range`, `--taken-range`. */
-export type NetworkFlags = { flag: "vnet" | "default" | undefined; subnet: boolean; addressRange: string | undefined; takenRanges: readonly string[] };
+export type NetworkFlags = { flag: "vnet" | "default" | undefined; /** `flag` is what a copy's azine.json asks for, not `--network`'s. */ inherited?: true; /** A copy's deploy: nothing of the network is asked, and what azine.json doesn't say is azine's default. */ copied?: true; subnet: boolean; addressRange: string | undefined; takenRanges: readonly string[] };
+
+/** What the questions on the project alone start from. */
+export type ProjectStart = Pick<FirstDeployStart, "project" | "appFlag" | "appsKept" | "routes" | "functionsOnly">;
 
 /** What a first deploy's questions start from. */
 export type FirstDeployStart = {
@@ -676,19 +723,29 @@ export type FirstDeployStart = {
   inUse: string | undefined;
   /** Answers already given as flags. */
   choices: Partial<Record<ChoiceName, string>>;
+  /** An Environment or registry ID from a flag that can't be used is asked about again: not with --yes, which refuses it. */
+  asksAgain: boolean;
   regionFlag: string | undefined;
   /** `--private-registry`: a new registry is Premium with public access off, with a Basic staging registry. */
   privateRegistry: boolean;
   network: NetworkFlags;
   timeZone: { name: string; region: string | undefined };
-  /** The App's name as detected (or given as --app), which the App question starts from. */
-  app: { detected: string; flag: string | undefined };
+  /** The new Project's name: the one azine proposes, which its question starts from, or `--project-name`'s. */
+  project: { proposed: string; flag: string | undefined; /** It is the name in a Template's azine.json. */ inherited?: boolean };
+  /** azine.json names the Apps already, a copy's: neither the Apps question nor the App's is asked. */
+  appsListed?: boolean;
+  /** The App's name as a flag gives it (`--name`, else `--app`): its question isn't asked. */
+  appFlag: { name: string; flag: "name" | "app" | "project-name" } | undefined;
   /** The Apps root detection found, when it found several: the Apps question asks which to deploy in place of the App question. */
   apps?: AppRow[];
   /** What the Apps question was left with, kept while the deploy asks, so going back to it finds it as it was. */
   appsKept?: AppsKept;
-  /** The Project's ID when this folder has one already (an interrupted first deploy, or --project-id): its own App's name isn't taken. */
-  projectId: string | undefined;
+  /** The Project's ID: its own App's name isn't taken, and a taken name's hash is of it. */
+  projectId: string;
+  /** How the Project's resources are named, from the answers so far. */
+  naming: (answers: FirstDeployAnswers) => Naming;
+  /** The region is asked before the resource group: the convention of its name, or the Environment's, has the region. */
+  regionFirst?: boolean;
   /** Where the image is built, or the build question to ask. */
   build: BuildDecision;
   /** Runs Railpack here once the build is placed here (a Railpack App; nothing otherwise). */
@@ -717,7 +774,7 @@ async function groupNameCheck(start: FirstDeployStart, answers: FirstDeployAnswe
   const subscription = answers.choices.subscription ?? "";
   const group = answers.choices["resource-group"] ?? "";
   const apps = read ? await answers.arm.list(`/subscriptions/${subscription}/resourceGroups/${group}/providers/Microsoft.App/containerApps`, apiVersions.containerApp, containerApp) : [];
-  const own = (tags: Tags | null | undefined) => start.projectId !== undefined && madeForProject(tags ?? {}, start.projectId);
+  const own = (tags: Tags | null | undefined) => madeForProject(tags ?? {}, start.projectId);
 
   return (name, other) => {
     const found = apps.find((app) => app.name.toLowerCase() === name);
@@ -727,42 +784,100 @@ async function groupNameCheck(start: FirstDeployStart, answers: FirstDeployAnswe
   };
 }
 
+/** The check of a name where nothing in Azure is read: the App name rule, then another App's of this Project (`other`). */
+function checkedApart(name: string, other: string | null): NameCheck {
+  return other === null ? checkedName(name, fitsRules) : { ok: false, message: other };
+}
+
 /** The waiting line while the group's Container Apps are read, for a typed name to be checked against. */
 const groupAppsReading = "Reading the group's Container Apps…";
 
-/** Whether the App name question reads the group's Container Apps: an App going to Container Apps, into a group that exists. A Function App's site name adds a hash to the App's, so no Container App's name can take it. */
-function readsGroupApps(start: FirstDeployStart, answers: FirstDeployAnswers): boolean {
-  return answers.groupExists === true && someContainerApp(start, answers);
+/** Why a Project's or an App's name can't be used, or `said` when it can. */
+function checkedName(name: string, said: string): NameCheck {
+  const problem = appNameProblem(name);
+
+  return problem === null ? { ok: true, message: `✓ ${said}` } : { ok: false, message: problem };
+}
+
+const fitsRules = "fits Azure's rules";
+
+/** The names a new Project's shared resources get from its own. */
+async function resourceNames(start: FirstDeployStart, answers: FirstDeployAnswers, project: string): Promise<string> {
+  const kinds = someContainerApp(start, answers) ? (["resource-group", "environment", "registry"] as const) : (["resource-group"] as const);
+  const choices = await Promise.all(kinds.map((kind) => proposedNameChoice(start.naming({ ...answers, project }), kind)));
+
+  // None yet where each has the region, which is asked next.
+  return choices.flatMap((choice) => (choice === null ? [] : [choice.name])).join(" · ") || fitsRules;
+}
+
+/** `✓ Project  shop  as detected`: the new Project's name, and where it is from. */
+export function projectLine(name: string, note: string): ReactNode {
+  return <AnswerLine label="Project" value={name} note={note} />;
+}
+
+/** Where the name azine proposes for a new Project is from: a Template's azine.json (`inherited`), or the folder. */
+export const proposedFrom = (inherited: boolean) => (inherited ? "from azine.json" : "as detected");
+
+/**
+ * The new Project's name, starting from the one azine proposes: what it
+ * shares among its Apps is named after it, and the check says how as it is
+ * typed (`namesOf`; null where no resource is about to be made). It keeps
+ * to the App name's rule, as the App's starts from it.
+ */
+export function projectQuestion<T extends ProjectAnswers>(start: ProjectStart, namesOf: ((answers: T, project: string) => Promise<string>) | null): Question<T> {
+  return {
+    id: "project",
+    reading: "",
+    ask(answers) {
+      const { proposed, flag } = start.project;
+      const settle = (name: string, note: string): Settled<T> => ({ answers: { ...answers, project: name }, line: projectLine(name, note) });
+
+      if (flag !== undefined) return Promise.resolve({ auto: settle(flag, fromFlag("project-name")) });
+
+      return Promise.resolve({
+        name: {
+          title: "Project name",
+          subtitle: "what azine names its resources after",
+          rule: appNameRule,
+          lowercase: true,
+          initial: proposed,
+          replaceOnType: true,
+          enter: "use",
+          check: async (name) => checkedName(name, (await namesOf?.(answers, name)) ?? fitsRules),
+          answer: (name) => settle(name, name === proposed ? proposedFrom(start.project.inherited === true) : start.project.inherited === true ? `azine.json says ${proposed}` : `detected ${proposed}`),
+        },
+      });
+    },
+  };
 }
 
 /**
- * The App's name, starting from the one detected (package.json's name or
- * the folder's): the Container App's name, and the start of its URL. A
- * name a Container App in the group already has is taken, unless that App
- * is this Project's own.
+ * The one App's name, starting from the Project's: the Container App's or
+ * Function App's name, and the start of its URL. No Azure is read yet: a
+ * name taken in the group gets a hash in the Plan.
  */
-function appQuestion(start: FirstDeployStart): Question<FirstDeployAnswers> {
+export function appQuestion<T extends ProjectAnswers>(start: ProjectStart): Question<T> {
   return {
     id: "app",
-    readingFor: (answers) => (someContainerApp(start, answers) ? groupAppsReading : ""),
-    async ask(answers) {
-      const settle = (name: string, note: string): Settled<FirstDeployAnswers> => ({ answers: { ...answers, app: name }, line: <AnswerLine label="App" value={name} note={note} /> });
+    reading: "",
+    ask(answers) {
+      const settle = (name: string, note?: string): Settled<T> => ({ answers: { ...answers, app: name }, line: <AnswerLine label="App" value={name} note={note} /> });
 
-      if (start.app.flag !== undefined) return { auto: settle(start.app.flag, fromFlag("app")) };
+      if (start.appFlag !== undefined) return Promise.resolve({ auto: settle(start.appFlag.name, fromFlag(start.appFlag.flag)) });
 
-      const checkName = await groupNameCheck(start, answers, readsGroupApps(start, answers));
-
-      return {
+      return Promise.resolve({
         name: {
           title: "App name",
-          subtitle: !someContainerApp(start, answers) ? "the start of the Function App's name and its URL" : "the Container App's name, and the start of its URL",
+          subtitle: `the ${someContainerApp(start, answers) ? "Container" : "Function"} App's name, and the start of its URL`,
           rule: appNameRule,
           lowercase: true,
-          initial: start.app.detected,
-          check: (name) => Promise.resolve(checkName(name, null)),
-          answer: (name) => settle(name, name === start.app.detected ? "as detected" : `detected ${start.app.detected}`),
+          initial: answers.project ?? start.project.proposed,
+          replaceOnType: true,
+          enter: "use",
+          check: (name) => Promise.resolve(checkedName(name, fitsRules)),
+          answer: (name) => settle(name),
         },
-      };
+      });
     },
   };
 }
@@ -783,6 +898,9 @@ export type AppRow = {
   rootBuild: boolean;
 };
 
+/** The names other resources have already, which an App's typed name is checked against: what the screen says while they are read, and the check. */
+type NamesTaken<T> = { reading: (answers: T) => ReactNode; check: (answers: T) => Promise<(name: string, other: string | null) => NameCheck> };
+
 /** A folder without a sign of a web server, in its Apps row and its Change screen: a JS workspace's package, or one whose Kind was set to web App. */
 const notWebServer = "doesn't look like a web server";
 
@@ -800,16 +918,15 @@ const looksLikeJobWords = "looks like a job";
  * has in the group) and against the Project's other Apps, and Railpack's
  * commands. Its line names each App ticked with its folder and what it is.
  */
-function appsQuestion(start: FirstDeployStart, rows: AppRow[], shown: ShownIn): Question<FirstDeployAnswers> {
+export function appsQuestion<T extends ProjectAnswers>(start: Pick<ProjectStart, "appsKept">, rows: AppRow[], shown: ShownIn, taken: NamesTaken<T> | null): Question<T> {
   const kept: AppsKept = start.appsKept ?? { ticked: null, changes: {}, at: 0 };
 
   return {
     id: "apps",
-    // Any App can be sent to Container Apps from here, so an existing group's Container Apps are read.
-    readingFor: (answers) => (someContainerApp(start, answers) || answers.groupExists === true ? groupAppsReading : ""),
+    readingFor: (answers) => taken?.reading(answers) ?? "",
     async ask(answers) {
       const pathWidth = Math.max(...rows.map((row) => shownPath(row.path).length)) + 2;
-      const checkName = await groupNameCheck(start, answers, answers.groupExists === true);
+      const checkName = (await taken?.check(answers)) ?? checkedApart;
 
       const check = (name: string, path: string, names: Record<string, string>): Promise<NameCheck> => {
         const other = Object.entries(names).find(([at, named]) => at !== path && named === name)?.[0];
@@ -860,7 +977,7 @@ function appsQuestion(start: FirstDeployStart, rows: AppRow[], shown: ShownIn): 
         };
       });
 
-      const settled = (ticked: string[], changes: Record<string, AppChange>): Settled<FirstDeployAnswers> => ({
+      const settled = (ticked: string[], changes: Record<string, AppChange>): Settled<T> => ({
         answers: { ...answers, ticked, changes },
         // A job says so with when it runs: `sync (sync/, job · 0 2 * * *)`.
         line: (
@@ -887,12 +1004,12 @@ function appsQuestion(start: FirstDeployStart, rows: AppRow[], shown: ShownIn): 
 
 /**
  * A first deploy's questions at a terminal, one at a time: account (with
- * several logins), subscription, resource group, Environment, region,
- * App name, registry, the network (a private registry, a VNet anyway, the
+ * several logins), the Project's name, its one App's, subscription, resource
+ * group, Environment, region, registry, the network (a private registry, a VNet anyway, the
  * VNet's range), where the image is built. A flag answers its question; a question with one possible
  * answer is shown as its `✓` line. ctrl+c leaves with nothing created.
  */
-export async function askFirstDeploy(invocation: Invocation, start: FirstDeployStart, last: Question<FirstDeployAnswers>[], trail: Trail<FirstDeployAnswers>): Promise<FirstDeployAnswers> {
+export async function askFirstDeploy(invocation: Invocation, start: FirstDeployStart, last: (answers: FirstDeployAnswers) => Question<FirstDeployAnswers>[], trail: Trail<FirstDeployAnswers>, leave: WentBack | undefined): Promise<FirstDeployAnswers> {
   const [first] = start.logins;
 
   if (first === undefined) throw new AzineError("INTERNAL_ERROR", "A first deploy's questions need a login");
@@ -901,7 +1018,7 @@ export async function askFirstDeploy(invocation: Invocation, start: FirstDeployS
 
   // Where each App goes is known from the Apps question and the lockfile question on: with one App, the lockfile question comes right after Detected; with several, the Apps question right after the resource group, each lockfile question after it.
   // A Project of Function Apps alone: no Environment or registry, built on Azure; it still gets the network question.
-  const lockfiles = (start.routes ?? []).flatMap((app) => (app.lockfile === null ? [] : [lockfileQuestion({ ...app, lockfile: app.lockfile })]));
+  const lockfiles = (start.routes ?? []).flatMap((app) => (app.lockfile === null ? [] : [lockfileQuestion<FirstDeployAnswers>({ ...app, lockfile: app.lockfile })]));
   const ifContainerApps = (question: Question<FirstDeployAnswers>) => forContainerApps(start, question);
   // No Container App: built on Azure, nothing asked.
   const onAzure = (answers: FirstDeployAnswers): FirstDeployAnswers => ({ ...answers, build: { choice: start.functionsBuild ?? { location: "remote", reason: "target" }, remember: false } });
@@ -911,27 +1028,34 @@ export async function askFirstDeploy(invocation: Invocation, start: FirstDeployS
     packageCommandQuestions<FirstDeployAnswers>(app.app, app.missing, (answers, field, command) => ({ ...answers, packageCommands: { ...answers.packageCommands, [app.path]: { ...answers.packageCommands?.[app.path], [field]: command } } })),
   );
 
+  // Any App can be sent to Container Apps from the Apps question, so an existing group's Container Apps are read.
+  const inGroup: NamesTaken<FirstDeployAnswers> = {
+    reading: (answers) => (someContainerApp(start, answers) || answers.groupExists === true ? groupAppsReading : ""),
+    check: (answers) => groupNameCheck(start, answers, answers.groupExists === true),
+  };
+
   const questions = [
     ...commands,
     ...(start.apps === undefined ? lockfiles : []),
     accountQuestion(invocation, start),
+    // The names first: what comes after is named from them. Several Apps keep the names azine detected.
+    projectQuestion<FirstDeployAnswers>(start, (answers, project) => resourceNames(start, answers, project)),
+    ...(start.apps === undefined && start.appsListed !== true ? [appQuestion<FirstDeployAnswers>(start)] : []),
     subscriptionQuestion(invocation, start),
+    ...(start.regionFirst === true ? [firstRegionQuestion(invocation, start)] : []),
     groupQuestion(start),
-    ...(start.apps === undefined ? [] : [appsQuestion(start, start.apps, { now: invocation.io.clock.now(), timeZone: invocation.io.clock.timeZone }), ...lockfiles]),
+    ...(start.apps === undefined ? [] : [appsQuestion<FirstDeployAnswers>(start, start.apps, { now: invocation.io.clock.now(), timeZone: invocation.io.clock.timeZone }, inGroup), ...lockfiles]),
     ifContainerApps(environmentQuestion(start)),
     regionQuestion(invocation, start),
-    // The App's name right after the region, before the registry.
-    ...(start.apps === undefined ? [appQuestion(start)] : []),
     ...[registryQuestion(start), privateRegistryQuestion(start)].map(ifContainerApps),
     // Asked with Function Apps alone too, as the Project's network question.
-    vnetQuestion(start),
+    vnetQuestion<FirstDeployAnswers>(start),
     rangeQuestion(start),
     forContainerApps(start, buildQuestion(invocation, start), onAzure),
     ifContainerApps(recipeQuestion(start)),
-    ...last,
   ];
 
-  return askQuestions(invocation.io, initial, questions, nothingCreated(), trail);
+  return askQuestions(invocation.io, initial, (answers) => [...questions, ...last(answers)], nothingCreated(), trail, leave);
 }
 
 /**
@@ -942,14 +1066,14 @@ export async function askFirstDeploy(invocation: Invocation, start: FirstDeployS
  * a VNet reaches one). The network stays the Project's: nothing asks it.
  * The build question comes after, on its own.
  */
-export async function askContainerAppsShared(invocation: Invocation, start: FirstDeployStart, trail: Trail<FirstDeployAnswers>): Promise<FirstDeployAnswers> {
+export async function askContainerAppsShared(invocation: Invocation, start: FirstDeployStart, trail: Trail<FirstDeployAnswers>, leave: WentBack | undefined): Promise<FirstDeployAnswers> {
   const [login] = start.logins;
 
   if (login === undefined) throw new AzineError("INTERNAL_ERROR", "The Environment's questions need a login");
 
   const initial: FirstDeployAnswers = { login, arm: new ArmClient(armDeps(invocation, login.credential), invocation.cloud), choices: { ...start.choices }, regionNames: new Map(), sharedWith: {}, groupExists: true };
 
-  return askQuestions(invocation.io, initial, [environmentQuestion(start), registryQuestion(start), privateRegistryQuestion(start)], nothingCreated(), trail);
+  return askQuestions(invocation.io, initial, [environmentQuestion(start), registryQuestion(start), privateRegistryQuestion(start)], nothingCreated(), trail, leave);
 }
 
 /** The logins a first deploy can ask between (those azine can sign in with now), and the one in use. */
@@ -1015,12 +1139,12 @@ function environmentJobReason(plan: Plan): string | null {
  * A Preview Plan's row: production's
  * Environment and registry as `production's`, the Preview group and
  * identity as every Preview's (a Function App Preview's own identity is
- * shown as any Plan's), the identity's AcrPull on its row, a new
+ * shown as any Plan's), the role it pulls with on its row, a new
  * Container App as scaling to zero. Null for a row shown as any Plan's.
  */
 function previewRow(plan: Plan, item: PlanItem, at: { label: string; port: number; nameWidth: number }): ReactNode {
   const registryName = plan.items.find((entry) => entry.kind === "registry")?.name ?? "";
-  const pullNew = plan.items.some((entry) => entry.kind === "pull-grant" && entry.action === "create");
+  const newPull = plan.items.find((entry) => entry.kind === "pull-grant" && entry.action === "create");
   const mark = item.action === "create" ? <Styled hue="green">{"+ "}</Styled> : item.action === "keep" ? <Dim>{"= "}</Dim> : null;
 
   const why =
@@ -1031,10 +1155,30 @@ function previewRow(plan: Plan, item: PlanItem, at: { label: string; port: numbe
           ? "for every Preview"
           : "every Preview's"
         : item.kind === "identity" && item.action !== "delete" && item.app === undefined
-          ? `every Preview's${pullNew ? ` · AcrPull on ${registryName}` : ""}`
+          ? `every Preview's${newPull === undefined ? "" : ` · ${pullRole(newPull) || "AcrPull"} on ${registryName}`}`
           : (item.kind === "env-holder" || item.kind === "holder-environment") && item.action !== "delete"
             ? (item.kind === "env-holder" ? holderWhy : holderEnvironmentWhy)
             : null;
+
+  // The role a new identity pulls with, and where, is never cut: the row goes on under its column.
+  if (why !== null && mark !== null && item.kind === "identity" && newPull !== undefined) {
+    return (
+      <WholeRow
+        head={
+          <>
+            {"  "}
+            {mark}
+            {at.label}
+            {item.name.padEnd(at.nameWidth)}
+          </>
+        }
+        lead={4 + at.label.length + at.nameWidth}
+        under={4}
+      >
+        {item.action === "keep" ? <Dim>{why}</Dim> : why}
+      </WholeRow>
+    );
+  }
 
   if (why !== null && mark !== null) {
     return (
@@ -1144,7 +1288,7 @@ function planRow(plan: Plan, item: PlanItem, context: { port: number; ports?: Re
             : item.kind === "build-tools"
               ? buildToolsDetail(item, "copied")
               : item.kind === "container-app"
-              ? `${item.name} · ${planReason(item) ?? `port ${port}`}`
+              ? `${item.name} · ${planReason(item) ?? `port ${port}`}${item.internal === true && item.ingress === undefined ? " · only your other apps" : ""}${item.action === "create" && item.signInKeys === "set" ? ` · ${signInKeysReason}` : ""}`
               : item.kind === "job" && item.job !== undefined
               ? `${item.name} · ${jobWhen(item.job)}`
               : item.kind === "subnet" && item.name === functionsSubnetName && item.addressRange !== undefined
@@ -1173,13 +1317,22 @@ function planRow(plan: Plan, item: PlanItem, context: { port: number; ports?: Re
     </PlanRow>
   );
 
+  const addresses = addressRows(item);
+  // An App whose only keys are other Apps' addresses uploads none, and those rows say what it gets.
+  const uploads = item.env !== undefined && context.envLine && !(item.env.add.length === 0 && addresses.length > 0 && item.env.fromApp === undefined && item.env.notice === undefined);
+
   const withEnv =
-    item.env === undefined || !context.envLine ? (
+    !uploads && addresses.length === 0 ? (
       row
     ) : (
       <Box flexDirection="column">
         {row}
-        <EnvRows env={item.env} />
+        {uploads && item.env !== undefined ? <EnvRows env={item.env} /> : null}
+        {addresses.map((text) => (
+          <WholeRow key={text} head={null} lead={4 + planLabelWidth} under={4}>
+            <Dim>{text}</Dim>
+          </WholeRow>
+        ))}
       </Box>
     );
 
@@ -1212,10 +1365,14 @@ function withDriftRows(plan: Plan, item: PlanItem, label: string, row: ReactNode
 
   if (rows.length === 0) return row;
 
+  const inRows = item.reason === driftTakenReason || item.reason === driftConflictReason || item.reason === forcedResetReason;
+  const tags = inRows ? retagWords(item) : undefined;
+  const all = [...rows, ...(tags === undefined ? [] : [{ field: "tags", words: tags }])];
+
   return (
     <Box flexDirection="column">
-      {item.reason === driftTakenReason || item.reason === driftConflictReason || item.reason === forcedResetReason || item.action === "keep" ? null : row}
-      {rows.map((entry) => (
+      {inRows || item.action === "keep" ? null : row}
+      {all.map((entry) => (
         <PlanRow key={entry.field} lead={2 + label.length}>
           <Styled hue="yellow">{"~ "}</Styled>
           {label}
@@ -1265,19 +1422,51 @@ function RegistrationRow({ row }: { row: RegistrationItem }) {
   );
 }
 
+/**
+ * The approval people still need to sign in to an App, under its
+ * registration's row: `+` when the deploy gives it, `!` when an
+ * administrator has to. It goes on under its column, never cut: whom it
+ * covers and that only the people added get in are what a yes agrees to.
+ */
+function ApprovalRow({ row: { approval, ...row }, previews }: { row: RegistrationItem; previews: boolean }) {
+  if (approval === undefined) return null;
+
+  const head = (
+    <>
+      {"  "}
+      {approval.action === "grant" ? <Styled hue="green">{"+ "}</Styled> : <Styled hue="yellow">{"! "}</Styled>}
+      {approvalLabel.padEnd(planLabelWidth)}
+    </>
+  );
+
+  return (
+    <WholeRow head={head} lead={4 + planLabelWidth} under={4}>
+      {approvalWords(approval, { ...row, previews })}
+    </WholeRow>
+  );
+}
+
 /** What the Plans call an app registration. */
 export const registrationLabel = "Entra registration";
+
+/** The keys the deploy sets to another App's address, under the App's Plan row: `DOTNET_ACTIONS_URL is api's address`; none where the row's reason says it. */
+function addressRows(item: PlanItem): string[] {
+  if (item.reason !== undefined && item.reason === addressReason(item.addresses)) return [];
+
+  return (item.addresses ?? []).flatMap((entry) => (entry.action === "add" || entry.action === "change" ? [`${plain(entry.name)} is ${plain(entry.app)}'s address`] : []));
+}
 
 /** The Container App's env under its Plan row: `env · 3 keys from .env, .env.production`, names and counts only, and a key left out. */
 function EnvRows({ env }: { env: EnvSummary }) {
   const lead = 4 + planLabelWidth;
   const count = env.add.length;
+  const given = env.given?.length ?? 0;
 
   // The env files' names are never cut: the line goes on under its column, or under the label below 50 columns.
   return (
     <Box flexDirection="column">
       <WholeRow head={null} lead={lead} under={4}>
-        <Dim>{env.fromApp !== undefined ? `env from ${plain(env.fromApp)}` : count === 0 ? "env · none uploaded" : `env · ${plural(count, "key")} from ${env.files.join(", ")}`}</Dim>
+        <Dim>{env.fromApp !== undefined ? `env from ${plain(env.fromApp)}` : count === 0 ? "env · none uploaded" : `env · ${[...(count === given ? [] : [`${plural(count - given, "key")} from ${env.files.join(", ")}`]), ...(given === 0 ? [] : [`${plural(given, "key")} given here`])].join(" · ")}`}</Dim>
       </WholeRow>
       {env.notice === undefined ? null : (
         <WholeRow head={null} lead={lead} under={4}>
@@ -1292,12 +1481,30 @@ function EnvRows({ env }: { env: EnvSummary }) {
 /** `ports`: each App's port by name, in a Plan of several Apps. */
 type PlanContext = { first: boolean; subscriptionName: string; regionName: string; port: number; ports?: Record<string, number>; nodes?: Record<string, string>; prebuilt?: string[]; sharedWith: FirstDeployAnswers["sharedWith"]; notices: DeployNotice[]; railpack: boolean; envLine: boolean; /** CI's section: what GitHub Actions sets up once a first deploy is done. */ ci?: CiSection };
 
+/** `costcenter=4711 · environment=prod (Previews: dev)`: the tags on what the Plan creates, with the Previews' value where what it creates for them has another; empty for none. */
+function createdTagsText({ stage, previews }: CreatedTags): string {
+  // Nothing made for the one side: the other's values are on everything created.
+  const [own, forPreviews] = [stage ?? previews ?? {}, previews ?? stage ?? {}];
+
+  return [...new Set([...Object.keys(own), ...Object.keys(forPreviews)])]
+    .map((name) => {
+      const [value, other] = [own[name], forPreviews[name]];
+
+      if (value === undefined) return `${name}=${other ?? ""} (Previews only)`;
+
+      return value === other ? `${name}=${value}` : `${name}=${value} (${other === undefined ? "not on Previews" : `Previews: ${other}`})`;
+    })
+    .join(" · ");
+}
+
 /**
  * The Plan as a person reads it: `+` created for the Project, `=` kept
  * with its reason (borrowed, shared), `~` changed. A later deploy shows
  * only what changes. Returns how many lines it took.
  */
 export function printPlan(invocation: Invocation, given: Plan, context: PlanContext): number {
+  invocation.io.hiding?.learnPlan(given);
+
   // Names come from Azure (an existing group, registry or Environment): never a control character on the screen.
   const plan: Plan = { ...given, items: given.items.map((item) => ({ ...item, name: plain(item.name) })) };
   // A kept VNet new subnets go into stays on the Plan, so they read as going into it.
@@ -1319,8 +1526,9 @@ export function printPlan(invocation: Invocation, given: Plan, context: PlanCont
   // A Preview's Plan names production's Environment and registry first, then what the Preview makes.
   const productions = (item: PlanItem) => (stage.kind === "preview" && (item.kind === "environment" || item.kind === "registry") ? 0 : 1);
   const shown = withoutRoles(changed).toSorted((one, other) => productions(one) - productions(other));
-  const logins = (plan.registrations ?? []).filter((row) => context.first || row.action !== "keep");
+  const logins = (plan.registrations ?? []).filter((row) => context.first || row.action !== "keep" || row.approval !== undefined);
   const newEnvironment = plan.items.some((item) => item.kind === "environment" && item.action === "create");
+  const tags = createdTagsText(tagsCreated(plan.items));
   const nameWidth = Math.max(0, ...shown.map((item) => item.name.length + (item.kind === "registry" && item.action === "create" ? 8 : 0))) + 2;
 
   return holdAboveQuestion(
@@ -1345,10 +1553,17 @@ export function printPlan(invocation: Invocation, given: Plan, context: PlanCont
         <Box key={item.id}>{planRow(plan, item, { ...context, nameWidth })}</Box>
       ))}
       {logins.map((row) => (
-        <Box key={row.id}>
-          <RegistrationRow row={row} />
+        <Box key={row.id} flexDirection="column">
+          {context.first || row.action !== "keep" ? <RegistrationRow row={row} /> : null}
+          <ApprovalRow row={row} previews={plan.stage.kind === "preview"} />
         </Box>
       ))}
+      {tags === "" ? null : (
+        <Row>
+          <Dim>Tags on everything created: </Dim>
+          {plain(tags)}
+        </Row>
+      )}
       {context.notices.map((notice, index) => (
         <NoticeRow key={`${notice.kind}-${String(index)}`} notice={notice} railpack={context.railpack} columns={columnsNow(invocation.io) ?? 120} />
       ))}
@@ -1360,6 +1575,11 @@ export function printPlan(invocation: Invocation, given: Plan, context: PlanCont
             <Dim>The image builds while the Environment is created. Later deploys skip the Environment.</Dim>
           </Row>
         </Box>
+      ) : null}
+      {context.first ? (
+        <Row>
+          <Dim>To change how azine names resources in new Projects, run azine defaults.</Dim>
+        </Row>
       ) : null}
       <Line> </Line>
     </Box>,
@@ -1375,21 +1595,14 @@ function withoutDeployRows(section: CiSection, plan: Plan): CiSection {
 
 /**
  * `Deploy to production? (Y/n)`, asked only when the Plan creates or
- * deletes. Yes returns true. No returns false when there's a question to
- * go back to (`canGoBack`), otherwise it cancels with "Nothing was
- * created.", as ctrl+c always does. Going back, the `shown` lines above
- * it (the answers to draw again, and the Plan) come off the screen with
- * it, so the question is asked again where it was (`back in place`).
- * When they don't all fit on the screen (a private deploy's answers and
- * Plan on a terminal of ordinary height), the lines that scrolled off
- * can't be taken back: with `mayClear` the screen is cleared instead and
- * the caller draws everything again from its top (`back cleared`);
- * without it the question is asked again below (`back`).
+ * deletes. No goes back with `back`, given the lines the question left; without
+ * it (nothing to go back to) no cancels with "Nothing was created.", as
+ * ctrl+c always does.
  */
-export async function confirmDeploy(invocation: Invocation, stage: Stage, canGoBack: boolean, shown: number, mayClear = false, gone: readonly string[] = []): Promise<"deploy" | "back" | "back in place" | "back cleared"> {
+export async function confirmDeploy(invocation: Invocation, stage: Stage, gone: readonly string[], back: ((lines: number) => WentBackOver) | null): Promise<"deploy" | WentBackOver> {
   const question = stage.kind === "preview" ? `Deploy the Preview of ${plain(stage.branch)}?` : productionQuestion(gone);
 
-  if (!canGoBack) {
+  if (back === null) {
     await confirm(invocation.io, question, nothingCreated());
 
     return "deploy";
@@ -1397,9 +1610,7 @@ export async function confirmDeploy(invocation: Invocation, stage: Stage, canGoB
 
   if (await confirmOrBack(invocation.io, question, nothingCreated())) return "deploy";
 
-  if (takeBack(invocation.io, shown + lineCount(invocation.io, wentBackLine(question)))) return "back in place";
-
-  return mayClear && clearScreen(invocation.io) ? "back cleared" : "back";
+  return back(lineCount(invocation.io, wentBackLine(question)));
 }
 
 /**
@@ -1427,8 +1638,6 @@ export function printNoQuestion(invocation: Invocation, recreated = false): void
   printLines(invocation.io, <Row>{<Dim>{recreated ? "Only what was gone from Azure is made again, so no question." : "Nothing to create or delete, so no question."}</Dim>}</Row>);
 }
 
-const pushCommand = "azine env push";
-
 /** A notice about env keys, which names them. */
 type EnvNotice = Extract<DeployNotice, { kind: "env-missing" | "env-not-shell-name" }>;
 
@@ -1453,6 +1662,75 @@ function fitted(named: string[], width: number): string {
 
   return [named[0] ?? "", ...(named.length > 1 ? [`${named.length - 1} more`] : [])].join(" · ");
 }
+
+/**
+ * What the Plan says of each notice under its rows: a row under the
+ * `label` of what it is about, a row of its `own` in `NoticeRow`, or
+ * nothing (`elsewhere`): another line of the deploy says it, only `--json`
+ * has it, or no Plan gives it. Every kind is here, so a new one can't go
+ * unsaid, or under another one's label, unseen.
+ */
+const underPlan: Record<DeployNotice["kind"], { label: string } | "own" | "elsewhere"> = {
+  "address-changed-in-azure": { label: "Env" },
+  "address-not-deployed": { label: "Env" },
+  "address-range-overlap": "own",
+  "app-not-listed": { label: "App" },
+  // Unchanged Apps are their Plan rows, each kept.
+  "apps-unchanged": "elsewhere",
+  "azure-details-removed": "elsewhere",
+  "ci-offer": "elsewhere",
+  "ci-update-needed": "elsewhere",
+  "ci-workflow-left": "elsewhere",
+  "copy-network": { label: "Network" },
+  "drift-ci": "elsewhere",
+  "drift-taken": "elsewhere",
+  "endpoint-approval": { label: "Approval" },
+  "env-local-address": { label: "Env" },
+  "env-missing": "own",
+  // Said at the deploy's end, with the command that sets them.
+  "env-no-value": "elsewhere",
+  "env-not-shell-name": "own",
+  "env-scope-default": "own",
+  "environment-name-taken": { label: "Environment" },
+  "environment-outside-vnet": { label: "Network" },
+  "framework-disagrees": { label: "Framework" },
+  // Said under Detected.
+  "framework-unknown": "elsewhere",
+  "image-tag-moved": "elsewhere",
+  "jobs-not-in-preview": "own",
+  // Said under Detected.
+  "library-skipped": "elsewhere",
+  "local-build-ignored": "elsewhere",
+  "local-file-changed": "elsewhere",
+  "local-file-completed": "elsewhere",
+  "local-file-keep": "elsewhere",
+  "local-file-tracked": "elsewhere",
+  // Said on the Build line and the Building row.
+  "lockfile-not-used": "elsewhere",
+  "network-default": "elsewhere",
+  "networks-unseen": { label: "Network" },
+  "new-copy": "elsewhere",
+  "pr-comment-failed": "elsewhere",
+  "preview-default": "elsewhere",
+  "preview-group-saved": "own",
+  "preview-images-unreachable": "elsewhere",
+  "preview-keys-missing": { label: "Env" },
+  "preview-people": { label: "Previews" },
+  "prune-skipped-recent": "elsewhere",
+  "redirect-uri-kept": "elsewhere",
+  "redirect-uri-needed": "elsewhere",
+  "repository-public": { label: "GitHub" },
+  "sign-in-approval-needed": "elsewhere",
+  "sign-in-grant-refused": "elsewhere",
+  "sign-in-keys-refused": "elsewhere",
+  "staging-image-kept": "elsewhere",
+  "tag-replaced": { label: "Tags" },
+  "tags-not-set": { label: "Tags" },
+  // Above the deploy, before what it asks.
+  "azine-version": "elsewhere",
+  "timers-off": "elsewhere",
+  "visibility-unknown": { label: "GitHub" },
+};
 
 /**
  * A deploy's notice under the Plan's rows, in its columns:
@@ -1492,14 +1770,17 @@ function NoticeRow({ notice, railpack, columns }: { notice: DeployNotice; railpa
     );
   }
 
-  // An endpoint that waits for its owner's approval says so under its own label; a saved Route kept, under Framework; a Preview's missing keys under Env, as the files' are below, not under Network.
   if (notice.kind !== "env-missing") {
-    const label = notice.kind === "endpoint-approval" ? "Approval" : notice.kind === "framework-disagrees" ? "Framework" : notice.kind === "environment-name-taken" ? "Environment" : notice.kind === "preview-keys-missing" ? "Env" : "Network";
+    const said = underPlan[notice.kind];
 
-    return <LabelledNoticeRow label={label} message={notice.message} />;
+    return said === "own" || said === "elsewhere" ? null : <LabelledNoticeRow label={said.label} message={notice.message} />;
   }
 
-  const [indent, mark, label, lead, gap, hint] = ["  ", "! ", "Env".padEnd(planLabelWidth), "in your files, not in Azure: ", " · ", "add them with "];
+  const [indent, mark, label, gap, hint] = ["  ", "! ", "Env".padEnd(planLabelWidth), " · ", "add them with "];
+  // Of several Apps, whose keys they are, and the command for that App.
+  const app = notice.app === undefined ? null : plain(notice.app);
+  const lead = `in your files, not in Azure${app === null ? "" : ` for ${app}`}: `;
+  const pushCommand = `azine env push${app === null ? "" : ` --app ${app}`}`;
   // One column spare, so the line never reaches the terminal's last column and wraps.
   const room = columns - [indent, mark, label, lead].join("").length - 1;
   const tail = [gap, hint, pushCommand].join("").length;
@@ -1590,14 +1871,16 @@ type RunningAnswer = "watch" | "cancel";
 /** The deploy (or destroy) already running, as the question names it. */
 type Running = { operation: "deploy" | "destroy"; app: string; step: string; started: string };
 
-function RunningQuestion({ running, finish }: { running: Running; finish: Finish<RunningAnswer> }) {
+function RunningQuestion({ running, finish, back }: { running: Running; finish: Finish<RunningAnswer>; back: (() => void) | undefined }) {
   const [answer, setAnswer] = useState<RunningAnswer | null>(null);
   const question = `A ${running.operation} of ${plain(running.app)} is already running on this machine.`;
 
   useCancel(finish.cancel);
 
-  useInput((input) => {
+  useInput((input, key) => {
     if (answer !== null) return;
+
+    if (key.escape) back?.();
 
     const picked = input === "a" ? "watch" : input === "c" ? "cancel" : null;
 
@@ -1632,14 +1915,15 @@ function RunningQuestion({ running, finish }: { running: Running; finish: Finish
           [c]
         </Styled>
         {" cancel it and deploy again"}
+        {back === undefined ? "" : <Dim>{"   esc back"}</Dim>}
       </Text>
     </Box>
   );
 }
 
 /** A second deploy at a terminal while the Project's deploy runs on this machine: watch it, or cancel it and deploy again. */
-export async function askAboutRunning(invocation: Invocation, running: Running): Promise<RunningAnswer> {
-  return ask<RunningAnswer>(invocation.io, (finish) => <RunningQuestion running={running} finish={finish} />).catch((error: Error) => Promise.reject(error instanceof Cancelled ? nothingCreated() : error));
+export async function askAboutRunning(invocation: Invocation, running: Running, leave: WentBack | undefined): Promise<RunningAnswer> {
+  return askOrBack<RunningAnswer>(invocation.io, (finish, back) => <RunningQuestion running={running} finish={finish} back={back} />, nothingCreated(), leave);
 }
 
 /** A deploy cancelled from outside its watch (`azine cancel`, a second deploy's c): where it stopped, that what it made is kept, and its log. */
@@ -1779,4 +2063,11 @@ export async function whileReadingPlan<T>(invocation: Invocation, log: LogSource
   } finally {
     stop();
   }
+}
+
+/** The linked subscription's name, and its regions' names by region. */
+type LinkedNames = [string, Map<string, string>];
+
+export function linkedNames(arm: ArmClient, subscription: string): Promise<LinkedNames> {
+  return Promise.all([subscriptionName(arm, subscription), regionNames(arm, subscription).catch(() => new Map<string, string>())]);
 }

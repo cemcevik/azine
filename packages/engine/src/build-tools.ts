@@ -18,32 +18,25 @@ import type { PlanItem } from "./plan.ts";
 // and the Task names the image by it. A new pin is a new tag, and a tag is
 // never overwritten (import `mode: NoForce`). Referencing the copy by tag,
 // not by `@<digest>`, is deliberate: a registry fed
-// from a containerd image store (floci's, in the tests) holds a platform's
+// from a containerd image store (floci's) holds a platform's
 // manifest, not the pinned index, under another digest, so a tag carrying
 // the pin is the one name that holds everywhere.
 //
-// By tag still, after naming each tool by digest was looked at (an
-// identity with AcrPush on the whole registry can push over these tags).
-// What was read: on Azure the import keeps the source's index and its
-// digest, for all three tools: every recorded read of a tool's tag answers
-// the pin as `Docker-Content-Digest`, an OCI image index (real Azure,
-// 2026-11-30),
-// and Learn's "Import container images to a container registry" says an
-// import of a multi-architecture image copies every platform of its
-// manifest list (read 2026-12-11). What stops it: the Task's text is what
-// every recording of a build in Azure holds (a re-recording, with the
-// user), and floci's registry still holds another digest under each tag,
-// as above.
+// An identity with AcrPush on the whole registry can push over these tags. On
+// Azure the import keeps the source's index and its digest, for all three
+// tools: a read of a tool's tag answers the pin as `Docker-Content-Digest`, an
+// OCI image index (observed 2026-11-30), and Learn's "Import container images
+// to a container registry" says an import of a multi-architecture image copies
+// every platform of its manifest list (read 2026-12-11).
 //
 // The docker.io tools come from azine's own byte-identical copies on
-// ghcr.io, made by scripts/copy-build-tools.ts at the same pins: Docker
+// ghcr.io, at the same pins: Docker
 // Hub gives anonymous pulls 100 per 6 hours per IPv4 address, one per
 // architecture of a multi-arch image
 // (docs.docker.com/docker-hub/usage/pulls/, read 2026-11-30), Azure's
-// import pulls anonymously from addresses other imports share (a guess),
-// and three first builds an hour apart stopped on that limit (observed
-// 2026-11-30). No other registry holds them at their pins. Under a
-// personal account until the public release, moved then.
+// import pulls anonymously from addresses other imports share (assumed), and
+// three first builds an hour apart stopped on that limit (observed 2026-11-30).
+// No other registry holds them at their pins.
 
 /** One build tool: where it is imported from, by digest, and the tag its copy gets. */
 export type BuildTool = {
@@ -54,9 +47,9 @@ export type BuildTool = {
   /** `<repository>@sha256:<digest>` in that registry: the pin. */
   sourceImage: string;
   /**
-   * Where azine's own copy on ghcr.io was copied from, by the same digest
-   * (`scripts/copy-build-tools.ts`): the image as Docker Hub names it. None
-   * for a tool imported from its own publisher.
+   * Where azine's own copy on ghcr.io was copied from, by the same digest: the
+   * image as Docker Hub names it. None for a tool imported from its own
+   * publisher.
    */
   copiedFrom?: string;
   /** The tag the copy gets: the source's tag and the pin's first 12 hex, so a new pin is a new tag. */
@@ -65,13 +58,12 @@ export type BuildTool = {
 
 /**
  * The pins: `docker:27-cli` (created
- * 2025-02-12), `moby/buildkit:buildx-stable-1` as of 2026-10-06 (two weeks
- * old or more, as compose.yaml's images are), and Railpack's frontend the
- * local build pins (build/local.ts, Railpack 0.42.0). Bump each with a new
- * tag. The digests are the images' indexes, as `docker image inspect`
- * names them after a pull (`RepoDigests`). A tool with `copiedFrom` is
- * copied to ghcr.io at its new pin with scripts/copy-build-tools.ts before
- * the new tag ships.
+ * 2025-02-12), `moby/buildkit:buildx-stable-1` as of 2026-10-06 (two weeks old
+ * or more), and Railpack's frontend the local build pins (build/local.ts,
+ * Railpack 0.42.0). Bump each with a new tag. The digests are the images'
+ * indexes, as `docker image inspect` names them after a pull (`RepoDigests`). A
+ * tool with `copiedFrom` is copied to ghcr.io at its new pin before the new tag
+ * ships.
  */
 export const buildTools: readonly BuildTool[] = [
   { name: "docker-cli", registryUri: "ghcr.io", sourceImage: "cemcevik/azine-build-tools/docker-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c", tag: "27-cli-851f91d24121", copiedFrom: "docker.io/library/docker" },

@@ -54,6 +54,9 @@ export function repositoryAction(action: string): string {
 /** The data action listing a registry's repositories, the Catalog Lister's only one (az role definition list, 2026-11-29). */
 export const catalogListAction = "Microsoft.ContainerRegistry/registries/catalog/read";
 
+/** The roles azine gives an identity to pull with, by the registry's mode. */
+export const pullRoles: readonly string[] = [builtInRole.acrPull.id, builtInRole.repositoryReader.id];
+
 /** The data action that pushes to a repository in ABAC mode: `registries/push/write` gives nothing there. */
 export const repositoryWriteDataAction = repositoryAction("content/write");
 
@@ -63,11 +66,6 @@ export const repositoryDeleteDataAction = repositoryAction("content/delete");
 /** A built-in role by its ID, in any case; undefined for one azine doesn't know. */
 export function builtInRoleById(id: string): BuiltInRole | undefined {
   return Object.values(builtInRole).find((role) => role.id.toLowerCase() === id.toLowerCase());
-}
-
-/** A built-in role's name as a Plan's row says it, a deploy's or CI's: without "Container Registry ", so `Repository Reader`, `AcrPull`. */
-export function shortRoleName(name: string): string {
-  return name.replace(/^Container Registry /, "");
 }
 
 /** The role GUID a `roleDefinitionId` ends in, lowercased: `/subscriptions/…/roleDefinitions/<guid>` or the bare GUID. */

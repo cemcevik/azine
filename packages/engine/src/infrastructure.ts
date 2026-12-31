@@ -14,7 +14,6 @@ import {
   location,
   managedEnvironment,
   nameOf,
-  policyAssignment,
   provider,
   registry,
   resourceGroup,
@@ -32,17 +31,22 @@ import { targetNames } from "./target-names.ts";
 import { isAppResource, kindAccessOf, sharesKind, targetOf } from "./target.ts";
 import { approvalNotices, planEndpoint, registryZoneName } from "./endpoints.ts";
 import { isPrivateRegistry, ownStagingRegistryName, stagedFor, stagingRegistryName } from "./import.ts";
-import { borrowedFunctionsVnetId, noVnet, planFunctionsNetwork, planNetwork, projectVnetId, readBorrowedVnet, readsEveryNetwork } from "./network.ts";
-import { environmentIdOf, environmentIdParts, projectHash, regionKey, registryIdParts, shortHash, stableGuid } from "./names.ts";
-import { imageRepository, previewIdentityName, previewResourceName, productionStage, projectRepositories, pushRepositories, stageSettings } from "./stage.ts";
-import { conditionPrefixes, conditionText, grantCondition, grantId, grantRowName, isAbacRegistry, listGrant, registryByIdNotFound, pullGrant, pushGrant } from "./registry-access.ts";
-import { builtInRole } from "./roles.ts";
+import { borrowedFunctionsVnetId, noVnet, planFunctionsNetwork, planNetwork, readBorrowedVnet, readsEveryNetwork, vnetIds } from "./network.ts";
+import { checkEnvironmentSubscription, environmentIdOf, environmentIdParts, regionKey, registryIdParts, shortHash, stableGuid } from "./names.ts";
+import { imageRepository, productionStage, projectRepositories, pushRepositories, stageSettings } from "./stage.ts";
+import { conditionPrefixes, conditionText, grantCondition, grantId, isAbacRegistry, listGrant, registryByIdNotFound, pullGrant, pushGrant } from "./registry-access.ts";
+import { builtInRole, pullRoles } from "./roles.ts";
+import { plannedAddressSchema } from "./planned-addresses.ts";
 import { envHolderId, holderEnvironmentId, holderRead, previewValues, readHolder } from "./env-holder.ts";
 import { readDeployedValues } from "./env-apply.ts";
+import { projectTagsSchema, tagItems } from "./project-tags.ts";
 import { assignmentKinds, azineTagsOf, diffPlan, withRecreated, madeForProject, ownershipOf, projectTags, sharedInputs, fingerprintTagged, withFingerprint, withScheduleMark } from "./plan.ts";
 import { appliedValues, fingerprintOf, isFingerprintKind } from "./fingerprint.ts";
+import { withInternal } from "./internal-app.ts";
+import { withSignInKeysMark } from "./sign-in-keys.ts";
 import { driftHashes, settingsWithDrift } from "./drift.ts";
 import { checkBroughtSubnet, deleteSubnet, isSubnetId, notASubnet, readBroughtSubnet } from "./subnets.ts";
+import { assignmentsAt } from "./tag-policies.ts";
 import { providerNotRegistered } from "./providers.ts";
 import { refuseTasksOffer, subscriptionOffer } from "./remote-build.ts";
 import { buildTools, buildToolsItem } from "./build-tools.ts";
@@ -51,17 +55,22 @@ import { assignmentScope } from "./role-refusal.ts";
 import { allows, assignmentFound, assignReasons, checkNeeded, checkRights, deployRights, heldAssignment, joinAction, RightsCheck, rightsAt, vnetJoinAction, zoneJoinAction } from "./rights.ts";
 
 import { locationPolicies } from "./arm/client.ts";
+import { appIdentityChoice, previewIdentityChoice, previewResourceName, workspaceChoice } from "./resource-names.ts";
+import { listedIn, settledId, settledIdentity } from "./settled-names.ts";
 
 import type { ArmClient } from "./arm/client.ts";
-import type { ContainerApp, ManagedEnvironment, Registry, ResourceGroup } from "./arm/resources.ts";
+import type { ContainerApp, ManagedEnvironment, Registry, ResourceGroup, Workspace } from "./arm/resources.ts";
+import type { ProjectTags } from "./project-tags.ts";
 import type { AppIdentity, Plan, PlanInput, PlanItem, PlanNotice, RegionChoice, ResourceKind, Tags } from "./plan.ts";
 import type { PlannedNetwork } from "./network.ts";
 import type { Join } from "./rights.ts";
 import type { BuildTool } from "./build-tools.ts";
 import type { SubscriptionOffer } from "./remote-build.ts";
+import type { NamedApp, Naming } from "./resource-names.ts";
 import type { PreviewStage } from "./stage.ts";
 import type { DeployedApp } from "./env-apply.ts";
 import type { HeldWrite } from "./env-holder.ts";
+import type { AssignmentsRead } from "./tag-policies.ts";
 import type { NextStep } from "./next-step.ts";
 
 /**
@@ -79,6 +88,8 @@ export type PlanOptions = {
    * and the build tools, as a Container App's built in Azure does.
    */
   registryBuild?: true;
+  /** Called with the policy assignments the Plan read for its regions, for `requiredTags` to read them no second time. */
+  onAssignments?: (read: AssignmentsRead) => void;
 };
 
 /** What runs in an Environment, by `environmentId` (either name ARM gives it). */
@@ -270,8 +281,14 @@ export const infrastructureChoicesSchema = z.object({
       instanceMemory: z.number().exactOptional(),
     })
     .exactOptional(),
+  /** The App's keys that stand for another App's address, as the deploy settled them against its env. */
+  addresses: z.array(plannedAddressSchema).exactOptional(),
   /** Who deploys where, the Drift decision's column: `machine` for a person's production deploy off CI, `ci` for CI's, `preview` for any Preview's. Absent: no drift settled, `azine.json` applies. */
   drift: z.enum(["machine", "ci", "preview"]).exactOptional(),
+  /** The App gets no public address: only its Environment's other Apps reach it. */
+  internal: z.literal(true).exactOptional(),
+  /** The App is an ASP.NET Core one on .NET 8 or later, whose sign-in keys Azure keeps (sign-in-keys.ts). */
+  keepsKeys: z.literal(true).exactOptional(),
   /** The port the App's build serves on, as detected before the Plan: what its forced target port and probes follow. Absent: not compared. */
   port: z.number().exactOptional(),
   /** The Container App's name from `azine.json`, once a deploy named it. */
@@ -308,6 +325,8 @@ export const infrastructureChoicesSchema = z.object({
   functionApps: z.array(z.string()).readonly().exactOptional(),
   /** A Preview deploy's production: its resource group, and its Function Apps by the Link's names, App by App, which a Function App Preview follows. */
   production: z.object({ resourceGroup: z.string(), apps: z.record(z.string(), z.string()).exactOptional() }).exactOptional(),
+  /** The Project's own tags, `azine.json`'s `tags`: on everything the Plan creates. */
+  tags: projectTagsSchema.exactOptional(),
 });
 
 export type InfrastructureChoices = z.infer<typeof infrastructureChoicesSchema>;
@@ -315,8 +334,6 @@ export type InfrastructureChoices = z.infer<typeof infrastructureChoicesSchema>;
 /** Where each of the Project's resources lives, as the deploy's Plan and the destroy's name them. */
 type ProjectResourceIds = {
   resourceGroup: string;
-  /** The Environment's Log Analytics workspace, `<env>-logs`, beside the Environment. */
-  workspace: string;
   environment: string;
   registry: string;
   identity: string;
@@ -326,24 +343,55 @@ type ProjectResourceIds = {
 };
 
 /**
- * The IDs of the Project's identity, its AcrPull and Reader assignments
- * and its Environment's workspace, from where its resource group, Environment and
- * registry are (each by full ID): one derivation for deploy and destroy.
+ * The IDs of the Project's identity and of its AcrPull and Reader
+ * assignments, from where its resource group, Environment and
+ * registry are (each by full ID): one derivation for deploy and destroy,
+ * each name the one that holds in Azure.
  */
-export async function projectResourceIds(project: AppIdentity, at: { resourceGroup: string; environment: string; registry: string }): Promise<ProjectResourceIds> {
-  const identity = `${at.resourceGroup}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-${project.app}-${await projectHash(project.projectId)}`;
-  const environmentGroup = groupOf(at.environment);
-  const environmentName = nameOf(at.environment);
+export async function projectResourceIds(arm: ArmClient, project: NamedApp, at: { resourceGroup: string; environment: string; registry: string; groupExists: boolean }): Promise<ProjectResourceIds> {
+  const { naming, projectId } = project;
+
+  const identity = await settledIdentity(arm, await appIdentityChoice(naming, project), { groupId: at.resourceGroup, projectId, exists: at.groupExists, given: { on: at.registry, roles: pullRoles } });
 
   return {
     resourceGroup: at.resourceGroup,
-    workspace: `${environmentGroup}/providers/Microsoft.OperationalInsights/workspaces/${environmentName}-logs`,
     environment: at.environment,
     registry: at.registry,
     identity,
     acrPull: `${at.registry}/providers/Microsoft.Authorization/roleAssignments/${await stableGuid(`${at.registry}|${identity}|${builtInRole.acrPull.id}`.toLowerCase())}`,
     reader: `${at.environment}/providers/Microsoft.Authorization/roleAssignments/${await stableGuid(`${at.environment}|${identity}|${builtInRole.reader.id}`.toLowerCase())}`,
   };
+}
+
+/** The ID of the Log Analytics workspace azine makes with the Project's Environment, in that one's group, by the name that holds there: asked for an Environment azine makes or made, as no other has one of azine's. */
+export async function projectWorkspaceId(arm: ArmClient, project: NamedApp, at: { environment: string; groupExists: boolean }): Promise<string> {
+  const idOf = (name: string) => `${groupOf(at.environment)}/providers/Microsoft.OperationalInsights/workspaces/${name}`;
+
+  return settledId(arm, await workspaceChoice(project.naming, nameOf(at.environment)), { idOf, apiVersion: apiVersions.workspace, projectId: project.projectId, exists: at.groupExists });
+}
+
+/**
+ * The workspace of the Project's own Environment, `found` as Azure has it
+ * (null when it is gone). An Environment another Project handed over came
+ * with the workspace named after that Project, so one that isn't there by
+ * this Project's name is looked for in the Environment's group: this
+ * Project's by its tag, the one the Environment sends its logs to first.
+ */
+export async function environmentWorkspaceId(arm: ArmClient, project: NamedApp, at: { environment: string; found: ManagedEnvironment | null; groupExists: boolean }): Promise<string> {
+  const named = await projectWorkspaceId(arm, project, at);
+  const sentTo = at.found?.properties?.appLogsConfiguration?.logAnalyticsConfiguration?.customerId ?? null;
+
+  if (project.naming.older) return named;
+
+  const own = (entry: Workspace) => madeForProject(entry.tags ?? {}, project.projectId);
+  const sentHere = (entry: Workspace) => sentTo === null || entry.properties?.customerId === sentTo;
+  const byName = await whenRefused(arm.get(named, apiVersions.workspace, workspace), null);
+
+  if (byName !== null && own(byName) && sentHere(byName)) return named;
+
+  const listed = (await listedIn(arm, `${groupOf(at.environment)}/providers/Microsoft.OperationalInsights/workspaces`, apiVersions.workspace, workspace)).filter(own);
+
+  return (listed.find(sentHere) ?? (byName !== null && own(byName) ? byName : listed[0]))?.id ?? named;
 }
 
 /**
@@ -362,7 +410,7 @@ export async function pullInput(
   const id = await grantId(at.registry, at.identity, grant);
   const held = at.principalId === null || at.listAt === null ? null : await heldAssignment(arm, at.registry, at.principalId, grant.role.id, id, at.listAt, projectRepositories(project.projectId));
 
-  return { kind: "pull-grant", id: held?.id ?? id, name: grantRowName(grant), wanted: true, existing: assignmentFound(held, id), ...(grant.condition !== null && { grant: { role: grant.role.id, condition: conditionText(grant.condition) } }) };
+  return { kind: "pull-grant", id: held?.id ?? id, name: grant.role.name, wanted: true, existing: assignmentFound(held, id), ...(grant.condition !== null && { grant: { role: grant.role.id, condition: conditionText(grant.condition) } }) };
 }
 
 /**
@@ -405,8 +453,8 @@ export async function pushInput(arm: ArmClient, project: AppIdentity, at: { regi
   const pushFound = other === null ? assignmentFound(pushHeld, pushId) : { tags: {} };
 
   return [
-    { kind: "push-grant", id: pushHeld?.id ?? pushId, name: grantRowName(push), wanted: true, existing: pushFound, ...(other !== null && { change: `adds ${prefix}` }), grant: { role: push.role.id, condition: grantCondition(push) ?? "", principal: login } },
-    { kind: "list-grant", id: listHeld?.id ?? listId, name: grantRowName(listGrant), wanted: true, existing: assignmentFound(listHeld, listId), grant: { role: listGrant.role.id, principal: login } },
+    { kind: "push-grant", id: pushHeld?.id ?? pushId, name: push.role.name, wanted: true, existing: pushFound, ...(other !== null && { change: `adds ${prefix}` }), grant: { role: push.role.id, condition: grantCondition(push) ?? "", principal: login } },
+    { kind: "list-grant", id: listHeld?.id ?? listId, name: listGrant.role.name, wanted: true, existing: assignmentFound(listHeld, listId), grant: { role: listGrant.role.id, principal: login } },
   ];
 }
 
@@ -437,32 +485,18 @@ const regionList = z.array(z.string());
  * deploy allow, null when none restricts them, or "unreadable" when the
  * login can't read them (Azure's refusal of a write then says so instead).
  * Read at the deploy's resource group when it exists, else at the
- * subscription, `atScope()`: those at that scope and above it (unfiltered,
- * ARM also lists those on groups inside the subscription, which don't bind
- * a new group). A login with a role on one group only reads the
+ * subscription (`assignmentsAt`). A login with a role on one group only reads the
  * subscription's own assignments at its group, and gets an empty list at
- * the subscription rather than a refusal (recorded 2026-11-08): an empty list where
+ * the subscription rather than a refusal (observed 2026-11-08): an empty list where
  * the login can't read assignments is "unreadable", not "none".
  */
-async function allowedRegions(arm: ArmClient, subscription: string, group: string | null): Promise<Set<string> | null | "unreadable"> {
-  const read = (scope: string) =>
-    arm.list(`${scope}/providers/Microsoft.Authorization/policyAssignments?$filter=atScope()`, apiVersions.policyAssignment, policyAssignment).catch((error: Error) => {
-      if (error instanceof AzineError && error.code === "PERMISSION_DENIED") return "unreadable" as const;
+async function allowedRegions(arm: ArmClient, subscription: string, group: string | null, onAssignments?: PlanOptions["onAssignments"]): Promise<Set<string> | null | "unreadable"> {
+  const read = await assignmentsAt(arm, subscription, group);
+  const { scope, assignments } = read;
 
-      // A group that doesn't exist yet: the subscription's assignments are what binds it.
-      if (error instanceof AzineError && error.details?.status === 404) return null;
+  onAssignments?.(read);
 
-      throw error;
-    });
-
-  const subscriptionScope = `/subscriptions/${subscription}`;
-  const groupScope = group === null ? null : `${subscriptionScope}/resourceGroups/${group}`;
-  const atGroup = groupScope === null ? null : await read(groupScope);
-  const scope = atGroup === null ? subscriptionScope : (groupScope ?? subscriptionScope);
-  const assignments = atGroup ?? (await read(subscriptionScope));
-
-  // The subscription itself is never missing: ARM answers that read as a refusal.
-  if (assignments === "unreadable" || assignments === null) return "unreadable";
+  if (assignments === "unreadable") return "unreadable";
 
   if (assignments.length === 0) {
     const granted = await rightsAt(arm, scope);
@@ -488,10 +522,11 @@ async function allowedRegions(arm: ArmClient, subscription: string, group: strin
 
 
 /** The resource IDs of the Project's infrastructure for these choices; an existing registry is wherever it is. */
-function infrastructureIds(project: AppIdentity, choices: InfrastructureChoices, registryId: string | null): Promise<ProjectResourceIds> {
+function infrastructureIds(arm: ArmClient, project: NamedApp, choices: InfrastructureChoices, registryId: string | null, groupExists: boolean): Promise<ProjectResourceIds> {
   const group = `/subscriptions/${choices.subscription}/resourceGroups/${choices.resourceGroup}`;
 
-  return projectResourceIds(project, {
+  return projectResourceIds(arm, project, {
+    groupExists,
     resourceGroup: group,
     environment: environmentIdOf(choices.subscription, choices.resourceGroup, choices.environment),
     registry: registryId ?? `${group}/providers/Microsoft.ContainerRegistry/registries/${choices.registry}`,
@@ -570,8 +605,10 @@ function pushGrantToMake(items: readonly PlanItem[], registryId: string): boolea
  * before any write when a provider can't be registered or the region
  * isn't allowed.
  */
-export async function planInfrastructure(arm: ArmClient, project: AppIdentity, choices: InfrastructureChoices, options: PlanOptions = {}): Promise<Plan> {
-  return fingerprinted(await planStage(arm, project, choices, options), project, choices);
+export async function planInfrastructure(arm: ArmClient, project: NamedApp, choices: InfrastructureChoices, options: PlanOptions = {}): Promise<Plan> {
+  const plan = await fingerprinted(await planStage(arm, project, choices, options), project, choices);
+
+  return { ...plan, items: tagItems(plan.items.map((item) => withSignInKeysMark(withInternal(item, choices.internal === true))), choices.tags, project.stage.kind) };
 }
 
 /**
@@ -597,7 +634,7 @@ async function fingerprinted(plan: Plan, project: AppIdentity, choices: Infrastr
 }
 
 /** The deploy's Plan for the Stage, before its App resources get their Fingerprint. */
-async function planStage(arm: ArmClient, project: AppIdentity, choices: InfrastructureChoices, options: PlanOptions): Promise<Plan> {
+async function planStage(arm: ArmClient, project: NamedApp, choices: InfrastructureChoices, options: PlanOptions): Promise<Plan> {
   checkNetworkChoices(choices);
 
   // A Function App needs no Environment, Log Analytics or registry.
@@ -613,7 +650,7 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
 
   const [providers, regions, existingGroup, registries, offer] = await allInOrder([
     allInOrder(namespaces.map(async (namespace) => ({ namespace, found: await arm.get(`${subscription}/providers/${namespace}`, apiVersions.provider, provider) }))),
-    regionsOf(arm, choices.subscription, choices.resourceGroup, choices.withFunctions === true),
+    regionsOf(arm, choices.subscription, choices.resourceGroup, choices.withFunctions === true, options.onAssignments),
     readGroup(arm, choices.subscription, choices.resourceGroup),
     arm.list(`${subscription}/providers/Microsoft.ContainerRegistry/registries`, apiVersions.registry, registry),
     // A build in Azure: the offer the subscription is on, which may refuse ACR Tasks. Unreadable, Azure's refusal at scheduleRun says instead.
@@ -632,7 +669,7 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
   if (registryIdParts(choices.registry) !== null) await otherGroups.refuse(choices.registry, { holds: `the registry ${nameOf(choices.registry)}`, instead: "registry" });
 
   const existingRegistry = await findRegistry(arm, choices, registries);
-  const ids = await infrastructureIds(project, choices, existingRegistry?.id ?? null);
+  const ids = await infrastructureIds(arm, project, choices, existingRegistry?.id ?? null, existingGroup !== null);
   // Nothing exists inside a resource group that doesn't.
   const inGroup = <T>(read: () => Promise<T | null>) => (existingGroup === null ? Promise.resolve(null) : read());
 
@@ -653,8 +690,11 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
   // A registry azine makes starts in ABAC mode; one there is in whichever mode Azure answers.
   const registryAbac = existingRegistry === null || isAbacRegistry(existingRegistry);
 
+  const workspaceAt = { environment: ids.environment, groupExists: existingGroup !== null };
+  const workspaceId = environment === null ? await projectWorkspaceId(arm, project, workspaceAt) : provisioningFailed(environment) ? await environmentWorkspaceId(arm, project, { ...workspaceAt, found: environment }) : null;
+
   const [logs, acrPull, reader] = await Promise.all([
-    environment === null || provisioningFailed(environment) ? inGroup(() => arm.get(ids.workspace, apiVersions.workspace, workspace)) : Promise.resolve(null),
+    workspaceId === null ? Promise.resolve(null) : inGroup(() => arm.get(workspaceId, apiVersions.workspace, workspace)),
     pullInput(arm, project, {
       registry: ids.registry,
       abac: registryAbac,
@@ -726,8 +766,8 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
         };
 
   const zoneNamed = choices.dnsZones?.[registryZoneName];
-  // A Functions-only Project's VNet, which a new Environment goes into.
-  const projectVnet = await projectVnetId(group, project.projectId);
+  // The Project's VNets by name: a Functions-only Project's, which a new Environment goes into, and the one made with a new Environment.
+  const vnets = await vnetIds(arm, project.naming, { groupId: group, environmentId: ids.environment, exists: existingGroup !== null, subnet: environment?.properties?.vnetConfiguration?.infrastructureSubnetId ?? null });
 
   const vnet = await planNetwork(arm, {
     subscription: choices.subscription,
@@ -745,7 +785,8 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
     ...(choices.subnet !== undefined && { subnet: choices.subnet }),
     ...(choices.endpointSubnet !== undefined && { endpointSubnet: choices.endpointSubnet }),
     needsEndpoint: registryPrivate,
-    projectVnet: { id: projectVnet, projectId: project.projectId },
+    vnets,
+    projectId: project.projectId,
   });
 
   // Someone else made the VNet: the Environment is in a subnet of theirs (subnet rows), or the VNet is outside the Environment's group.
@@ -787,8 +828,8 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
     // The VNet before the Environment it holds; in a VNet someone else made, the subnets azine writes or uses there.
     ...(vnet === null ? [] : [vnet.input, ...(vnet.subnets ?? []).map((row) => row.input)]),
     // Log Analytics comes with a new Environment; an existing one already sends its logs somewhere.
-    ...(environmentSentWhole
-      ? [{ kind: "log-analytics", id: ids.workspace, name: `${environmentName}-logs`, location: region.value, wanted: true, existing: tagsOf(logs) } as const]
+    ...(environmentSentWhole && workspaceId !== null
+      ? [{ kind: "log-analytics", id: workspaceId, name: nameOf(workspaceId), location: region.value, wanted: true, existing: tagsOf(logs) } as const]
       : []),
     { kind: "environment", id: ids.environment, name: environmentName, location: region.value, wanted: true, existing: tagsOf(environment) },
     { kind: "registry", id: ids.registry, name: existingRegistry?.name ?? choices.registry, location: region.value, wanted: true, existing: tagsOf(existingRegistry) },
@@ -809,8 +850,10 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
       rebuilds: project.stage.kind === "production" && staging === null && !registryAbac,
       job: choices.job,
       settings: choices.settings,
+      addresses: choices.addresses,
       drift: choices.drift,
-      forced: { port: choices.port, identityId: ids.identity, loginServer: existingRegistry?.properties?.loginServer },
+      keepsKeys: choices.keepsKeys,
+      forced: { internal: choices.internal, port: choices.port, identityId: ids.identity, loginServer: existingRegistry?.properties?.loginServer },
     }),
   ];
 
@@ -865,7 +908,7 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
   const waived = await rights.check(deployRights(items, { subscription, group: { id: group, exists: existingGroup !== null }, pushesTo: pushRepositories(project.projectId, project.stage), ...privateAt, ...(joins.length > 0 && { joins }), ...remoteBuildAt }, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, targetWrite));
 
   const plan: Plan = { version: 1, projectId: project.projectId, stage: project.stage, app: project.app, subscription: choices.subscription, resourceGroup: choices.resourceGroup, region, items };
-  const outside = environment === null || environmentSentWhole ? [] : await outsideFunctionsVnet(arm, choices, { environment, projectVnet, groupExists: existingGroup !== null });
+  const outside = environment === null || environmentSentWhole ? [] : await outsideFunctionsVnet(arm, choices, { environment, projectVnet: vnets.project, groupExists: existingGroup !== null });
   const notices = [...defaultNetworkNotice(choices, items), ...(await takenNameNotices(everyEnvironment, choices, items)), ...outside, ...(vnet?.notices ?? []),...approvalNotices(items, { mayApprove: !waived.some((need) => need.whenMissing === "request-approval"), keptPending: door?.pending === true })];
 
   if (notices.length > 0) plan.notices = notices;
@@ -886,7 +929,7 @@ async function planStage(arm: ArmClient, project: AppIdentity, choices: Infrastr
  * Preview's env comes from the env holder when the Project has one (a
  * Project with Container Apps).
  */
-async function planPreviewFunctions(arm: ArmClient, project: AppIdentity & { stage: PreviewStage }, choices: InfrastructureChoices): Promise<Plan> {
+async function planPreviewFunctions(arm: ArmClient, project: NamedApp & { stage: PreviewStage }, choices: InfrastructureChoices): Promise<Plan> {
   const subscription = `/subscriptions/${choices.subscription}`;
   const group = `${subscription}/resourceGroups/${choices.resourceGroup}`;
   const productionGroup = choices.production?.resourceGroup;
@@ -919,13 +962,14 @@ async function planPreviewFunctions(arm: ArmClient, project: AppIdentity & { sta
   // Production's region: a Preview sits beside it, and a subnet takes Function Apps of its own region only.
   const region: RegionChoice = { value: production.location, source: "link" };
   const found = (resource: { tags?: Tags | null | undefined } | null) => (resource === null ? null : { tags: resource.tags ?? {} });
-  const identityId = `${group}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${previewResourceName(project.stage, project.app)}`;
+  const identityId = await settledIdentity(arm, await appIdentityChoice(project.naming, project), { groupId: group, projectId: project.projectId, exists: existingGroup !== null, given: { on: group, roles: [builtInRole.blobDataOwner.id] } });
   const identity = existingGroup === null ? null : await arm.get(identityId, apiVersions.identity, userAssignedIdentity);
-  const holderId = await envHolderId(choices.subscription, choices.resourceGroup, project.projectId);
+  const holderAt = { subscription: choices.subscription, previewGroup: choices.resourceGroup, exists: existingGroup !== null };
+  const holderId = await envHolderId(arm, project.naming, holderAt);
   const holder = existingGroup === null ? null : await arm.get(holderId, apiVersions.job, holderRead);
   // A Project whose Apps all run on Functions: its first Preview makes the env holder, as a Container Apps Project's does, in the holder Environment
   // made beside it when the holder isn't there yet or runs in it. A Project with an Environment gets its holder from a Container App.
-  const holderEnvironment = choices.environment === "" ? await holderEnvironmentId(choices.subscription, choices.resourceGroup, project.projectId) : null;
+  const holderEnvironment = choices.environment === "" ? await holderEnvironmentId(arm, project.naming, holderAt) : null;
   const runsIn = holder?.properties?.environmentId ?? holderEnvironment;
 
   const holderInputs: PlanInput[] =
@@ -936,6 +980,9 @@ async function planPreviewFunctions(arm: ArmClient, project: AppIdentity & { sta
           { kind: "env-holder", id: holderId, name: nameOf(holderId), location: production.location, wanted: true, existing: found(holder), madeWith: previewGroupTags(project.projectId) },
         ];
 
+  // In a Project with an Environment, one that is there is in the Plan for its tags alone.
+  if (holderEnvironment === null && holder !== null) holderInputs.push({ kind: "env-holder", id: holderId, name: nameOf(holderId), wanted: true, existing: found(holder) });
+
   const inputs: PlanInput[] = [
     ...providers.map((entry): PlanInput => ({ kind: "provider", id: `${subscription}/providers/${entry.namespace}`, name: entry.namespace, wanted: true, existing: registered(entry) ? { tags: {} } : null })),
     { kind: "resource-group", id: group, name: choices.resourceGroup, location: region.value, wanted: true, existing: found(existingGroup) },
@@ -943,7 +990,7 @@ async function planPreviewFunctions(arm: ArmClient, project: AppIdentity & { sta
     // Production's Functions subnet, used as it is: never sent.
     ...(production.subnet === null ? [] : [{ kind: "subnet" as const, id: production.subnet, name: nameOf(production.subnet), wanted: true, existing: { tags: {} } }]),
     { kind: "identity", id: identityId, name: nameOf(identityId), location: region.value, wanted: true, existing: found(identity), app: project.app },
-    ...(await planFunctionApp(arm, project, { groupId: group, groupExists: existingGroup !== null, location: region.value, linkedName: previewResourceName(project.stage, project.app), imageTag: undefined, settings: choices.settings })),
+    ...(await planFunctionApp(arm, project, { groupId: group, groupExists: existingGroup !== null, location: region.value, linkedName: await previewResourceName(project.naming, project.stage, project.app), imageTag: undefined, settings: choices.settings })),
   ];
 
   const items = withRecreated(diffPlan(project, inputs, [], arm.telemetry), found(identity), isAppResource).map((item) => (item.kind === "env-holder" && runsIn !== null ? { ...item, runsIn } : item));
@@ -988,7 +1035,7 @@ async function planPreviewFunctions(arm: ArmClient, project: AppIdentity & { sta
  * Preview group neither there nor one the login may make
  * PREVIEW_GROUP_MISSING.
  */
-async function planPreviewInfrastructure(arm: ArmClient, project: AppIdentity & { stage: PreviewStage }, choices: InfrastructureChoices, options: PlanOptions): Promise<Plan> {
+async function planPreviewInfrastructure(arm: ArmClient, project: NamedApp & { stage: PreviewStage }, choices: InfrastructureChoices, options: PlanOptions): Promise<Plan> {
   if (!sharesKind(targetOf(choices), "environment")) return planPreviewFunctions(arm, project, choices);
 
   if (isJob(choices)) throw new AzineError("INVALID_ARGUMENTS", `${project.app} is a job, and jobs are left out of Previews`, { details: { app: project.app } });
@@ -1020,12 +1067,13 @@ async function planPreviewInfrastructure(arm: ArmClient, project: AppIdentity & 
 
   refuseDeletingGroup(existingGroup);
 
-  const identityId = `${group}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${await previewIdentityName(project.projectId)}`;
+  const identityId = await settledIdentity(arm, await previewIdentityChoice(project.naming), { groupId: group, projectId: project.projectId, exists: existingGroup !== null, given: { on: existingRegistry.id, roles: pullRoles } });
   const identity = existingGroup === null ? null : await arm.get(identityId, apiVersions.identity, userAssignedIdentity);
   // Production's registry in whichever mode it is.
   const registryAbac = isAbacRegistry(existingRegistry);
   const acrPull = await pullInput(arm, project, { registry: existingRegistry.id, abac: registryAbac, identity: identityId, principalId: identity?.properties.principalId ?? null, listAt: existingRegistry.id });
-  const holderId = await envHolderId(choices.subscription, choices.resourceGroup, project.projectId);
+  const holderAt = { subscription: choices.subscription, previewGroup: choices.resourceGroup, exists: existingGroup !== null };
+  const holderId = await envHolderId(arm, project.naming, holderAt);
   const holder = existingGroup === null ? null : await arm.get(holderId, apiVersions.job, holderRead);
   // The Preview's resources go where the Environment is: an App and its Environment share a region.
   const region: RegionChoice = { value: environment.location, source: "environment" };
@@ -1054,11 +1102,13 @@ async function planPreviewInfrastructure(arm: ArmClient, project: AppIdentity & 
       groupId: group,
       groupExists: existingGroup !== null,
       location: region.value,
-      linkedName: previewResourceName(project.stage, project.app),
+      linkedName: await previewResourceName(project.naming, project.stage, project.app),
       imageTag: choices.imageTag,
       settings: stageSettings(project.stage, choices.settings),
+      addresses: choices.addresses,
       drift: choices.drift,
-      forced: { port: choices.port, identityId, loginServer: existingRegistry.properties?.loginServer },
+      keepsKeys: choices.keepsKeys,
+      forced: { internal: choices.internal, port: choices.port, identityId, loginServer: existingRegistry.properties?.loginServer },
     }),
   ];
 
@@ -1097,7 +1147,7 @@ async function planPreviewInfrastructure(arm: ArmClient, project: AppIdentity & 
  * provider the login can't register, a right it lacks (the identity's
  * Storage Blob Data Owner on its account among them).
  */
-async function planFunctionsInfrastructure(arm: ArmClient, project: AppIdentity, choices: InfrastructureChoices, options: PlanOptions): Promise<Plan> {
+async function planFunctionsInfrastructure(arm: ArmClient, project: NamedApp, choices: InfrastructureChoices, options: PlanOptions): Promise<Plan> {
   const subscription = `/subscriptions/${choices.subscription}`;
   const group = `${subscription}/resourceGroups/${choices.resourceGroup}`;
   // A workspace Function App built in Azure: its build runs in the Project's registry, as a Container App's does.
@@ -1107,7 +1157,7 @@ async function planFunctionsInfrastructure(arm: ArmClient, project: AppIdentity,
   const [providers, regions, existingGroup, registries, offer] = await allInOrder([
     allInOrder(namespaces.map(async (namespace): Promise<{ namespace: string; found: z.infer<typeof provider> | null }> => ({ namespace, found: await arm.get(`${subscription}/providers/${namespace}`, apiVersions.provider, provider) }))),
     // A Function App goes only where Flex Consumption runs.
-    regionsOf(arm, choices.subscription, choices.resourceGroup, true),
+    regionsOf(arm, choices.subscription, choices.resourceGroup, true, options.onAssignments),
     readGroup(arm, choices.subscription, choices.resourceGroup),
     remoteBuild === undefined ? Promise.resolve([]) : arm.list(`${subscription}/providers/Microsoft.ContainerRegistry/registries`, apiVersions.registry, registry),
     remoteBuild === undefined ? Promise.resolve(null) : readSubscriptionOffer(arm, choices.subscription),
@@ -1122,7 +1172,7 @@ async function planFunctionsInfrastructure(arm: ArmClient, project: AppIdentity,
 
   checkPickedStillExist(choices, { group: existingGroup, environment: {}, registry: remoteBuild === undefined ? {} : existingRegistry });
 
-  const { identity: identityId } = await projectResourceIds(project, { resourceGroup: group, environment: group, registry: group });
+  const identityId = await settledIdentity(arm, await appIdentityChoice(project.naming, project), { groupId: group, projectId: project.projectId, exists: existingGroup !== null, given: { on: group, roles: [builtInRole.blobDataOwner.id] } });
   const identity = existingGroup === null ? null : await arm.get(identityId, apiVersions.identity, userAssignedIdentity);
 
   // The Project's VNet, which the Function App joins: a mixed Project's Environment's, or its own.
@@ -1139,6 +1189,7 @@ async function planFunctionsInfrastructure(arm: ArmClient, project: AppIdentity,
     subscription: choices.subscription,
     resourceGroup: { name: choices.resourceGroup, id: group, exists: existingGroup !== null },
     projectId: project.projectId,
+    vnets: await vnetIds(arm, project.naming, { groupId: group, environmentId, exists: existingGroup !== null, subnet: environment?.properties?.vnetConfiguration?.infrastructureSubnetId ?? null }),
     environmentId,
     environment,
     network: choices.network,
@@ -1165,7 +1216,7 @@ async function planFunctionsInfrastructure(arm: ArmClient, project: AppIdentity,
   const tagsOf = (resource: { tags?: Tags | null | undefined } | null) => (resource === null ? null : { tags: resource.tags ?? {} });
 
   // The registry the build runs in: the Project's, made with the Plan when it doesn't exist; a private one's staging registry beside it, where the build pushes.
-  const registryId = remoteBuild === undefined ? null : (await infrastructureIds(project, choices, existingRegistry?.id ?? null)).registry;
+  const registryId = remoteBuild === undefined ? null : (existingRegistry?.id ?? `${group}/providers/Microsoft.ContainerRegistry/registries/${choices.registry}`);
   const registryPrivate = existingRegistry === null ? choices.privateRegistry === true : isPrivateRegistry(existingRegistry);
 
   const staging =
@@ -1419,8 +1470,8 @@ function doorJoins(items: PlanItem[], at: { projectGroup: string; borrowedVnet: 
  * shares the other instead. A login with roles on
  * its own groups only sees those groups' Environments in the
  * subscription-wide list, a 200 and no error (observed for the VNet list on
- * real Azure; taken to hold for Microsoft.App alike, a guess), and a
- * refused list finds nothing: the lookup never fails a deploy.
+ * real Azure; assumed to hold for Microsoft.App alike), and a refused list
+ * finds nothing: the lookup never fails a deploy.
  */
 async function takenNameNotices(everyEnvironment: () => Promise<ManagedEnvironment[]>, choices: InfrastructureChoices, items: PlanItem[]): Promise<PlanNotice[]> {
   const made = items.find((entry) => entry.kind === "environment" && entry.action === "create");
@@ -1621,8 +1672,8 @@ async function readGroup(arm: ArmClient, subscription: string, name: string): Pr
  * The Preview group, found first: the group as it is, null when it isn't
  * there and the login may make it, and `missing` when the login may not:
  * neither there, nor one it may read (a login with a role on production's
- * group alone is refused the read whether the group exists or not:
- * `onlyGroup` in the tests, as ARM answered such a login on 2026-11-08).
+ * group alone is refused the read whether the group exists or not, observed
+ * 2026-11-08).
  */
 async function readPreviewGroup(arm: ArmClient, subscription: string, name: string): Promise<ResourceGroup | null | "missing"> {
   const group = await arm.get(`/subscriptions/${subscription}/resourceGroups/${name}`, apiVersions.resourceGroup, resourceGroup).catch(async (error: Error) => {
@@ -1663,7 +1714,7 @@ export function previewGroupTags(projectId: string): Tags {
 }
 
 /** What planning the env holder reads of a Plan: a deploy's, or the bare one `ci` gives. */
-type HolderPlanAt = Pick<Plan, "subscription" | "projectId" | "items"> & { region: { value: string } };
+type HolderPlanAt = Pick<Plan, "subscription" | "items"> & { region: { value: string } };
 
 /** One App's keys Previews get as Previews turn on: production's values for them are copied to the env holder. */
 export type PreviewsKeys = { target: DeployedApp; keys: readonly string[] };
@@ -1679,7 +1730,7 @@ export type PreviewsEnvPlan = { items: PlanItem[]; set: HeldWrite[] };
  * Previews' narrower identity. A key production's App no longer has is left
  * out. No key, no rows and nothing read.
  */
-export async function planPreviewsEnv(arm: ArmClient, at: { subscription: string; projectId: string; region: string; previewGroup: string; environment: string | null }, apps: readonly PreviewsKeys[]): Promise<PreviewsEnvPlan> {
+export async function planPreviewsEnv(arm: ArmClient, naming: Naming, at: { subscription: string; region: string; previewGroup: string; environment: string | null; tags?: ProjectTags | undefined }, apps: readonly PreviewsKeys[]): Promise<PreviewsEnvPlan> {
   const asked = apps.filter((entry) => entry.keys.length > 0);
 
   if (asked.length === 0) return { items: [], set: [] };
@@ -1696,7 +1747,7 @@ export async function planPreviewsEnv(arm: ArmClient, at: { subscription: string
 
   if (set.length === 0) return { items: [], set };
 
-  const items = await planEnvHolder(arm, { subscription: at.subscription, projectId: at.projectId, region: { value: at.region }, items: [] }, at.previewGroup, at.environment);
+  const items = await planEnvHolder(arm, naming, { subscription: at.subscription, region: { value: at.region }, items: [] }, at.previewGroup, at.environment, at.tags);
 
   return { items: items.filter((entry) => entry.kind !== "preview-group"), set };
 }
@@ -1713,9 +1764,10 @@ export async function planPreviewsEnv(arm: ArmClient, at: { subscription: string
  * holder; null when the Project has none, its Apps all on Functions: a
  * holder not there yet then runs in the holder Environment, made in the
  * Preview group with it. A holder that is there keeps the Environment it
- * runs in.
+ * runs in. `projectOwn`: the Project's own tags, on what the Plan creates.
  */
-export async function planEnvHolder(arm: ArmClient, plan: HolderPlanAt, previewGroup: string, environment: string | null): Promise<PlanItem[]> {
+export async function planEnvHolder(arm: ArmClient, naming: Naming, plan: HolderPlanAt, previewGroup: string, environment: string | null, projectOwn?: ProjectTags): Promise<PlanItem[]> {
+  const { projectId } = naming;
   const found = await readPreviewGroup(arm, plan.subscription, previewGroup);
 
   if (found === "missing") throw await previewGroupMissing(arm, plan.subscription, previewGroup, "production");
@@ -1723,17 +1775,18 @@ export async function planEnvHolder(arm: ArmClient, plan: HolderPlanAt, previewG
   refuseDeletingGroup(found);
 
   const groupId = `/subscriptions/${plan.subscription}/resourceGroups/${previewGroup}`;
-  const holderId = await envHolderId(plan.subscription, previewGroup, plan.projectId);
+  const holderAt = { subscription: plan.subscription, previewGroup, exists: found !== null };
+  const holderId = await envHolderId(arm, naming, holderAt);
   const holder = found === null ? null : await arm.get(holderId, apiVersions.job, holderRead);
-  const tags = previewGroupTags(plan.projectId);
+  const tags = previewGroupTags(projectId);
   const own = plan.items.some((entry) => entry.kind === "environment");
   // Production's, else the holder Environment: read when the holder isn't there to be made in it, or runs in it.
-  const holderEnvironment = own || environment !== null ? null : await holderEnvironmentId(plan.subscription, previewGroup, plan.projectId);
+  const holderEnvironment = own || environment !== null ? null : await holderEnvironmentId(arm, naming, holderAt);
   const runsIn = holder?.properties?.environmentId ?? environment ?? holderEnvironment;
 
-  const items = diffPlan({ projectId: plan.projectId, stage: productionStage }, [
+  const items = diffPlan({ projectId, stage: productionStage }, [
     { kind: "preview-group", id: groupId, name: previewGroup, location: plan.region.value, wanted: true, existing: found === null ? null : { tags: found.tags ?? {} }, madeWith: tags },
-    ...(holderEnvironment === null ? [] : await holderEnvironmentInputs(arm, holderEnvironment, holder, { groupFound: found !== null, location: plan.region.value, projectId: plan.projectId })),
+    ...(holderEnvironment === null ? [] : await holderEnvironmentInputs(arm, holderEnvironment, holder, { groupFound: found !== null, location: plan.region.value, projectId })),
     { kind: "env-holder", id: holderId, name: nameOf(holderId), location: plan.region.value, wanted: true, existing: holder === null ? null : { tags: holder.tags ?? {} }, madeWith: tags, change: "Preview and Development values" },
   ]).map((item) => (item.kind === "env-holder" && !own && runsIn !== null ? { ...item, runsIn } : item));
 
@@ -1741,7 +1794,7 @@ export async function planEnvHolder(arm: ArmClient, plan: HolderPlanAt, previewG
 
   await checkRights(arm, deployRights(items, { subscription, group: { id: groupId, exists: found !== null } }, { newGroup: newGroupHint, roleAssignment: roleAssignmentHint }, () => undefined));
 
-  return items;
+  return tagItems(items, projectOwn, "production");
 }
 
 /**
@@ -1838,7 +1891,7 @@ export type RegistryById = { found: Registry } | { found: null; problem: "not-an
  * can be used. ARM answers 404 both for a registry that isn't there and for
  * a subscription the login has no role in (which one it sends there is
  * untested), so a missing one says both; a refused read says the login
- * can't read it. The CLI's terminal and the dashboard show `why` as it is.
+ * can't read it. The CLI shows `why` as it is.
  */
 export async function readRegistryById(arm: ArmClient, id: string): Promise<RegistryById> {
   if (registryIdParts(id) === null) return { found: null, problem: "not-an-id", why: "not a registry's resource ID: /subscriptions/…/providers/Microsoft.ContainerRegistry/registries/<name>" };
@@ -1850,6 +1903,39 @@ export async function readRegistryById(arm: ArmClient, id: string): Promise<Regi
   if (read === null) return { found: null, problem: "not-found", why: "no registry at this ID, or this login can't see its subscription" };
 
   return { found: read };
+}
+
+/**
+ * The Environment a deploy names by its resource ID, as it is on Azure: one
+ * someone made, so one that isn't there is ENVIRONMENT_NOT_FOUND, and one in
+ * another subscription than the deploy's INVALID_ARGUMENTS. A refused read
+ * throws as Azure answered it. The Plan refuses each the same way; read on
+ * its own, a terminal says so before its other questions.
+ */
+export async function readEnvironmentById(arm: ArmClient, id: string, subscription: string): Promise<ManagedEnvironment> {
+  checkEnvironmentSubscription(id, subscription);
+
+  const found = await arm.get(id, apiVersions.environment, managedEnvironment);
+
+  if (found === null) throw environmentByIdNotFound(id);
+
+  return found;
+}
+
+/**
+ * The registry a deploy names by its resource ID, as it is on Azure: one
+ * that isn't there is REGISTRY_NOT_FOUND, or RESOURCE_GROUP_DELETING while
+ * Azure is still deleting its group. A refused read throws as Azure
+ * answered it. The Plan refuses each the same way.
+ */
+export async function readNamedRegistry(arm: ArmClient, id: string): Promise<Registry> {
+  const found = await arm.get(id, apiVersions.registry, registry);
+
+  if (found !== null) return found;
+
+  await groupStates(arm, "").refuse(id, { holds: `the registry ${nameOf(id)}`, instead: "registry" });
+
+  throw registryByIdNotFound(id);
 }
 
 /** What a deleting group holds that the deploy needs, and the choice to make otherwise instead of waiting for it. */
@@ -2022,11 +2108,11 @@ const functionsService = "Azure Functions (Flex Consumption)";
  * `group` (null before it is known). A Project with a Function App needs both services: its Function Apps on Flex
  * Consumption, and the env holder's Environment, or a Container App added later, in the same region.
  */
-async function regionsOf(arm: ArmClient, subscription: string, group: string | null, withFunctions: boolean): Promise<Regions> {
+async function regionsOf(arm: ArmClient, subscription: string, group: string | null, withFunctions: boolean, onAssignments?: PlanOptions["onAssignments"]): Promise<Regions> {
   const [app, locations, allowed, flex] = await Promise.all([
     arm.get(`/subscriptions/${subscription}/providers/Microsoft.App`, apiVersions.provider, provider),
     arm.list(`/subscriptions/${subscription}/locations`, apiVersions.location, location),
-    allowedRegions(arm, subscription, group),
+    allowedRegions(arm, subscription, group, onAssignments),
     withFunctions ? flexConsumptionRegions(arm, subscription) : Promise.resolve(null),
   ]);
 
@@ -2102,6 +2188,30 @@ export async function regionOptions(arm: ArmClient, subscription: string, withFu
 export async function defaultRegion(arm: ArmClient, subscription: string, candidates: InfrastructureChoices["region"], group: string | null = null, withFunctions = false): Promise<RegionChoice> {
   return chooseRegion(candidates, await regionsOf(arm, subscription, group, withFunctions), null, null);
 }
+
+/**
+ * The region a first deploy's Plan will choose, for the names that have it
+ * and are needed before the Plan: from the same choices, read the same way.
+ */
+export async function regionToName(arm: ArmClient, choices: Pick<InfrastructureChoices, "subscription" | "resourceGroup" | "environment" | "region" | "subnet" | "withFunctions">): Promise<string> {
+  const { subscription, resourceGroup: group, environment, region, subnet } = choices;
+
+  if (region.given !== undefined) return regionKey(region.given.value);
+
+  const existingGroup = group === "" ? null : await arm.get(`/subscriptions/${subscription}/resourceGroups/${group}`, apiVersions.resourceGroup, resourceGroup);
+  const environmentThere = environment !== "" && (existingGroup !== null || environmentIdParts(environment) !== null);
+
+  const [regions, found, vnet] = await Promise.all([
+    regionsOf(arm, subscription, group === "" ? null : group, choices.withFunctions === true),
+    environmentThere ? arm.get(environmentIdOf(subscription, group, environment), apiVersions.environment, managedEnvironment) : null,
+    subnet === undefined ? null : whenRefused(arm.get(vnetOfSubnet(subnet), apiVersions.virtualNetwork, located), null),
+  ]);
+
+  return chooseRegion(region, regions, found?.location ?? null, existingGroup?.location ?? null, vnet?.location ?? null).value;
+}
+
+/** Where a resource is. */
+const located = z.object({ location: z.string() });
 
 /** Where a region nothing in this deploy can change comes from, as a refusal names it. */
 const fixedBy = {

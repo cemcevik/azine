@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { AzineError } from "@azine/engine";
@@ -17,15 +18,61 @@ const lockFile = z.object({ pid: z.number(), command: z.string() });
 
 type Holder = z.infer<typeof lockFile>;
 
+/** How often a hold is tried for: other commands can take it and end while this one tries. */
+const takeOverAttempts = 10;
+
 function lockPath(config: string, projectId: string): string {
   return join(config, "locks", `${projectId}.json`);
 }
 
 /** The env command holding the Project on this machine, if one runs. */
 export async function envCommandRunning(io: OnMachine, projectId: string): Promise<Holder | null> {
-  const parsed = lockFile.safeParse(await readFile(lockPath(io.configFolder, projectId), "utf8").then((text) => JSON.parse(text), () => null));
+  return runningHolder(io, lockPath(io.configFolder, projectId));
+}
 
-  return parsed.success && parsed.data.pid !== io.processes.pid && (await io.processes.running(parsed.data.pid)) !== null ? parsed.data : null;
+/** The command `file` names, while its process runs; null for no file, or one that names none (what a machine that lost power can leave). */
+async function runningHolder(io: OnMachine, file: string): Promise<Holder | null> {
+  const holder = await readFile(file, "utf8").then((text) => lockFile.parse(JSON.parse(text))).catch(() => null);
+
+  return holder !== null && holder.pid !== io.processes.pid && (await io.processes.running(holder.pid)) !== null ? holder : null;
+}
+
+/**
+ * Puts the file `from` at `path` too, whole from the first moment it is
+ * there; false when a file is there already. On a file system without hard
+ * links it is a copy, whose text comes a moment after its name.
+ */
+async function placed(from: string, path: string): Promise<boolean> {
+  const taken = (error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") return false;
+
+    throw error;
+  };
+
+  return link(from, path)
+    .then(() => true, taken)
+    .catch(() => copyFile(from, path, constants.COPYFILE_EXCL).then(() => true, taken));
+}
+
+/**
+ * Takes a stale file away. Another command may have taken the Project over
+ * since the file was read, so the file is moved aside first, which only one
+ * command can do, and goes back if its holder runs.
+ */
+async function removeStale(io: OnMachine, path: string): Promise<void> {
+  const aside = `${path}.${crypto.randomUUID()}.stale`;
+
+  const moved = await rename(path, aside).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+
+    throw error;
+  });
+
+  if (!moved) return;
+
+  if ((await runningHolder(io, aside)) !== null) await placed(aside, path);
+
+  await rm(aside, { force: true });
 }
 
 /** DEPLOY_IN_PROGRESS for `command`, refused while `holder` runs. */
@@ -46,26 +93,24 @@ export async function holdProject(io: OnMachine, projectId: string, command: str
 
   await mkdir(join(io.configFolder, "locks"), { recursive: true, mode: 0o700 });
 
-  for (let attempt = 0; ; attempt += 1) {
-    const made = await open(path, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "EEXIST") return null;
+  // Written beside the hold's file first: a command that finds the file always finds its holder in it.
+  const own = `${path}.${crypto.randomUUID()}.tmp`;
 
-      throw error;
-    });
+  await writeFile(own, `${JSON.stringify({ pid: io.processes.pid, command })}\n`, { mode: 0o600, flag: "wx" });
 
-    if (made !== null) {
-      await made.writeFile(`${JSON.stringify({ pid: io.processes.pid, command })}\n`);
-      await made.close();
+  try {
+    for (let attempt = 0; attempt < takeOverAttempts; attempt += 1) {
+      if (await placed(own, path)) return { release: () => rm(path, { force: true }) };
 
-      return { release: () => rm(path, { force: true }) };
+      const holder = await envCommandRunning(io, projectId);
+
+      if (holder !== null) throw envCommandInProgress(holder, command, app);
+
+      await removeStale(io, path);
     }
-
-    const holder = await envCommandRunning(io, projectId);
-
-    if (holder !== null) throw envCommandInProgress(holder, command, app);
-
-    if (attempt > 0) throw new AzineError("INTERNAL_ERROR", `azine couldn't take over the stale lock ${path}`);
-
-    await rm(path, { force: true });
+  } finally {
+    await rm(own, { force: true });
   }
+
+  throw new AzineError("INTERNAL_ERROR", `azine couldn't take over the stale lock ${path}`);
 }

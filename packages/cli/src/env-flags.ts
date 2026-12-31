@@ -20,6 +20,15 @@ export function envFlag(value: string | undefined): boolean | undefined {
   return !["0", "false"].includes(value.trim().toLowerCase());
 }
 
+/**
+ * Whether a CI service runs azine: GitHub Actions, or another that sets
+ * `CI`, as most do. Wider than `inCiMode`, which is about the CI azine
+ * signs in from and writes a workflow for.
+ */
+export function runsInCi(env: Record<string, string | undefined>): boolean {
+  return env.GITHUB_ACTIONS === "true" || envFlag(env.CI) === true;
+}
+
 /** How azine was started: the npm launcher and azine-action set `AZINE_LAUNCHED_BY`; unset, or a value off the list, is the binary itself. */
 export function launchedByOf(env: Record<string, string | undefined>): LaunchedBy {
   const value = env.AZINE_LAUNCHED_BY?.trim();

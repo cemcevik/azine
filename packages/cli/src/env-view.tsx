@@ -5,6 +5,7 @@ import { Box, Text, useInput, useWindowSize } from "ink";
 
 import { oneLine } from "./tui/checklist.tsx";
 import { cut, fitted, writtenNote } from "./tui/fit.ts";
+import { cutToLines, hintLines, lineLines, roomFor, RowsInView, textLines } from "./tui/in-view.tsx";
 import { ask, Cancelled, Dim, editText, Hints, KeyLines, Labelled, Line, Styled, Typed, useCancel, wrapped } from "./tui/look.tsx";
 import { plain } from "@azine/engine";
 
@@ -95,6 +96,8 @@ function pendingLine(view: EnvView, pending: Pending): string {
 function RowNote({ row, kind, now, room }: { row: Row; kind: PendingKind | null; now: number; room: number }) {
   if (kind !== null) return <Dim>{cut(marks[kind].note, room)}</Dim>;
 
+  if (row.listed?.addressOf !== undefined && row.listed.changedInAzure !== true) return <Dim>{cut(`${plain(row.listed.addressOf)}'s address`, room)}</Dim>;
+
   if (row.listed?.changedInAzure === true) return <Styled hue="yellow">{cut("changed in Azure", room)}</Styled>;
 
   if (row.listed?.writtenAt === null || row.listed?.writtenAt === undefined) return null;
@@ -144,20 +147,27 @@ function nameProblem(view: EnvView, pending: Pending, name: string): string | nu
   return envNameProblem(name, { vars: view.azure.keys, added, store: view.azure.store })?.sentence ?? null;
 }
 
+const readOnlyNote = "Read-only: who wrote these needs secret read access, and so do their values";
+
+/** The keys while a name or a value is typed. */
+const typingHint = (typing: Typing) => (typing.kind === "name" ? "letters, digits, _ . - · ⏎ next · esc back · ctrl+c cancel" : "typed hidden · ⏎ sets it · esc back · ctrl+c cancel");
+
+/** A value being typed: a dot for each character, up to 12. */
+const hiddenTyped = (text: string) => "•".repeat(Math.min(text.length, 12));
+
 /** The line being typed, its hint, and what is wrong with it. */
 function TypingLine({ typing, field, problem }: { typing: Typing; field: TextField; problem: string | null }) {
   const name = typing.kind === "name";
-  const dots = (text: string) => "•".repeat(Math.min(text.length, 12));
 
   return (
     <Box flexDirection="column">
       <Line mark="ask">
         <Styled bold>{name ? "Key name " : `Value of ${plain(typing.key)} `}</Styled>
         {/* A value's dots don't say where in it the cursor is. */}
-        {name ? <Typed field={field} /> : <Typed field={{ text: field.text, cursor: field.text.length }} shown={dots} />}
+        {name ? <Typed field={field} /> : <Typed field={{ text: field.text, cursor: field.text.length }} shown={hiddenTyped} />}
       </Line>
       {problem === null ? null : <Line mark="failed">{problem}</Line>}
-      <Hints>{name ? "letters, digits, _ . - · ⏎ next · esc back · ctrl+c cancel" : "typed hidden · ⏎ sets it · esc back · ctrl+c cancel"}</Hints>
+      <Hints>{typingHint(typing)}</Hints>
     </Box>
   );
 }
@@ -197,7 +207,7 @@ function EnvViewScreen({ app, view, check, finish, clock }: { app: string; view:
   const row = rows[at];
   const now = clock.now();
   const width = Math.max(0, ...rows.map((entry) => plain(entry.name).length)) + 2;
-  const { columns } = useWindowSize();
+  const { columns, rows: windowRows } = useWindowSize();
   // What the names leave of the terminal, one column spare: a row never wraps.
   const room = columns - 1 - "  ❯ + ".length - width;
   const values = readable && shown ? rows.map((entry) => valueOf(view, entry, pending)) : [];
@@ -322,52 +332,67 @@ function EnvViewScreen({ app, view, check, finish, clock }: { app: string; view:
 
   if (settled) return <SettledLine view={view} pending={pending} />;
 
+  const titleNote = `  ${plain(app)} · ${readable ? (shown ? "values shown" : "values hidden") : "names only, read-only"}`;
+  const keysLine = readable ? `↑↓ move · v ${shown ? "hide" : "show"} values · a add · e edit · d delete · ⏎ apply · esc cancel · ctrl+c cancel` : "↑↓ move · ⏎ or esc leave · ctrl+c cancel";
+  const typingProblem = typing?.kind === "name" && field.text.trim() !== "" ? (nameProblem(view, pending, field.text.trim()) ?? problem) : problem;
+  const inFull = typing === null && row !== undefined && focusedValue !== undefined && [...focusedValue].length > valueWidth ? focusedValue : null;
+  const replaced = typing === null && row !== undefined && focusedValue !== undefined && kindOf(view, pending, row.name) === "change" ? oneLine(azureValue(view, row.name)) : null;
+
+  const noKeys = rows.length > 0 ? null : view.azure?.store === "app-settings" ? "No env keys: a adds one" : readable ? "No env keys but PORT: a adds one" : "No env keys but PORT";
+  // Only a name is shown as it is typed; a value's dots stay on the line of its key.
+  const typedLine = typing === null ? null : typing.kind === "name" ? `Key name ${field.text}▏` : `Value of ${plain(typing.key)} ${hiddenTyped(field.text)}▏`;
+  // Under the rows, the chosen one's value whole; an edit replaces Azure's, which shows under it.
+  const underRows = [{ of: "row", label: plain(row?.name ?? ""), text: inFull }, { of: "azure", label: "Azure", text: replaced }].flatMap(({ of, label, text }) => (text === null ? [] : [{ of, label, text, textWidth: columns - 6 - Math.max(width, label.length + 2) }]));
+
+  const others =
+    lineLines(`Env in Azure${titleNote}`, columns) +
+    (noKeys === null ? 0 : hintLines(noKeys, columns)) +
+    (readable ? lineLines(pendingLine(view, pending), columns) : lineLines(readOnlyNote, columns) + (view.valuesAction === null ? 0 : hintLines(view.valuesAction, columns))) +
+    (typedLine === null ? 0 : lineLines(typedLine, columns)) +
+    (typingProblem === null ? 0 : lineLines(typingProblem, columns)) +
+    hintLines(typing === null ? keysLine : typingHint(typing), columns);
+
+  const lines = rows.map(() => 1);
+  const left = roomFor({ windowRows, others, rows: lines, values: underRows.map(({ text, textWidth }) => textLines(text, textWidth)) });
+
   return (
     <Box flexDirection="column">
       <Line mark="ask">
         <Styled bold>Env in Azure</Styled>
-        <Dim>{`  ${plain(app)} · ${readable ? (shown ? "values shown" : "values hidden") : "names only, read-only"}`}</Dim>
+        <Dim>{titleNote}</Dim>
       </Line>
-      {rows.length === 0 ? <Hints>{view.azure?.store === "app-settings" ? "No env keys: a adds one" : readable ? "No env keys but PORT: a adds one" : "No env keys but PORT"}</Hints> : null}
-      {rows.map((entry, index) => {
-        const on = index === at;
-        const kind = kindOf(view, pending, entry.name);
-        const value = values[index];
+      {noKeys === null ? null : <Hints>{noKeys}</Hints>}
+      <RowsInView rows={rows} lines={lines} at={at} room={left.rows}>
+        {(entry, index) => {
+          const on = index === at;
+          const kind = kindOf(view, pending, entry.name);
+          const value = values[index];
 
-        return (
-          <Text key={entry.name} wrap="truncate-end">
-            <Styled hue="cyan">{on ? "  ❯ " : "    "}</Styled>
-            {kind === null ? "  " : <Styled hue={marks[kind].hue}>{`${marks[kind].mark} `}</Styled>}
-            {plain(entry.name).padEnd(width)}
-            {!readable ? "" : value === undefined ? <Dim>{`${hiddenValue}  `}</Dim> : `${cut(value, valueWidth).padEnd(valueWidth)}  `}
-            <RowNote row={entry} kind={kind} now={now} room={room - (readable ? valueWidth + 2 : 0)} />
-          </Text>
-        );
-      })}
+          return (
+            <Text key={entry.name} wrap="truncate-end">
+              <Styled hue="cyan">{on ? "  ❯ " : "    "}</Styled>
+              {kind === null ? "  " : <Styled hue={marks[kind].hue}>{`${marks[kind].mark} `}</Styled>}
+              {plain(entry.name).padEnd(width)}
+              {!readable ? "" : value === undefined ? <Dim>{`${hiddenValue}  `}</Dim> : `${cut(value, valueWidth).padEnd(valueWidth)}  `}
+              <RowNote row={entry} kind={kind} now={now} room={room - (readable ? valueWidth + 2 : 0)} />
+            </Text>
+          );
+        }}
+      </RowsInView>
       {readable ? null : (
         <>
-          <Line mark="notice">Read-only: who wrote these needs secret read access, and so do their values</Line>
+          <Line mark="notice">{readOnlyNote}</Line>
           {view.valuesAction === null ? null : <Hints>{view.valuesAction}</Hints>}
         </>
       )}
       {readable ? <Line>{<Dim>{pendingLine(view, pending)}</Dim>}</Line> : null}
-      {typing === null && row !== undefined && focusedValue !== undefined && [...focusedValue].length > valueWidth ? (
-        <Labelled indent={6} label={plain(row.name)} width={width}>
-          {focusedValue}
+      {underRows.map(({ of, label, text, textWidth }, place) => (
+        <Labelled key={of} indent={6} label={label} width={width}>
+          {cutToLines(text, textWidth, left.values[place] ?? 1)}
         </Labelled>
-      ) : null}
-      {/* An edit replaces Azure's value: what it replaces shows while its row is highlighted. */}
-      {typing === null && row !== undefined && focusedValue !== undefined && kindOf(view, pending, row.name) === "change" ? (
-        <Labelled indent={6} label="Azure" width={width}>
-          {oneLine(azureValue(view, row.name))}
-        </Labelled>
-      ) : null}
+      ))}
       {typing === null && problem !== null ? <Line mark="failed">{problem}</Line> : null}
-      {typing === null ? (
-        <Hints>{readable ? `↑↓ move · v ${shown ? "hide" : "show"} values · a add · e edit · d delete · ⏎ apply · esc cancel · ctrl+c cancel` : "↑↓ move · ⏎ or esc leave · ctrl+c cancel"}</Hints>
-      ) : (
-        <TypingLine typing={typing} field={field} problem={typing.kind === "name" && field.text.trim() !== "" ? (nameProblem(view, pending, field.text.trim()) ?? problem) : problem} />
-      )}
+      {typing === null ? <Hints>{keysLine}</Hints> : <TypingLine typing={typing} field={field} problem={typingProblem} />}
     </Box>
   );
 }

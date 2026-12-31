@@ -2,7 +2,7 @@
 
 import { groupDeleteTime } from "@azine/engine";
 
-import { loginErrors, loginFlags, writeFormatErrors } from "./shared.ts";
+import { localFileNotices, loginErrors, loginFlags, writeFormatErrors } from "./shared.ts";
 
 import type { CommandDefinition } from "../command-definition.ts";
 
@@ -24,6 +24,12 @@ export const destroyCommands = {
         ]
       },
       {
+        "heading": "Apps that azine.json does not list",
+        "body": [
+          "An App of this Project that runs in Azure and is not in `apps` of `azine.json`, for example because its code is on another branch, keeps running. azine also keeps its images and the shared resources that it uses. The Plan names the App on those rows. To delete it, run `azine destroy` on the branch whose `azine.json` lists it."
+        ]
+      },
+      {
         "heading": "Confirm",
         "body": [
           "At a terminal, type the Project's name to confirm. Without a terminal, for example as an agent, pass the name with `--confirm`. With `--app`, give the App's name instead."
@@ -38,7 +44,8 @@ export const destroyCommands = {
       {
         "kind": "ci-workflow-left",
         "when": "azine removed the Project's CI setup in Azure. Delete the workflow file at `path`, then commit and push. Its runs can no longer sign in to Azure."
-      }
+      },
+      ...localFileNotices,
     ],
     positionals: [],
     flags: [
@@ -54,6 +61,8 @@ export const destroyCommands = {
       ...loginErrors,
       NOT_LINKED: "run azine destroy in the folder that holds the Project's azine.json",
       REGION_NOT_ALLOWED: "ask the policy's owner for an exemption, then run azine destroy again. A location policy refused a new tag on a shared resource that azine transfers to a different Project",
+      TAG_REQUIRED: "run azine deploy with the flag of each tag in details.tags (allowed lists its values if the rule limits them), then run azine destroy again. The policy refused a new tag on a shared resource that azine transfers to a different Project",
+      POLICY_DENIED: "show your user details.policies (or the message, if it is empty). Ask the owner of the policy for an exemption, then run azine destroy again. The policy refused a new tag on a shared resource that azine transfers to a different Project",
       QUOTA_EXCEEDED: "free or raise the quota that the message names, then run azine destroy again",
       RESOURCE_GROUP_DELETING: `wait until Azure deletes details.resourceGroup and all that it holds, which can take ${groupDeleteTime}. Then run azine destroy again`,
       CONFIRM_REQUIRED: destroyConfirmHint("set to details.project"),

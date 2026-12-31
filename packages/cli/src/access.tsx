@@ -1,11 +1,10 @@
 import { printJson } from "./json-print.ts";
-import { AzineError, addAccess, appObject, appResourceId, findPrincipals, needsLogin, peopleRegistrationOf, previewLoginOf, previewsRegistrationKey, productionStage, projectOf, readAccess, readTenant, removeAccess, stagePlace } from "@azine/engine";
+import { addAccess, appObject, appPreviewsKey, appResourceId, AzineError, findPrincipals, groupIdAt, namingOf, needsLogin, peopleRegistrationOf, previewLoginOf, projectOf, readAccess, readTenant, removeAccess, previewsSide } from "@azine/engine";
 
 import { oneApp } from "./app-choice.tsx";
 import { graphOf, tenantIdOf } from "./deploy-logins.tsx";
 import { findLink } from "./link.ts";
 import { loginForSubscription } from "./login/project.ts";
-import { previewsSide } from "./preview-access.tsx";
 import { ask, Cancelled, Line, Pick, printLines, whileWorking } from "./tui/look.tsx";
 import { plain } from "@azine/engine";
 
@@ -47,9 +46,13 @@ async function peopleApp(invocation: Invocation, command: AccessCommand): Promis
   const previews = invocation.values.previews === true;
   const login = previews ? previewLoginOf(app.access ?? "public", previewsSide(link)) : null;
   const access = login?.access ?? app.access ?? "public";
-  const stage = stagePlace(link, productionStage);
+  const stage = link.stages.production;
   // The App as every `--json` names it, in each refusal's `details.app` too.
-  const named = appObject(app.name, appResourceId(app, `/subscriptions/${stage.subscription}/resourceGroups/${stage.resourceGroup}`));
+  const named = appObject(app.name, await appResourceId(namingOf(link), app, groupIdAt(stage)));
+
+  if (access === "internal") {
+    throw new AzineError("INVALID_ARGUMENTS", `${app.name}${previews ? "'s Previews have" : " has"} no sign-in: only the Project's other Apps reach ${previews ? "them" : "it"}`, { hint: peopleHint(app.name), details: { app: named, access } });
+  }
 
   if (!needsLogin(access)) throw new AzineError("INVALID_ARGUMENTS", `${app.name} has no login`, { hint: peopleHint(app.name), details: { app: named, access } });
 
@@ -62,11 +65,11 @@ async function peopleApp(invocation: Invocation, command: AccessCommand): Promis
     throw new AzineError("INVALID_ARGUMENTS", `${app.name}${previews ? "'s Previews let" : " lets"} anyone in ${tenant.name} sign in`, { hint: peopleHint(app.name), details: { app: named, access } });
   }
 
-  // A separate Previews' registration is the Previews' own, brought or made (`azine:previews`); else the App's own.
+  // The registration the App's Previews have to themselves, brought or made ; shared with production, the App's own.
   const registration =
     login?.separate === true
-      ? await peopleRegistrationOf(graph, link, { name: previewsRegistrationKey, id: named.id, brought: link.ci?.previewAppRegistration }).catch((error: Error) => {
-          throw error instanceof AzineError && error.code === "NOT_DEPLOYED" ? new AzineError("NOT_DEPLOYED", `${link.name}'s Previews have no registration of their own yet`, { hint: "run azine ci update at a terminal: it makes the Previews' registration" }) : error;
+      ? await peopleRegistrationOf(graph, link, { name: appPreviewsKey(app.name), id: named.id, brought: app.previewAppRegistration, made: app.madePreviewRegistration }).catch((error: Error) => {
+          throw error instanceof AzineError && error.code === "NOT_DEPLOYED" ? new AzineError("NOT_DEPLOYED", `${app.name}'s Previews have no registration of their own yet`, { hint: "run azine ci update at a terminal: it makes the Previews' registration" }) : error;
         })
       : await peopleRegistrationOf(graph, link, { name: app.name, id: named.id, brought: app.appRegistration });
 

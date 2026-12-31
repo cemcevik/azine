@@ -3,8 +3,7 @@
 // picks a side at their terminal, or `--prefer-file` / `--prefer-azure` picks
 // one for every conflict. Pure, over the Plan the Targets made: each pick
 // becomes a `drift[]` entry, `"taken"` (Azure's, written into `azine.json`
-// and hashed in `h=`) or `"replaced"` (the file's, as planned). The dashboard
-// settles its own the same way.
+// and hashed in `h=`) or `"replaced"` (the file's, as planned).
 
 import { driftConflictReason, driftTakenReason, jobWithDrift, unitsOf } from "./drift.ts";
 import { absentHash, fingerprintFields, isFingerprintKind } from "./fingerprint.ts";

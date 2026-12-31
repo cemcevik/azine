@@ -10,7 +10,7 @@ import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
 
-import { AzineError } from "@azine/engine";
+import { AzineError, localFileName } from "@azine/engine";
 
 import { otherLockfiles } from "./detect.ts";
 import { entryModes, isEnvFileName, modeHostOf, uploadLimit } from "./pack.ts";
@@ -18,8 +18,8 @@ import { entryModes, isEnvFileName, modeHostOf, uploadLimit } from "./pack.ts";
 import type { ModeHost } from "./pack.ts";
 import type { AddedFile } from "@azine/engine";
 
-/** What never goes up, by a path part's name: installed packages, git's history, the Functions tools' local settings, and other package managers' lockfiles, which Azure's npm build doesn't use. */
-const leftOut = new Set(["node_modules", ".git", "local.settings.json", ...otherLockfiles]);
+/** What never goes up, by a path part's name: installed packages, git's history, the Functions tools' local settings, a Template's azine.local.json, and other package managers' lockfiles, which Azure's npm build doesn't use. */
+const leftOut = new Set(["node_modules", ".git", "local.settings.json", localFileName, ...otherLockfiles]);
 
 /** What a prebuilt folder leaves out: as `leftOut`, but its installed packages go up. */
 const leftOutPrebuilt = new Set([...leftOut].filter((name) => name !== "node_modules"));

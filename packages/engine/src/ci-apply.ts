@@ -2,12 +2,16 @@ import { z } from "zod";
 
 import { apiVersions } from "./api-versions.ts";
 import { groupOf, tagsOnly, nameOf } from "./arm/resources.ts";
-import { anyRepository, ciAssignmentBody, ciAssignmentId, ciGrantBody, ciIdentityBody, ciIdentityName, ciPermissions, ciRoleBody, ciRoleGuid, ciRoleHash, ciRoleName, ciRoleTag, ciSetup, missingCiActions, missingCiGrants, trustRuleBody } from "./ci-setup.ts";
+import { anyRepository, ciAssignmentBody, ciAssignmentId, ciGrantBody, ciIdentityBody, ciPermissions, ciRoleBody, ciRoleGuid, ciRoleHash, ciRoleName, ciRoleTag, ciSetup, missingCiActions, missingCiGrants, trustRuleBody } from "./ci-setup.ts";
 import { assignAction, heldAssignment } from "./rights.ts";
 import { builtInRoleById } from "./roles.ts";
 import { grantCondition, isAbacRegistry, registryByIdNotFound } from "./registry-access.ts";
 import { AzineError, whenRefused } from "./errors.ts";
+import { ciTagChanges } from "./ci-plan.ts";
+import { mergeTags } from "./shared-tags.ts";
 import { ciTagged, madeForProject, ownerOf, refuseNewerTags, refuseTaken, tagValue } from "./plan.ts";
+import { ciIdentityChoice } from "./resource-names.ts";
+import { settledIdentity } from "./settled-names.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { Logger } from "./deps.ts";
@@ -15,6 +19,7 @@ import type { CiFound, CiPlan, CiPlanItem, FoundAssignment, FoundCiIdentity, Fou
 import type { CiIdentitySetup, CiPermissions, CiPreviewsSetup, CiRetiredSetup, CiSetup, CiStage } from "./ci-setup.ts";
 import type { NextStep } from "./next-step.ts";
 import type { Tags } from "./plan.ts";
+import type { Naming } from "./resource-names.ts";
 import type { RightNeeded } from "./rights.ts";
 
 // `ci init`'s reads, rights and writes on Azure: what of the CI setup
@@ -74,7 +79,7 @@ export async function readCiSetup(arm: ArmClient, setup: CiSetup): Promise<CiRea
   const ids: CiRead["ids"] = {};
 
   for (const { identity, found: made, rule, assignment } of identities) {
-    found.identities[identity.stage] = made === null ? null : ({ principalId: made.properties.principalId, trustRule: rule?.properties ?? null, roleTag: tagValue(made.tags ?? {}, ciRoleTag) ?? null } satisfies FoundCiIdentity);
+    found.identities[identity.stage] = made === null ? null : ({ principalId: made.properties.principalId, trustRule: rule?.properties ?? null, tags: made.tags ?? {} } satisfies FoundCiIdentity);
     found.assignments[identity.stage] = assignment === null ? null : (assignment.properties satisfies FoundAssignment);
     ids[identity.stage] = made === null ? null : { name: identity.name, ...made.properties };
   }
@@ -165,6 +170,8 @@ async function readPreviews(arm: ArmClient, previews: CiPreviewsSetup): Promise<
       group: group !== null,
       identity: principalId === null ? null : { principalId },
       pull: pullHeld !== null,
+      groupTags: group?.tags,
+      identityTags: identity?.tags,
     },
     tags: group === null ? null : (group.tags ?? {}),
   };
@@ -177,6 +184,7 @@ const reasons = {
   roleWrite: "make the CI role, assignable on this group",
   assignment: "give the CI identity the CI role here",
   assignmentDelete: "take the CI role off the CI identity made before, to give it to the one made again",
+  previewGroupTags: "set the Project's tags on the Preview group",
   previewIdentity: "make the Preview identity every Preview pulls its image with",
   acrPull: "give the Preview identity its pull right on the registry",
   grant: (role: string) => `give a CI identity ${role} here`,
@@ -264,7 +272,7 @@ export function ciRightsNeeded(setup: CiSetup, plan: CiPlan): RightNeeded[] {
   }
 
   // Rights in a Preview group `ci init` makes are read at the subscription: the group isn't there to read them at (the login's right to make it is checked apart, checkPreviewGroup).
-  const making = setup.previews !== null && changed("preview-group", "preview") !== undefined ? setup.previews.group.id.toLowerCase() : null;
+  const making = setup.previews !== null && changed("preview-group", "preview")?.action === "create" ? setup.previews.group.id.toLowerCase() : null;
   const subscription = setup.role.id.split("/providers/")[0] ?? setup.role.id;
 
   const placed = needs.map((need) => (making !== null && need.readAt.toLowerCase() === making ? { ...need, readAt: subscription } : need));
@@ -298,6 +306,8 @@ function previewsRightsNeeded(previews: CiPreviewsSetup, plan: CiPlan): RightNee
   const need = (action: string, scope: string, why: string): RightNeeded => ({ action, scope, readAt: scope, why });
   const needs: RightNeeded[] = [];
 
+  if (changed("preview-group")?.action === "update") needs.push(need("Microsoft.Resources/subscriptions/resourceGroups/write", previews.group.id, reasons.previewGroupTags));
+
   if (previews.identity !== null && changed("preview-identity") !== undefined) needs.push(need("Microsoft.ManagedIdentity/userAssignedIdentities/write", previews.group.id, reasons.previewIdentity));
 
   if (previews.pull !== null && changed("pull-grant") !== undefined) needs.push(need(assignAction, previews.pull.scope, reasons.acrPull));
@@ -310,11 +320,19 @@ function previewsRightsNeeded(previews: CiPreviewsSetup, plan: CiPlan): RightNee
  * identity, CI identities, trust rules, the roles, then the assignments,
  * each row kept left alone. An assignment whose identity was made again is
  * deleted first (Azure doesn't move an assignment to another principal);
- * one whose condition or role differs is PUT again. Returns each CI identity's IDs.
+ * one whose condition or role differs is PUT again. A resource that is
+ * there gets its tags alone, merged into those it has. Returns each CI
+ * identity's IDs.
  */
 export async function applyCiPlan(arm: ArmClient, setup: CiSetup, plan: CiPlan, read: CiRead): Promise<Record<CiStage, CiIdentityIds | undefined>> {
   const action = (kind: CiPlanItem["kind"], stage?: CiStage) => plan.items.find((item) => item.kind === kind && item.stage === stage);
   const writes = (kind: CiPlanItem["kind"], stage?: CiStage) => (action(kind, stage)?.action ?? "keep") !== "keep";
+  const makes = (kind: CiPlanItem["kind"]) => action(kind, "preview")?.action === "create";
+
+  const retag = async (kind: CiPlanItem["kind"], stage: CiStage, wanted: { id: string; tags: Tags }, has: Tags | null | undefined) => {
+    if (action(kind, stage)?.action === "update") await mergeTags(arm, wanted.id, ciTagChanges(has ?? {}, wanted.tags));
+  };
+
   const ids: Record<CiStage, CiIdentityIds | undefined> = { production: undefined, preview: undefined };
   const previews = setup.previews;
 
@@ -322,10 +340,15 @@ export async function applyCiPlan(arm: ArmClient, setup: CiSetup, plan: CiPlan, 
   if (setup.retired !== undefined) await removeRetired(arm, plan);
 
   // The Preview group first: the Previews' CI identity and the Preview identity go in it.
-  if (previews !== null && writes("preview-group", "preview")) await arm.put(previews.group.id, apiVersions.resourceGroup, { location: previews.group.location, tags: previews.group.tags }, z.unknown());
+  if (previews !== null) await retag("preview-group", "preview", previews.group, read.found.previews?.groupTags);
+
+  if (previews !== null && makes("preview-group")) await arm.put(previews.group.id, apiVersions.resourceGroup, { location: previews.group.location, tags: previews.group.tags }, z.unknown());
 
   const previewIdentity = previews?.identity ?? null;
-  const madeIdentity = previewIdentity !== null && writes("preview-identity", "preview") ? await arm.put(previewIdentity.id, apiVersions.identity, { location: previewIdentity.location, tags: previewIdentity.tags }, identityRead) : null;
+
+  if (previewIdentity !== null) await retag("preview-identity", "preview", previewIdentity, read.found.previews?.identityTags);
+
+  const madeIdentity = previewIdentity !== null && makes("preview-identity") ? await arm.put(previewIdentity.id, apiVersions.identity, { location: previewIdentity.location, tags: previewIdentity.tags }, identityRead) : null;
   const previewPrincipal = madeIdentity?.properties.principalId ?? read.found.previews?.identity?.principalId ?? null;
 
   for (const identity of setup.identities) {
@@ -342,7 +365,7 @@ export async function applyCiPlan(arm: ArmClient, setup: CiSetup, plan: CiPlan, 
 
   // An identity there whose tag names another CI role, or that has none is tagged after the role is written, so a CI run never reads the new tag beside a role not yet written.
   for (const identity of setup.identities) {
-    if ((read.ids[identity.stage] ?? null) !== null && action("ci-identity", identity.stage)?.action === "update") ids[identity.stage] = await makeIdentity(arm, identity);
+    if ((read.ids[identity.stage] ?? null) !== null) await retag("ci-identity", identity.stage, identity, read.found.identities[identity.stage]?.tags);
   }
 
   for (const identity of setup.identities) {
@@ -492,6 +515,7 @@ export async function subscriptionTenant(arm: ArmClient, subscription: string): 
  */
 export type CiRightsPlace = {
   projectId: string;
+  naming: Naming;
   subscription: string;
   group: string;
   stage: CiStage;
@@ -518,9 +542,9 @@ type CiRoleRead = { arm: ArmClient; at: string; role: { id: string; name: string
 
 /**
  * CI's rights check before the Plan: the CI role read in the Stage's
- * group, which its CI identity holds the role on (as `readCiSetup` reads
- * it at production's group; at the Preview group a guess), compared with
- * this version's actions, and the identity's assignment of it there with
+ * group, which its CI identity holds the role on (as `readCiSetup` reads it at
+ * production's group; assumed to read the same at the Preview group), compared
+ * with this version's actions, and the identity's assignment of it there with
  * the roles its condition lets it grant and remove. A run also reads its
  * CI identity's built-in roles at production's Environment and registries
  * (`checkCiGrants`). A role gone, one lacking actions, an assignment
@@ -549,8 +573,8 @@ export async function checkCiRights(arm: ArmClient, place: CiRightsPlace): Promi
   const wanted = ciPermissions();
   const outdated: Outdated = (message, missing, of, more) => new AzineError("CI_ROLE_OUTDATED", message, { next: fix, details: { missing, role: of, ...more } });
 
-  const identity = await ciIdentityName(place.projectId, place.stage);
-  const identityId = `${group}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${identity}`;
+  const identityId = await settledIdentity(arm, await ciIdentityChoice(place.naming, place.stage), { groupId: group, projectId: place.projectId, given: { on: group, roles: [guid] } }).catch(refused);
+  const identity = nameOf(identityId);
   // The identity's tag answers its last PUT at once, unlike a role definition (observed 2026-12-06: 100 of 100 reads 2-3 s after the PUT).
   const tags = (await arm.get(identityId, apiVersions.identity, identityRead).catch(refused))?.tags ?? {};
   const current = tagValue(tags, ciRoleTag) === (await ciRoleHash(wanted));
@@ -656,11 +680,10 @@ async function whileRoleLags(read: CiRoleRead, lacking: string[]): Promise<strin
 
 /**
  * The log entries of a CI run's wait for its CI role (`whileRoleLags`),
- * one schema for the engine that writes them and for every reader: the
- * CLI's line and the dashboard. `ci.role-waiting` as the wait
- * starts: the role, what its read lacks (its actions joined by ", ") and
- * when the wait gives up;
- * `ci.role-settled` once a read holds this version's actions.
+ * one schema for the engine that writes them and for every reader, as the CLI's
+ * line. `ci.role-waiting` as the wait starts: the role, what its read lacks
+ * (its actions joined by ", ") and when the wait gives up; `ci.role-settled`
+ * once a read holds this version's actions.
  */
 export const ciRoleWaitEvent = z.discriminatedUnion("event", [
   z.object({ event: z.literal("ci.role-waiting"), role: z.string(), roleId: z.string(), missing: z.string(), until: z.string() }),
@@ -686,7 +709,9 @@ function logCiRoleWait(logger: Logger, { event, ...fields }: CiRoleWaitEvent): v
  */
 async function checkCiGrants(arm: ArmClient, place: CiRightsPlace, identity: string, outdated: Outdated): Promise<void> {
   const registries = await ciRegistryIds(arm, { subscription: place.subscription, ...place.production });
-  const placed = { projectId: place.projectId, subscription: place.subscription, productionGroup: place.production.resourceGroup, previewGroup: place.stage === "preview" ? place.group : null, location: "", environment: place.production.environment ?? null, ...registries };
+  // Only this Stage's grants are read, so its identity's name stands for them all.
+  const names = { production: identity, preview: identity, previewIdentity: identity };
+  const placed = { projectId: place.projectId, names, subscription: place.subscription, productionGroup: place.production.resourceGroup, previewGroup: place.stage === "preview" ? place.group : null, location: "", environment: place.production.environment ?? null, ...registries };
   const setup = await ciSetup(placed, anyRepository);
   const unread = () => undefined;
 

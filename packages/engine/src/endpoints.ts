@@ -257,7 +257,7 @@ export function endpointBody(item: PlanItem, requestMessage: string): Json {
  * request the owner approves and marked `manual`; one it keeps that is
  * still Pending (`keptPending`: a rerun before the approval, or another
  * Project's endpoint reused). The notice says the deploy stops before the
- * Container App until then. What the cross-team `attach` reuses.
+ * Container App until then.
  */
 export function approvalNotices(items: PlanItem[], at: { mayApprove: boolean; keptPending: boolean }): PlanNotice[] {
   return items.flatMap((item): PlanNotice[] => {

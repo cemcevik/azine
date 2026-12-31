@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { AzineError, isGuid } from "@azine/engine";
 import { z } from "zod";
 
-import type { HostClock, Invocation } from "./cli.ts";
+import type { HostClock, Invocation, Io } from "./cli.ts";
 import type { Json, LogFields, Logger, LogLevel } from "@azine/engine";
 
 /** One line of a deploy's log: the engine's flat fields, or the CLI's own JSON (the checklist's steps, the result). */
@@ -243,12 +243,14 @@ export class LogFeed {
 /**
  * Follows a log file from byte `from` on, as another process appends to
  * it: each complete line is parsed and handed to the listeners, every
- * `intervalMs`, until `stop()`.
+ * `intervalMs`, until `stop()`. The IDs and names in it are hidden from then
+ * on in a Template's CI run (`io.hiding`).
  */
 export class LogTail {
   readonly #file: string;
   readonly #listeners = new Set<(entry: LogEntry) => void>();
   readonly #mirror: ((line: string) => void) | null;
+  readonly #hiding: Io["hiding"];
   readonly entries: LogEntry[] = [];
   readonly #stopped = new AbortController();
 
@@ -262,8 +264,9 @@ export class LogTail {
   #timer: ReturnType<typeof setInterval> | null = null;
   #reading: Promise<void> = Promise.resolve();
 
-  constructor(file: string, options: { from?: number; intervalMs?: number; mirror?: ((line: string) => void) | null } = {}) {
+  constructor(file: string, io: Pick<Io, "hiding">, options: { from?: number; intervalMs?: number; mirror?: ((line: string) => void) | null } = {}) {
     this.#file = file;
+    this.#hiding = io.hiding;
     this.#offset = options.from ?? 0;
     this.#mirror = options.mirror ?? null;
     this.#timer = setInterval(() => void this.read(), options.intervalMs ?? 100);
@@ -316,6 +319,8 @@ export class LogTail {
         this.#mirror?.(`${line}\n`);
 
         for (const entry of parseLog(line)) {
+          // The driver learns names in Azure that this process never asked for.
+          this.#hiding?.learn(entry);
           this.entries.push(entry);
 
           for (const listener of this.#listeners) listener(entry);

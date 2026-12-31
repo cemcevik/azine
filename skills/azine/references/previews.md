@@ -24,7 +24,7 @@ azine shows the resources it will create and asks you to confirm. When it finish
   ✓ Deployed the Preview of feature/login in 1m 05s
     parcel   https://parcel-feature-login-hhhh.preview-env.westeurope.azurecontainerapps.io
     Remove   azine preview rm, once feature/login is merged
-    Commit   azine.json, so the next deploy, from here or a clone, finds parcel-preview
+    Commit   azine.json, so the next deploy, from here or a clone, finds rg-parcel-preview
 ```
 
 To update the preview after new commits, run `azine deploy --preview` again.
@@ -51,7 +51,11 @@ azine asks for the value and hides what you type. To set the variable for one br
 azine env set DATABASE_URL --preview feature/login
 ```
 
-A branch's value wins over the value for all previews. For how variables work across production, previews, and local development, see [Environment variables](env.md#set-a-value-for-previews-or-local-development).
+A branch's value wins over the value for all previews.
+
+A variable that holds another app's address needs no preview value: in each preview, azine sets it to the address of that preview's own app. If that app isn't in the preview yet, the deploy says so and prints the command that deploys it.
+
+For how variables work across production, previews, and local development, see [Environment variables](env.md#set-a-value-for-previews-or-local-development).
 
 ## See your previews
 
@@ -59,7 +63,7 @@ To see every preview of your project, run `azine preview ls`:
 
 ```text
 $ azine preview ls
-  project · 2 Previews · resource group duo-preview
+  project · 2 Previews · resource group rg-project-preview
 
   feature/login   api   https://api-feature-login-hhhh.duo-env.westeurope.azurecontainerapps.io   deployed 4 min ago
                   web   https://web-feature-login-hhhh.duo-env.westeurope.azurecontainerapps.io   deployed 4 min ago
@@ -134,7 +138,7 @@ A production deploy from your computer handles these changes differently: it wri
 
 ### Who can open a preview
 
-If your app has a Microsoft Entra sign-in in production, its previews keep that sign-in. If your app is public in production, its previews are public too, unless you choose otherwise. To choose who can open your previews, see the previews section of access control.
+If your app has a Microsoft Entra sign-in in production, its previews have the same kind of sign-in. If your app is public in production, its previews are public too, unless you choose otherwise. To choose who can open your previews, see the previews section of access control. The previews of an app that's open only to people you add also need an administrator's approval before people can sign in. If your tenant lets nobody approve apps for themselves, all previews with a sign-in need it.
 
 ## Reference
 

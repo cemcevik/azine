@@ -6,7 +6,7 @@
 import { z } from "zod";
 
 import { containerApp, containerAppDefinition, microsoftAppApiVersion, neverRan, replica, revision, nameOf } from "./arm/resources.ts";
-import { readContainerAppEnv } from "./container-apps-env.ts";
+import { readContainerAppEnv, withKeysSet } from "./container-apps-env.ts";
 import { ranImageOf, runsOtherImage, tagOf } from "./build-env.ts";
 import { envScopes } from "./env-holder.ts";
 import { portKey } from "./env-files.ts";
@@ -15,15 +15,19 @@ import { appObject } from "./app-object.ts";
 import { containerAppLogs } from "./logs-hint.ts";
 import { AzineError } from "./errors.ts";
 import { waitForUrl } from "./cloud.ts";
-import { takenAppName } from "./names.ts";
 import { madeForProject, withSettingsFingerprint } from "./plan.ts";
 import { isNotedReason } from "./drift.ts";
 import { planDrift } from "./drift-plan.ts";
 import { forcedResetReason, loginRead, resetEntries } from "./forced.ts";
+import { containerAppAddresses, ingressChange, ingressReason } from "./internal-app.ts";
 import { readSecrets, withSecrets } from "./secret-store.ts";
 import { containerAt, holdsSettings, sizedTemplate, templateSizing } from "./container-apps-settings.ts";
+import { addressReason } from "./planned-addresses.ts";
 import { sendUntilPullable } from "./pull-wait.ts";
+import { plannedSignInKeys, putKeepingKeys, signInKeysReason, signInKeysRefused } from "./sign-in-keys.ts";
 import { settingsChangeReason, settingsChanges } from "./settings-changes.ts";
+import { appResourceChoice, settledName } from "./resource-names.ts";
+import { readOwnApp } from "./settled-names.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { ContainerAppDefinition, ContainerAppSecret, Replica, Revision } from "./arm/resources.ts";
@@ -32,7 +36,8 @@ import type { EngineDeps } from "./deps.ts";
 import type { EnvWrite } from "./env-record.ts";
 import type { RanImage } from "./apply.ts";
 import type { PullGrant } from "./pull-wait.ts";
-import type { AppIdentity, PlanInput, PlanItem } from "./plan.ts";
+import type { AppIdentity, PlanInput, PlanItem, PlanNotice } from "./plan.ts";
+import type { NamedApp } from "./resource-names.ts";
 import type { AppHealth, AppPlace, AppSpec, AppStatus, LoginRead, OwnAt, OwnResource, Target } from "./target.ts";
 import type { AppSettings, AppSettingsApplied } from "./app-settings.ts";
 import type { ForcedReset } from "./forced.ts";
@@ -57,22 +62,17 @@ const pollMs = 5_000;
 
 /**
  * The Container App as the Plan wants it: named as `azine.json` names it,
- * else `<app>`, else `<app>-<hash8>` (from the Project ID) when another
+ * else `<app>`, else with a hash when another
  * resource already has that name in the group, so azine never updates an
  * App it doesn't own. One the Project owns that runs another image than
  * `imageTag`, the image key (a `--rebuild` of it counts as it), or when the key isn't known yet, changes for a new image.
  */
-async function planContainerApp(arm: ArmClient, project: AppIdentity, where: AppPlace): Promise<PlanInput> {
+async function planContainerApp(arm: ArmClient, project: NamedApp, where: AppPlace): Promise<PlanInput> {
   const idOf = (name: string) => containerAppId(where.groupId, name);
   const read = (name: string) => (where.groupExists ? arm.get(idOf(name), containerAppApiVersion, containerAppDefinition) : Promise.resolve(null));
 
-  let name = where.linkedName ?? project.app;
-  let existing = await read(name);
-
-  if (where.linkedName === undefined && existing !== null && !madeForProject(existing.tags ?? {}, project.projectId)) {
-    name = await takenAppName(project.app, project.projectId);
-    existing = await read(name);
-  }
+  const choice = await appResourceChoice(project.naming, { name: project.app, containerApp: where.linkedName, job: false });
+  const { name, found: existing } = await settledName(choice, read, (found) => !madeForProject(found.tags ?? {}, project.projectId));
 
   // The name the Link gives, or the suffixed one, held by an App this Project didn't make: never updated, never reported as deployed.
   if (existing !== null && !madeForProject(existing.tags ?? {}, project.projectId)) {
@@ -109,6 +109,13 @@ async function planContainerApp(arm: ArmClient, project: AppIdentity, where: App
 
   if (changes.length > 0) input.change = settingsChangeReason(changes);
 
+  // Its access opens it to the outside or closes it, whatever else writes it.
+  const ingress = current === null ? null : ingressChange(current.properties?.configuration?.ingress?.external, current.tags ?? {}, where.forced?.internal === true);
+
+  if (ingress !== null) input.ingress = ingress;
+
+  if (input.change === undefined && ingress !== null) input.change = ingressReason;
+
   // Nothing else writes the App, but its drift does: a value taken from Azure, a conflict, a change made alike on both sides (h= moves).
   // A value only noted in h= is a tags-only write when nothing else writes the App; a forced setting's reset writes it whole, h= with it.
   if (input.change === undefined && drifted?.reason !== undefined && !isNotedReason(drifted.reason)) input.change = drifted.reason;
@@ -116,6 +123,18 @@ async function planContainerApp(arm: ArmClient, project: AppIdentity, where: App
   if (input.change === undefined && resets.length > 0) input.change = forcedResetReason;
 
   if (input.change === undefined && drifted?.reason !== undefined) input.change = drifted.reason;
+
+  // Another App's address to set is a change of its own; a value only noted in h= goes with its write.
+  if (where.addresses !== undefined) input.addresses = where.addresses;
+
+  const addressed = current === null ? undefined : addressReason(where.addresses);
+
+  if (addressed !== undefined && (input.change === undefined || isNotedReason(input.change))) input.change = addressed;
+
+  // Azure keeps an ASP.NET Core App's sign-in keys: one that runs without that gets it, whatever else writes it.
+  if (where.keepsKeys === true) input.signInKeys = where.groupExists ? await plannedSignInKeys(arm, input.id, current !== null) : "set";
+
+  if (current !== null && input.signInKeys === "set" && (input.change === undefined || isNotedReason(input.change))) input.change = signInKeysReason;
 
   // The App will be written, and every write sends its secrets back: a login that can't read them is refused now, before any write.
   // A tags-only write sends no secrets.
@@ -126,8 +145,8 @@ async function planContainerApp(arm: ArmClient, project: AppIdentity, where: App
 
 /**
  * Creates or updates the Container App: single-revision mode (the old
- * revision serves until the new one is ready), external ingress on the
- * App's port with `PORT` set to it and TCP probes on it, the image pulled
+ * revision serves until the new one is ready), ingress on the App's port
+ * (external, unless only the Environment's other Apps reach it) with `PORT` set to it and TCP probes on it, the image pulled
  * with the Project's identity. An existing App is read first, with its
  * secret values, and sent back whole with only these changes (see
  * `containerAppBody`). A PUT of the whole App, tagged in the same
@@ -138,8 +157,14 @@ async function planContainerApp(arm: ArmClient, project: AppIdentity, where: App
  * granted, is sent again until it can (`sendUntilPullable`, pull-wait.ts,
  * shared with a Job's write).
  */
-async function putContainerApp(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "logger">, item: PlanItem, spec: AppSpec, granted: PullGrant): Promise<void> {
-  await sendUntilPullable(deps, { name: item.name, step: item.id, identityId: spec.identityId, loginServer: spec.loginServer, image: spec.image }, granted, () => sendContainerApp(arm, deps, item, spec));
+async function putContainerApp(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "logger">, item: PlanItem, spec: AppSpec, granted: PullGrant): Promise<PlanNotice[]> {
+  const notices: PlanNotice[] = [];
+
+  await sendUntilPullable(deps, { name: item.name, step: item.id, identityId: spec.identityId, loginServer: spec.loginServer, image: spec.image }, granted, async () => {
+    if (!(await sendContainerApp(arm, deps, item, spec))) notices.push(signInKeysRefused(spec.app));
+  });
+
+  return notices;
 }
 
 /** The probe types azine writes; a probe of another type (a Startup probe added in the portal) is someone else's. */
@@ -153,16 +178,15 @@ function probesOn(port: number) {
 /**
  * The Container App's forced settings, the one place its write
  * (`containerAppBody`) and its Plan's comparison (`containerAppResets`)
- * read: single-revision mode (one revision serves at a time, the old one
- * until the new one is ready; a setting later), external ingress with
- * transport `auto`. The target port, the probes, the identity and the
- * registry entry follow the App's port, identity and registry
- * (`ForcedAt`).
+ * read: single-revision mode (one revision serves at a time, the old one until
+ * the new one is ready) and transport `auto`. The external ingress, the target
+ * port, the probes, the identity and the registry entry follow the App's
+ * access, port, identity and registry (`ForcedAt`).
  */
-const forced = { revisionMode: "Single", ingressExternal: true, transport: "auto" } as const;
+const forced = { revisionMode: "Single", transport: "auto" } as const;
 
-/** What the Container App's port-, identity- and registry-bound forced settings follow; one the Plan doesn't know is not compared. */
-export type ForcedAt = { port?: number | undefined; identityId?: string | undefined; loginServer?: string | undefined };
+/** What the Container App's access-, port-, identity- and registry-bound forced settings follow; one the Plan doesn't know is not compared, but for `internal`: absent, its ingress is external. */
+export type ForcedAt = { internal?: boolean | undefined; port?: number | undefined; identityId?: string | undefined; loginServer?: string | undefined };
 
 /** One probe as Azure gives it back: its type, its TCP port, and whether it sets nothing else (azine's set only `tcpSocket.port`, observed). */
 const probeRead = z
@@ -220,8 +244,11 @@ function containerAppResets(current: ContainerAppDefinition, at: ForcedAt, app: 
 
   if (mode !== null && lower(mode) !== lower(forced.revisionMode)) resets.push({ field: "revisionMode", azure: lower(mode), set: lower(forced.revisionMode) });
 
-  // Ingress turned off reads null: no external ingress.
-  if (ingress === null || (ingress?.external ?? forced.ingressExternal) !== forced.ingressExternal) resets.push({ field: "ingressExternal", azure: false, set: forced.ingressExternal });
+  const external = at.internal !== true;
+
+  // Ingress turned off reads null: no external ingress, and none at all for an App that wants none from outside. A change of its access is no reset.
+  if (ingress === null) resets.push({ field: "ingressExternal", azure: external ? false : null, set: external });
+  else if ((ingress?.external ?? external) !== external && ingressChange(ingress?.external, current.tags ?? {}, !external) === null) resets.push({ field: "ingressExternal", azure: !external, set: external });
 
   const targetPort = ingress?.targetPort ?? null;
 
@@ -262,8 +289,8 @@ function containerAppResets(current: ContainerAppDefinition, at: ForcedAt, app: 
  * (a PUT without them deletes them), scale, CPU and memory, the rest of
  * ingress, other identities and registries (a Key Vault secret's, a
  * sidecar's). azine sets the image, `PORT` and the target port, its
- * identity and registry, single-revision mode, external ingress, the
- * probes, the tags, and the env keys of `env` with their secrets and the
+ * identity and registry, single-revision mode, whether its ingress is
+ * external, the probes, the tags, and the env keys of `env` with their secrets and the
  * record. Each is set as azine wants it, whatever the portal changed it
  * to: the forced ones from `forced`, and the Plan reported each the
  * portal changed as a reset (`containerAppResets`).
@@ -309,7 +336,7 @@ function containerAppBody(current: ContainerAppDefinition | null, secrets: Conta
       configuration: {
         ...configuration,
         activeRevisionsMode: forced.revisionMode,
-        ingress: { ...configuration.ingress, external: forced.ingressExternal, targetPort: spec.port, transport: forced.transport },
+        ingress: { ...configuration.ingress, external: spec.internal !== true, targetPort: spec.port, transport: forced.transport },
         registries: [...registries, { server: spec.loginServer, identity: spec.identityId }],
         secrets: withSecrets(secrets, env?.secrets ?? []),
       },
@@ -320,29 +347,34 @@ function containerAppBody(current: ContainerAppDefinition | null, secrets: Conta
   };
 }
 
-/** One write of the whole Container App: read with its secret values, merged, and sent back in one PUT. */
-async function sendContainerApp(arm: ArmClient, deps: Pick<EngineDeps, "clock">, item: PlanItem, spec: AppSpec): Promise<void> {
+/** One write of the whole Container App: read with its secret values, merged, and sent back in one PUT; false when Azure refused to keep its sign-in keys. */
+async function sendContainerApp(arm: ArmClient, deps: Pick<EngineDeps, "clock">, item: PlanItem, spec: AppSpec): Promise<boolean> {
   const found = await arm.get(item.id, containerAppApiVersion, containerAppDefinition);
   // One a failed create left behind, as the registry retry finds it, is sent as new: Azure won't list its secrets.
-  const current = found === null || neverRan(found) ? null : found;
-  const secrets = current === null ? [] : await readSecrets(arm, item.id);
+  const there = found === null || neverRan(found) ? null : found;
+  const read = there === null ? [] : await readSecrets(arm, item.id);
+  const { current, secrets } = await withKeysSet(there, read, spec.app, spec.addresses, deps.clock.now());
   // A new App only: the record says when the keys were written, so it is made right before the PUT that writes them.
   const env = current === null && spec.env !== undefined && spec.env.keys.length > 0 ? await envWrite(spec.env.keys, { at: new Date(deps.clock.now()).toISOString(), by: spec.env.by }) : null;
 
-  await putWholeApp(arm, deps, item, containerAppBody(current, secrets, item, spec, env));
+  return putWholeApp(arm, deps, item, containerAppBody(current, secrets, item, spec, env), item.signInKeys !== undefined);
 }
 
 /**
  * Sends the whole Container App in one PUT. One that ends in provisioning
  * state Failed, as one whose new revision can't start does, is left to the
  * health wait, which reads the revision and says why. One Azure is still
- * working on stops once the Environment turns out suspended.
+ * working on stops once the Environment turns out suspended. An ASP.NET
+ * Core App's sign-in keys stay as Azure has them, or are kept from now on
+ * with `keepsKeys`; false when Azure refused that (`putKeepingKeys`).
  */
-async function putWholeApp(arm: ArmClient, deps: Pick<EngineDeps, "clock">, app: Pick<PlanItem, "id" | "name">, body: Json): Promise<void> {
-  await arm.put(app.id, containerAppApiVersion, body, containerApp, suspensionCheck(arm, deps, app)).catch((error: Error) => {
-    const refused = error instanceof AzineError ? azureCodeOf.safeParse(error.details) : null;
+async function putWholeApp(arm: ArmClient, deps: Pick<EngineDeps, "clock">, app: Pick<PlanItem, "id" | "name">, body: Json, keepsKeys = false): Promise<boolean> {
+  return putKeepingKeys(arm, app.id, body, keepsKeys, async (apiVersion, sent) => {
+    await arm.put(app.id, apiVersion, sent, containerApp, suspensionCheck(arm, deps, app)).catch((error: Error) => {
+      const refused = error instanceof AzineError ? azureCodeOf.safeParse(error.details) : null;
 
-    if (refused?.success !== true || !/^provisioningfailed$/i.test(refused.data.azureCode)) throw error;
+      if (refused?.success !== true || !/^provisioningfailed$/i.test(refused.data.azureCode)) throw error;
+    });
   });
 }
 
@@ -405,7 +437,7 @@ async function waitHealthy(
   cloud: CloudProfile,
   item: Pick<PlanItem, "id" | "name">,
   run: { firstDeploy: boolean; app?: string; path?: string },
-): Promise<{ revision: string; fqdn: string | null }> {
+): Promise<{ revision: string; fqdn: string | null; internal?: boolean }> {
   const deadline = deps.clock.now() + cloud.healthTimeoutMs;
   // Why the wait would end unhealthy now: what the latest revision last said.
   let why = "never became healthy (no revision yet)";
@@ -442,7 +474,7 @@ async function waitHealthy(
 
     if (latest !== null && appState === "Succeeded" && state.provisioningState === "Provisioned" && state.healthState === "Healthy") {
       // Azure reports the new revision healthy a moment before it routes to it; until the App names it the latest ready, the URL still serves the one before.
-      if (ready === latest) return { revision: latest, fqdn: app?.properties?.configuration?.ingress?.fqdn ?? null };
+      if (ready === latest) return { revision: latest, fqdn: app?.properties?.configuration?.ingress?.fqdn ?? null, internal: app?.properties?.configuration?.ingress?.external === false };
 
       why = `is healthy, but Azure still routes to ${ready ?? "no revision"}`;
       said = {};
@@ -623,16 +655,15 @@ async function readContainerApp(arm: ArmClient, id: string): Promise<AppStatus |
 
   if (found === null) return null;
 
-  const fqdn = found.properties?.configuration?.ingress?.fqdn ?? null;
-
   return {
     id: found.id,
     name: found.name,
-    url: fqdn === null ? null : `https://${fqdn}`,
+    ...containerAppAddresses(found.name, found.properties?.configuration?.ingress),
     revision: found.properties?.latestReadyRevisionName ?? found.properties?.latestRevisionName ?? null,
     image: found.properties?.template?.containers?.[0]?.image ?? null,
     provisioningState: found.properties?.provisioningState ?? null,
     latestRevision: found.properties?.latestRevisionName ?? null,
+    tags: found.tags ?? {},
   };
 }
 
@@ -660,8 +691,8 @@ async function appHealth(arm: ArmClient, app: AppStatus): Promise<AppHealth> {
 }
 
 /** The image the App's latest ready revision runs (the one serving before this deploy), or null when it has none. */
-async function servedImage(arm: ArmClient, app: Pick<PlanItem, "id">): Promise<string | null> {
-  const found = await arm.get(app.id, containerAppApiVersion, containerApp);
+async function servedImage(arm: ArmClient, app: { id: string; projectId: string }): Promise<string | null> {
+  const found = await readOwnApp(arm, app, containerAppApiVersion, containerApp);
   const ready = found?.properties?.latestReadyRevisionName ?? null;
 
   if (ready === null) return null;
@@ -691,9 +722,9 @@ function containerAppOwn(_arm: ArmClient, _project: AppIdentity, at: OwnAt): Pro
   return Promise.resolve([{ kind: "container-app", id, name: at.resourceName, existing: found === null ? null : { tags: found.tags ?? {} } }]);
 }
 
-/** The Container App's sizing as Azure has it; null when it doesn't exist, or never ran. */
+/** The Container App's sizing as Azure has it; null when it doesn't exist or isn't the Project's, or never ran. */
 async function readSizing(arm: ArmClient, app: DeployedApp): Promise<{ sizing: AppSettings; tags: Record<string, string> } | null> {
-  const found = await arm.get(app.id, containerAppApiVersion, containerAppDefinition);
+  const found = await readOwnApp(arm, app, containerAppApiVersion, containerAppDefinition);
 
   return found === null || neverRan(found) ? null : { sizing: templateSizing(found.properties?.template, app.app), tags: found.tags ?? {} };
 }
@@ -705,10 +736,10 @@ async function readSizing(arm: ArmClient, app: DeployedApp): Promise<{ sizing: A
  * resources change is a new revision (Learn, "Scaling in Azure Container
  * Apps": editing scale creates a new revision). Settings Azure already
  * holds send nothing. The App's `h=` moves with the fields sent. Null for
- * an App that doesn't exist.
+ * an App that doesn't exist or isn't the Project's.
  */
 async function writeSizing(arm: ArmClient, deps: Pick<EngineDeps, "clock">, cloud: CloudProfile, app: DeployedApp, settings: AppSettings, check: (azure: AppSettings) => void): Promise<AppSettingsApplied | null> {
-  const found = await arm.get(app.id, containerAppApiVersion, containerAppDefinition);
+  const found = await readOwnApp(arm, app, containerAppApiVersion, containerAppDefinition);
 
   if (found === null || neverRan(found)) return null;
 
@@ -767,7 +798,9 @@ export const containerAppsTarget: Target = {
   env: {
     store: "secrets",
     read: readContainerAppEnv,
-    write: putWholeApp,
+    write: async (arm, deps, app, body) => {
+      await putWholeApp(arm, deps, app, body);
+    },
     restart: restartRevision,
   },
   login: {

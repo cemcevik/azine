@@ -1,5 +1,5 @@
 
-import { AzineError, productionStage, registryZoneName, stagePlace } from "@azine/engine";
+import { AzineError, registryZoneName } from "@azine/engine";
 
 import { stringValue, stringValues } from "./flag-values.ts";
 
@@ -41,10 +41,16 @@ export function givenNetwork(invocation: Invocation): GivenNetwork {
   };
 }
 
-/** The network flags as the first-deploy questions read them (`--network` already checked to be vnet or default). */
-export function networkFlagsOf(given: GivenNetwork, answers: NetworkAnswers): NetworkFlags {
+/** The network flags as the first-deploy questions read them (`--network` already checked to be vnet or default); `copied`: the network a copy's azine.json asks for, undefined for any other deploy. */
+export function networkFlagsOf(given: GivenNetwork, answers: NetworkAnswers, copied: "vnet" | "default" | undefined): NetworkFlags {
+  // What a flag chose goes before what a copy's azine.json asks for.
+  const flag = given.network === "vnet" || given.network === "default" ? given.network : undefined;
+  const inherited = flag === undefined && answers.network === undefined ? copied : undefined;
+
   return {
-    flag: given.network === "vnet" || given.network === "default" ? given.network : undefined,
+    flag: flag ?? inherited,
+    ...(copied !== undefined && { copied: true as const }),
+    ...(inherited !== undefined && { inherited: true as const }),
     // A subnet someone else made settles the network questions: the Environment's, or the Function Apps'.
     subnet: answers.subnet !== undefined || answers.functionsSubnet !== undefined,
     addressRange: answers.addressRange,
@@ -66,7 +72,7 @@ export function networkFlagsOf(given: GivenNetwork, answers: NetworkAnswers): Ne
  */
 export function networkOf(given: GivenNetwork, link: Link | null, registryFlag: string | undefined): NetworkAnswers {
   const { network: flag, addressRange: rangeFlag, takenRanges } = given;
-  const stage = link === null ? undefined : stagePlace(link, productionStage);
+  const stage = link === null ? undefined : link.stages.production;
   const linked = stage === undefined ? undefined : (stage.network ?? "default");
   const privateRegistry = given.privateRegistry || stage?.registryPrivate === true;
 
@@ -127,11 +133,10 @@ export function networkOf(given: GivenNetwork, link: Link | null, registryFlag: 
  * flag that differs from the Link is `INVALID_ARGUMENTS` (it would move the
  * Project), and `--dns-zone` without `=` names no zone. Whether a value is
  * a subnet's ID, a zone azine uses, or fits the other network flags is the
- * engine's to say (`planInfrastructure`), so the dashboard gets
- * the same refusals.
+ * engine's to say (`planInfrastructure`).
  */
 function broughtOf(given: GivenNetwork, link: Link | null): Pick<InfrastructureChoices, "subnet" | "endpointSubnet" | "functionsSubnet" | "dnsZones"> {
-  const stage = link === null ? undefined : stagePlace(link, productionStage);
+  const stage = link === null ? undefined : link.stages.production;
 
   for (const [flag, value, linked] of [
     ["--subnet", given.subnet, stage?.subnet],

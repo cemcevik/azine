@@ -22,8 +22,8 @@ export const portKey = "PORT";
 /** One file's text, as the caller read it; `file` is its name as the user knows it. */
 export type EnvFileText = { file: string; text: string };
 
-/** An env key and its value, as a Container App is given it. */
-export type EnvValue = { name: string; value: string };
+/** An env key and its value, as a Container App is given it. `plain`: no secret (another App's address), so it goes on a Container App as a plain env var. */
+export type EnvValue = { name: string; value: string; plain?: true };
 
 /** A key the files set, its value once expanded, and the file whose value won. */
 export type EnvKey = EnvValue & { file: string };

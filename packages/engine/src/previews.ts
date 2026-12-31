@@ -14,10 +14,10 @@ import type { TargetName } from "./target.ts";
 // Every Preview of a Project as Azure has it (`preview ls`):
 // read from the Preview group alone, by the tags azine wrote on each
 // Preview's own resources, so a Preview made on another machine or by CI
-// is listed too. In the engine, so the dashboard lists the same.
+// is listed too.
 
 /** One App of a Preview: the App object, its URL, and when its latest revision (a Function App: its code) was deployed, as Azure says; null when it doesn't say. */
-export type PreviewApp = AppObject & { url: string | null; lastDeploy: { at: string } | null };
+export type PreviewApp = AppObject & { url: string | null; internalUrl: string | null; lastDeploy: { at: string } | null };
 
 /** A Preview and its Apps, as `preview ls` lists it. */
 export type PreviewRow = { stage: PreviewStage; apps: PreviewApp[] };
@@ -121,5 +121,5 @@ async function previewApp(arm: ArmClient, kind: TargetName, name: string, id: st
 
   const { createdAt } = await target.health(arm, running);
 
-  return { ...appObject(name, id), url: running.url, lastDeploy: createdAt === null ? null : { at: createdAt } };
+  return { ...appObject(name, id), url: running.url, internalUrl: running.internalUrl, lastDeploy: createdAt === null ? null : { at: createdAt } };
 }

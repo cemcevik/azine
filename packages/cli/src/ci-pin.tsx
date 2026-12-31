@@ -4,11 +4,13 @@ import { pinnedWorkflow } from "./ci-version.ts";
 import { writeAtomically } from "./files.ts";
 import { inCiMode } from "./login/github-actions.ts";
 import { Cancelled, Line, Styled, printLines } from "./tui/look.tsx";
-import { choose } from "./tui/questions.tsx";
+import { chooseOrBack } from "./tui/questions.tsx";
 import { azineVersion } from "./version.ts";
 
 import type { FormatStore } from "@azine/engine";
 import type { Invocation } from "./cli.ts";
+import type { AskedOnce, QuestionsBefore } from "./tui/question-groups.ts";
+import type { WentBack } from "./tui/questions.tsx";
 
 // The CI-pin check: before a
 // command's first write, whether the azine the repository's workflow pins
@@ -17,7 +19,8 @@ import type { Invocation } from "./cli.ts";
 // --json, CI_VERSION_OLDER. CI itself, a missing workflow, or one without
 // a valid `version:` line: no check. `--yes` doesn't answer it: the bump
 // changes CI, which the person didn't ask about. `ci init` and `ci update`
-// skip it, as they pin CI themselves. The bump
+// ask it only when a person keeps a workflow of their own, as otherwise they
+// pin CI themselves. The bump
 // is written only once the command goes ahead: a deploy's or `destroy
 // --app`'s Plan shows it as a row of its CI section, written beside
 // azine.json after the yes; a command without a Plan writes it after its
@@ -64,9 +67,11 @@ export function printBumped(invocation: Invocation, bump: CiBump | null): void {
  * terminal or with --json, CI_VERSION_OLDER; at one, "Bump CI to <this
  * version> in this change", which edits the workflow's `version:` line
  * alone once the command goes ahead (`CiBump`), or "Stop" (esc too),
- * which leaves as a cancel, nothing written.
+ * which leaves as a cancel, nothing written (`stopped` says otherwise for
+ * a command that wrote to Azure before it asks). `among`: the command's
+ * other questions, whose order it is one of: esc goes to the one before it.
  */
-export async function checkCiPin(invocation: Invocation, at: CiPinWrites): Promise<CiBump | null> {
+export async function checkCiPin(invocation: Invocation, at: CiPinWrites, stopped = new Cancelled("Cancelled.", "Nothing was written."), among?: { turns: QuestionsBefore; ciPin: AskedOnce<boolean> }): Promise<CiBump | null> {
   const { io } = invocation;
 
   if (inCiMode(io.env) || at.writes.length === 0) return null;
@@ -85,35 +90,41 @@ export async function checkCiPin(invocation: Invocation, at: CiPinWrites): Promi
 
   const question = `CI deploys with azine ${ciVersion}, which can't read the ${storeWords[short.store]} this ${at.command} writes.`;
   const withLink = at.writes.includes("azine.json");
-  const stopped = new Cancelled("Cancelled.", "Nothing was written.");
 
-  const bump = await choose<boolean>(
-    io,
-    {
-      title: question,
-      options: [
-        { value: true, label: `Bump CI to ${azineVersion} in this change`, detail: "edits azine.yml's version line" },
-        { value: false, label: "Stop" },
-      ],
-      start: 0,
-      escape: { value: false, label: "stop" },
-      answered: (answer) =>
-        answer ? (
-          <Line mark="ok">
-            {`${question} `}
-            <Styled hue="cyan">Bump</Styled>
-          </Line>
-        ) : (
-          <Line mark="failed">
-            {`${question} `}
-            <Styled hue="cyan">Stop</Styled>
-          </Line>
-        ),
-    },
-    stopped,
-  );
+  const bumps = async (leave: WentBack | undefined) => {
+    const bump = await chooseOrBack<boolean>(
+      io,
+      {
+        title: question,
+        options: [
+          { value: true, label: `Bump CI to ${azineVersion} in this change`, detail: "edits azine.yml's version line" },
+          { value: false, label: "Stop" },
+        ],
+        start: 0,
+        escape: { value: false, label: "stop" },
+        answered: (answer) =>
+          answer ? (
+            <Line mark="ok">
+              {`${question} `}
+              <Styled hue="cyan">Bump</Styled>
+            </Line>
+          ) : (
+            <Line mark="failed">
+              {`${question} `}
+              <Styled hue="cyan">Stop</Styled>
+            </Line>
+          ),
+      },
+      stopped,
+      leave,
+    );
 
-  if (!bump) throw stopped;
+    if (!bump) throw stopped;
+
+    return bump;
+  };
+
+  await (among === undefined ? bumps(undefined) : among.turns.ask(among.ciPin, ({ leave }) => bumps(leave)));
 
   return { from: ciVersion, to: azineVersion, withLink, write: () => writeAtomically(pinned.file, withPinnedVersion(pinned.text, azineVersion)) };
 }

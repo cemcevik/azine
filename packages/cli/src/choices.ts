@@ -3,8 +3,8 @@ import { ArmClient, AzineError, apiVersions, choiceNames, expressReason, groupNa
 
 import { armDeps } from "./deps.ts";
 import { stringValue } from "./flag-values.ts";
-import { readLink } from "./link.ts";
-import { findLogin } from "./login/login.ts";
+import { readLinkIfDeployed } from "./link.ts";
+import { loginForSubscription } from "./login/project.ts";
 import { lastSubscription } from "./machine-state.ts";
 
 import type { Invocation } from "./cli.ts";
@@ -25,7 +25,6 @@ const expressUnsupported = `Express Environment, which azine doesn't deploy to: 
 /**
  * Registries are listed in the deploy's subscription only; one in another
  * (a platform team's shared-services subscription) is picked by its ID.
- * Not taken: listing every subscription's.
  */
 const registryElsewhereNote = "A registry in another subscription is picked by its ID: --registry <its resource ID>";
 
@@ -111,9 +110,9 @@ const kindNames: Record<ChoiceName, string> = {
 /** `azine choices <kind>`: the matching choices, at most 20 plus the total. */
 export async function choices(invocation: Invocation): Promise<void> {
   const kind = choiceKind(invocation.positionals[0]);
-  const link = await readLink(invocation.io.cwd, invocation.io);
+  const link = await readLinkIfDeployed(invocation.io.cwd, invocation.io);
   // The login the following deploy would use: the Project's in its folder, else the one in use.
-  const login = await findLogin(invocation, { project: projectOf(link) });
+  const login = await loginForSubscription(invocation, projectOf(link), kind === "subscription" ? undefined : stringValue(invocation.values, "subscription"));
   const arm = new ArmClient(armDeps(invocation, login.credential), invocation.cloud);
 
   const query: ChoiceQuery = {

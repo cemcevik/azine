@@ -24,8 +24,7 @@ export function endingOf(tail: LogTail, io: OnMachine, deployId: string): Promis
   return new Promise((resolve) => {
     let settled = false;
     // Set before anything can end the watch: the tail replays what it has
-    // read at once, so a deploy that already ended settles inside `subscribe`
-    // (CI, 2026-11-16: "Cannot access 'timer' before initialization").
+    // read at once, so a deploy that already ended settles inside `subscribe`.
     let timer: ReturnType<typeof setInterval> | undefined;
     let stop: (() => void) | undefined;
 
@@ -145,8 +144,7 @@ const armRequest = z.object({ event: z.literal("arm.request"), method: z.string(
 export function accepted(tail: LogTail, method: "PUT" | "DELETE", resourceId: string): Promise<{ kind: "accepted" }> {
   return new Promise((resolve) => {
     // The tail replays what it has read inside `subscribe`, so a request
-    // already logged resolves before `stop` is set (a merge check under load,
-    // 2026-11-23: "Cannot access 'stop' before initialization").
+    // already logged resolves before `stop` is set.
     let settled = false;
     let stop: (() => void) | undefined;
 
@@ -173,8 +171,8 @@ export function logCancelledFor(io: Pick<Io, "configFolder" | "clock">, deployId
  * Cancels a running deploy nobody here watches (`azine cancel`, a second
  * deploy's c); returns how it ended: `cancelled`, unless it ended first.
  */
-export async function cancelDeploy(io: OnMachine & Pick<Io, "clock">, deployId: string): Promise<Ending> {
-  const tail = new LogTail(logFileOf(io.configFolder, deployId));
+export async function cancelDeploy(io: OnMachine & Pick<Io, "clock" | "hiding">, deployId: string): Promise<Ending> {
+  const tail = new LogTail(logFileOf(io.configFolder, deployId), io);
 
   try {
     return await cancelDriver(io, deployId, endingOf(tail, io, deployId), () => logCancelledFor(io, deployId));

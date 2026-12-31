@@ -91,7 +91,7 @@ export function fetchFailure(output: string): string | null {
  * `core/mise/version.txt`, read at v0.42.0 on 2026-12-06). Railpack
  * downloads it itself, except on Windows (`miseArchive`).
  */
-const miseVersion = "2026.10.8";
+export const miseVersion = "2026.10.8";
 
 /**
  * mise's two Windows archives and their SHA-256s, as GitHub lists the

@@ -1,12 +1,11 @@
 import { emptyPrComment, isPrComment, prCommentState, renderPrComment, withPrChange } from "./pr-comment.ts";
 
 import type { GitHubClient, GitHubRepoName } from "./client.ts";
-import type { PrCommentChange, PrRow } from "./pr-comment.ts";
+import type { PrCommentChange, PrCommentState, PrRow } from "./pr-comment.ts";
 
 // Finding and writing azine's pull request comment: the merge lookup, the
 // comment found by its marker and its author, and the edit or the new
-// comment. The CLI's CI run keeps the env, the token and the failure
-// notice; the dashboard shares these.
+// comment. The CLI's CI run keeps the env, the token and the failure notice.
 
 /**
  * The author of a comment written with a GitHub Actions run's GITHUB_TOKEN
@@ -38,9 +37,10 @@ export async function mergedPullRequest(client: GitHubClient, repository: GitHub
 /**
  * Writes `change` on azine's comment, read again first so a run that ran
  * meanwhile keeps its rows; made when `create` and none is found. The
- * author is asked only once the comments are read.
+ * author is asked only once the comments are read. `shown`: the state as the
+ * comment may show it, since anyone reads a public repository's.
  */
-export async function upsertPrComment(client: GitHubClient, target: PrCommentTarget, change: PrCommentChange, options: { create: boolean; author: () => Promise<string> }): Promise<void> {
+export async function upsertPrComment(client: GitHubClient, target: PrCommentTarget, change: PrCommentChange, options: { create: boolean; author: () => Promise<string>; shown: (state: PrCommentState) => PrCommentState }): Promise<void> {
   const { owner, name } = target.repository;
   const { number } = target;
   const comments = await client.comments(owner, name, number);
@@ -54,7 +54,7 @@ export async function upsertPrComment(client: GitHubClient, target: PrCommentTar
 
   if (found === undefined && !options.create) return;
 
-  const state = withPrChange((found === undefined ? null : prCommentState(found.body)) ?? emptyPrComment(target.branch, target.commit), change);
+  const state = options.shown(withPrChange((found === undefined ? null : prCommentState(found.body)) ?? emptyPrComment(target.branch, target.commit), change));
   const body = renderPrComment(state);
 
   if (found !== undefined) {

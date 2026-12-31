@@ -2,7 +2,7 @@ import { useState } from "react";
 
 import { Box, Text, useInput } from "ink";
 
-import { Dim, Hints, Line, Styled, useCancel, wrapped } from "./look.tsx";
+import { Dim, Hints, Line, Styled, useCancel, WholeRow, wrapped } from "./look.tsx";
 
 import type { Finish, Hue } from "./look.tsx";
 import type { ReactNode } from "react";
@@ -28,6 +28,8 @@ export type Option<T> = {
 export type Choosing<T> = {
   title: string;
   subtitle?: string;
+  /** What a person needs to know to answer, in a sentence or two: dim, under the title, wrapped to the terminal. */
+  explanation?: string;
   /** What the question is about, between its title and its answers: names, never a secret's value. */
   about?: ReactNode;
   options: Option<T>[];
@@ -39,12 +41,15 @@ export type Choosing<T> = {
   answered: (value: T) => ReactNode;
 };
 
-export function Choose<T>({ question, finish }: { question: Choosing<T>; finish: Finish<T> }) {
+/** `back`: esc goes to the question before this one, in place of the question's own `escape`. */
+export function Choose<T>({ question, finish, back }: { question: Choosing<T>; finish: Finish<T>; back?: (() => void) | undefined }) {
   const { options } = question;
   const [at, setAt] = useState(question.start === null ? -1 : (question.start ?? 0));
   const [answer, setAnswer] = useState<{ value: T } | null>(null);
   const width = Math.max(0, ...options.map((option) => option.label.length)) + 2;
   const costWidth = Math.max(0, ...options.map((option) => (option.cost ?? "").length));
+
+  const escape = back === undefined ? question.escape?.label : "back";
 
   useCancel(finish.cancel);
 
@@ -56,7 +61,8 @@ export function Choose<T>({ question, finish }: { question: Choosing<T>; finish:
       finish.done(value);
     };
 
-    if (key.escape && question.escape !== undefined) take(question.escape.value);
+    if (key.escape && back !== undefined) back();
+    else if (key.escape && question.escape !== undefined) take(question.escape.value);
     else if (key.upArrow) setAt((current) => wrapped((current === -1 ? 0 : current) - 1, options.length));
     else if (key.downArrow) setAt((current) => wrapped(current + 1, options.length));
     else if (key.return) {
@@ -74,10 +80,15 @@ export function Choose<T>({ question, finish }: { question: Choosing<T>; finish:
         <Styled bold>{question.title}</Styled>
         {question.subtitle === undefined ? "" : <Dim>{`  ${question.subtitle}`}</Dim>}
       </Line>
+      {question.explanation === undefined ? null : (
+        <WholeRow head="    " lead={4} under={4}>
+          <Dim>{question.explanation}</Dim>
+        </WholeRow>
+      )}
       {question.about ?? null}
       {/* A detail too long for the terminal wraps under itself, not under the label. */}
       {options.map((option, index) => (
-        <Box key={option.label}>
+        <Box key={`${index}-${option.label}`}>
           <Box flexShrink={0}>
             <Text>
               <Styled hue="cyan">{index === at ? "  ❯ " : "    "}</Styled>
@@ -99,7 +110,7 @@ export function Choose<T>({ question, finish }: { question: Choosing<T>; finish:
         </Box>
       ))}
       {/* Every answer greyed out: ⏎ takes none, so the keys line doesn't offer it. */}
-      <Hints>{`↑↓ move${options.every((option) => option.refused !== undefined) ? "" : " · ⏎ select"}${question.escape === undefined ? "" : ` · esc ${question.escape.label}`} · ctrl+c cancel`}</Hints>
+      <Hints>{`↑↓ move${options.every((option) => option.refused !== undefined) ? "" : " · ⏎ select"}${escape === undefined ? "" : ` · esc ${escape}`} · ctrl+c cancel`}</Hints>
     </Box>
   );
 }

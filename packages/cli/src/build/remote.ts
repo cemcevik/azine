@@ -16,6 +16,7 @@ import { AzineError, cancelRemoteRun, followRemoteRun, pause, plural, registryLo
 
 import { sizeOf } from "../tui/count.ts";
 import { nothingToBuild } from "./detect.ts";
+import { holdsDotnetProject } from "./dotnet-copies.ts";
 import { ignoreFileOf, modeHostOf, packSource, SourceTooLarge, uploadLimit } from "./pack.ts";
 import { BuildSteps, queuedStep, uploadStep } from "./steps.ts";
 import { buildsAfresh } from "./local.ts";
@@ -122,7 +123,7 @@ export async function buildRemotely(build: ImageBuild, push: ImagePush): Promise
     const packedDetail = `${plural(packed.files, "file")} · ${sizeOf(packed.size)}`;
 
     const yaml = taskYaml({
-      recipe: build.recipe.method === "dockerfile" ? { method: "dockerfile", file: dockerfile } : { method: "railpack", commands: build.recipe.commands, settings: build.recipe.settings, serverConfig: build.recipe.serverConfig },
+      recipe: build.recipe.method === "dockerfile" ? { method: "dockerfile", file: dockerfile } : { method: "railpack", commands: build.recipe.commands, settings: build.recipe.settings, serverConfig: build.recipe.serverConfig, dotnet: await holdsDotnetProject(build.folder) },
       repository: push.repository,
       tags: push.image.tags,
       envHash: push.image.envHash,

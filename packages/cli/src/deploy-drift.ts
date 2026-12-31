@@ -1,10 +1,10 @@
-// What a deploy says and writes of the drift its Plan settled
-// "The Drift decision", "Screens and outputs", "Contracts"): `drift[]` in
+// What a deploy says and writes of the drift its Plan settled: `drift[]` in
 // `--json`, the values taken from Azure written into `azine.json` once the
 // Plan is confirmed and before the apply, the Plan's rows for them, the
 // `drift-taken` notice and the closing summary's `Commit` line.
 
 import { forcedResetReason, recreatedReason, sizeValue, withFields } from "@azine/engine";
+import { filesNamed } from "./link-notices.ts";
 
 import { fieldName, valueAlone, valueWords } from "./drift-words.ts";
 
@@ -107,10 +107,10 @@ function takenWords(drift: readonly DeployDrift[]): string | null {
 }
 
 /** The closing summary's `Commit` line when values were taken from Azure: `azine.json: max replicas taken from Azure`. */
-export function commitTaken(drift: readonly DeployDrift[] | undefined): string | null {
+export function commitTaken(drift: readonly DeployDrift[] | undefined, files: readonly string[]): string | null {
   const words = takenWords(drift ?? []);
 
-  return words === null ? null : `azine.json: ${words} taken from Azure`;
+  return words === null ? null : `${filesNamed(files)}: ${words} taken from Azure`;
 }
 
 /** Notice `drift-taken`: azine.json changed, commit it; null when nothing was taken. */

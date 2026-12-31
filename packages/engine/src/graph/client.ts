@@ -124,6 +124,13 @@ export class GraphClient {
     return `${new URL(this.#cloud.graphEndpoint).origin}/v1.0/directoryObjects/${encodeURIComponent(objectId)}`;
   }
 
+  /** Entra's page that asks an administrator to approve `scope` for the whole tenant, one of this cloud's Entra pages (Learn, "Admin consent on the Microsoft identity platform", read 2026-12-28). `redirect` must be on the registration. */
+  adminConsentUrl(tenantId: string, clientId: string, scope: string, redirect: string): string {
+    const value = encodeURIComponent;
+
+    return `${new URL(this.#cloud.entraPagesEndpoint).origin}/${value(tenantId)}/v2.0/adminconsent?client_id=${value(clientId)}&scope=${value(scope)}&redirect_uri=${value(redirect)}`;
+  }
+
   /** A `@odata.nextLink` as a path, refused unless it is on Graph's own origin: the token goes nowhere else. */
   #pathOf(link: string): string {
     const origin = new URL(this.#cloud.graphEndpoint).origin;

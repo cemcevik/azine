@@ -1,12 +1,15 @@
+import { apiVersions } from "./api-versions.ts";
 import { allocateAddressRange, checkAddressRange, functionsSubnetOf } from "./address-allocation.ts";
-import { groupOf, networkApiVersion, sameId, subnet as subnetSchema, virtualNetwork, vnetOfSubnet, nameOf } from "./arm/resources.ts";
+import { groupOf, managedEnvironment, networkApiVersion, sameId, subnet as subnetSchema, virtualNetwork, vnetOfSubnet, nameOf } from "./arm/resources.ts";
 import { AzineError, whenRefused } from "./errors.ts";
-import { projectHash } from "./names.ts";
-import { refuseTaken } from "./plan.ts";
+import { vnetChoice } from "./resource-names.ts";
+import { listedIn, settledId } from "./settled-names.ts";
+import { madeForProject, refuseTaken } from "./plan.ts";
 import { allowsAtSubscription } from "./rights.ts";
 import { broughtSubnetRow, delegatedSubnetBody, environmentSubnetName, functionsSubnetName, isSubnetId, madeEndpointSubnetName, newSubnetBody, planEndpointSubnet, planFunctionsSubnet } from "./subnets.ts";
 
 import type { AddressAllocation, AddressOverlap, AddressSubnets, KnownNetwork } from "./address-allocation.ts";
+import type { Naming } from "./resource-names.ts";
 import type { BroughtSubnet, PlannedSubnet } from "./subnets.ts";
 import type { ArmClient } from "./arm/client.ts";
 import type { ManagedEnvironment, VirtualNetwork } from "./arm/resources.ts";
@@ -27,23 +30,52 @@ export { vnetOfSubnet } from "./arm/resources.ts";
 
 export { environmentSubnetName, functionsSubnetName };
 
-/** The name of the endpoint subnet inside a VNet azine makes, for the private endpoints of later releases. */
+/** The name of the endpoint subnet inside a VNet azine makes, for private endpoints. */
 const endpointSubnetName = "endpoints";
 
-/**
- * The VNet of a Project that had no Environment when it got its VNet (a
- * Functions-only Project): `vnet-<hash8>` of the Project's ID, in its
- * group. A VNet made with an Environment keeps `<environment>-vnet`.
- */
-export async function projectVnetId(groupId: string, projectId: string): Promise<string> {
-  return `${groupId}/providers/Microsoft.Network/virtualNetworks/vnet-${await projectHash(projectId)}`;
+/** A VNet's resource ID in the group `groupId`. */
+function vnetIdIn(groupId: string, name: string): string {
+  return `${groupId}/providers/Microsoft.Network/virtualNetworks/${name}`;
 }
 
-/** The VNet azine makes for a new Environment: `<environment>-vnet`, beside it in its resource group. */
-export function vnetIdFor(environmentId: string): string {
-  const group = groupOf(environmentId);
+/** The VNet of a Project with no Environment (a Functions-only Project), in its group, as `azine.json` and its convention name it: nothing is read. */
+export async function projectVnetNamed(naming: Naming, groupId: string): Promise<string> {
+  return vnetIdIn(groupId, (await vnetChoice(naming, null)).name);
+}
 
-  return `${group}/providers/Microsoft.Network/virtualNetworks/${nameOf(environmentId)}-vnet`;
+/**
+ * The Project's VNets by the names that hold in Azure: `project`, the one a
+ * Project got while it had no Environment, in its group `groupId`; `beside`,
+ * the one azine makes with a new Environment, in that one's group. The two
+ * are one VNet, but in an older Project, which named the second after its
+ * Environment, or once another Project handed its Environment over: the VNet
+ * came with it, and is the one its `subnet` is in. `exists`: whether the
+ * group is there.
+ */
+export async function vnetIds(arm: ArmClient, naming: Naming, at: { groupId: string; environmentId: string | null; exists?: boolean; subnet?: string | null }): Promise<{ project: string; beside: string }> {
+  const project = await settledId(arm, await vnetChoice(naming, null), { idOf: (name) => vnetIdIn(at.groupId, name), apiVersion: networkApiVersion, projectId: naming.projectId, ...(at.exists !== undefined && { exists: at.exists }) });
+
+  if (at.environmentId === null) return { project, beside: project };
+
+  if (!naming.older) return { project, beside: at.subnet === undefined || at.subnet === null ? project : vnetOfSubnet(at.subnet) };
+
+  return { project, beside: vnetIdIn(groupOf(at.environmentId), (await vnetChoice(naming, nameOf(at.environmentId))).name) };
+}
+
+/**
+ * The VNet of a Project whose Environment is gone: `named`, or the one an
+ * Environment another Project handed over left in `groupId`, named after that
+ * Project and now tagged this one's.
+ */
+export async function vnetLeft(arm: ArmClient, naming: Naming, at: { named: string; groupId: string }): Promise<string> {
+  if (naming.older) return at.named;
+
+  const its = (vnet: VirtualNetwork) => madeForProject(vnet.tags ?? {}, naming.projectId);
+  const byName = await whenRefused(arm.get(at.named, networkApiVersion, virtualNetwork), null);
+
+  if (byName !== null && its(byName)) return at.named;
+
+  return (await listedIn(arm, `${at.groupId}/providers/Microsoft.Network/virtualNetworks`, networkApiVersion, virtualNetwork)).find(its)?.id ?? at.named;
 }
 
 /** A VNet's range, as Azure keeps it in its address space: the first prefix, the one azine gave it (read from Azure, so no tag repeats it). */
@@ -107,6 +139,18 @@ export type PlannedNetwork = {
   projectOwn?: true;
 };
 
+/**
+ * The network a copy of a Template asks for, `wanted` as its azine.json
+ * says, where nobody chose one: undefined for an Environment that exists,
+ * which decides for itself. `environmentId` null: a Project of Function
+ * Apps alone, which has none.
+ */
+export async function networkOfNew(arm: ArmClient, wanted: "vnet" | "default", environmentId: string | null): Promise<"vnet" | "default" | undefined> {
+  const found = environmentId === null ? null : await arm.get(environmentId, apiVersions.environment, managedEnvironment);
+
+  return found === null ? wanted : undefined;
+}
+
 /** What decides the VNet: the Environment and where it goes, and the network choices. */
 type NetworkChoices = {
   subscription: string;
@@ -134,8 +178,9 @@ type NetworkChoices = {
   endpointSubnet?: string;
   /** The Plan opens a private endpoint from the VNet (a private registry), so it needs an endpoint subnet. */
   needsEndpoint: boolean;
-  /** The VNet a Functions-only Project got (`projectVnetId`): a new Environment goes into it when it exists. Another Project's is RESOURCE_TAKEN. */
-  projectVnet?: { id: string; projectId: string };
+  /** The Project's VNets (`vnetIds`): a new Environment goes into the one a Functions-only Project got (`project`) when it exists, else gets a new one (`beside`). Another Project's is RESOURCE_TAKEN. */
+  vnets: { project: string; beside: string };
+  projectId: string;
 };
 
 /**
@@ -156,7 +201,7 @@ export async function planNetwork(arm: ArmClient, choices: NetworkChoices): Prom
       // A Functions-only VNet Project's first Container App may go to an existing Environment outside its VNet:
       // accepted, with the `environment-outside-vnet` notice; a private registry still needs the Environment in a VNet.
       const outsideProjectVnet =
-        network === "vnet" && !choices.needsEndpoint && choices.projectVnet !== undefined && choices.resourceGroup.exists && (await arm.get(choices.projectVnet.id, networkApiVersion, virtualNetwork)) !== null;
+        network === "vnet" && !choices.needsEndpoint && choices.resourceGroup.exists && (await arm.get(choices.vnets.project, networkApiVersion, virtualNetwork)) !== null;
 
       if (outsideProjectVnet) return null;
 
@@ -224,17 +269,16 @@ export async function planNetwork(arm: ArmClient, choices: NetworkChoices): Prom
   }
 
   // A Functions-only Project's VNet: its first Environment goes into it, its subnets added beside the Function Apps'.
-  const projectVnet = choices.projectVnet;
-  const functionsVnet = projectVnet === undefined || !choices.resourceGroup.exists ? null : await arm.get(projectVnet.id, networkApiVersion, virtualNetwork);
+  const functionsVnet = choices.resourceGroup.exists ? await arm.get(choices.vnets.project, networkApiVersion, virtualNetwork) : null;
+  const id = choices.vnets.beside;
 
-  if (projectVnet !== undefined && functionsVnet !== null) {
-    // Named by the Project ID's hash: another Project's is never written.
-    refuseTaken(projectVnet.projectId, functionsVnet);
+  if (functionsVnet !== null) {
+    // Another Project's is never written.
+    refuseTaken(choices.projectId, functionsVnet);
 
-    return intoProjectVnet(choices, functionsVnet);
+    if (!(sameId(choices.vnets.project, id) && madeWithEnvironment(functionsVnet))) return intoProjectVnet(choices, functionsVnet);
   }
 
-  const id = vnetIdFor(choices.environmentId);
   const name = nameOf(id);
 
   const [existing, listed] = await Promise.all([choices.resourceGroup.exists ? arm.get(id, networkApiVersion, virtualNetwork) : Promise.resolve(null), listNetworks(arm, choices.subscription)]);
@@ -284,6 +328,11 @@ export async function planNetwork(arm: ArmClient, choices: NetworkChoices): Prom
   if (overlaps.length > 0) item.overlaps = overlaps;
 
   return { input: { kind: "virtual-network", id, name, location: choices.region, wanted: true, existing: null }, item, notices, endpointSubnet: `${id}/subnets/${endpointSubnetName}` };
+}
+
+/** Whether the VNet was made for an Environment, by a deploy cut short before it: it has that one's subnet already, or Azure left the VNet Failed, to be sent whole again. */
+function madeWithEnvironment(vnet: VirtualNetwork): boolean {
+  return vnet.properties?.provisioningState?.toLowerCase() === "failed" || (vnet.properties?.subnets ?? []).some((entry) => entry.name.toLowerCase() === environmentSubnetName);
 }
 
 /**
@@ -354,6 +403,8 @@ type FunctionsNetworkChoices = {
   subscription: string;
   resourceGroup: { name: string; id: string; exists: boolean };
   projectId: string;
+  /** The Project's VNets by the names that hold (`vnetIds`). */
+  vnets: { project: string; beside: string };
   /** The Project's Environment's ID, when it has or gets one (a mixed Project); null for a Functions-only one. */
   environmentId: string | null;
   /** That Environment as Azure has it; null when it doesn't exist (yet). */
@@ -426,24 +477,23 @@ type PlannedFunctionsNetwork = {
 
 /**
  * The Project's VNet as a Function App joins it: the VNet a Functions-only
- * Project got (`projectVnetId`) when it exists; else the Environment's,
+ * Project got (`vnetIds`) when it exists; else the Environment's,
  * when azine made it in the Project's group; else, for `--network vnet`, a
- * new one, `<environment>-vnet` beside a new Environment (laid out as
- * `subnetsOf` lays it) or `vnet-<hash8>` with no Environment (its range
- * alone). The Function Apps' /27 at `.96` goes in it. In a VNet someone
+ * new one, laid out as `subnetsOf` lays it when a new Environment comes
+ * with it, else its range alone. The Function Apps' /27 at `.96` goes in it. In a VNet someone
  * else made, the subnet `--functions-subnet` names, or one azine makes in
  * its first free space (`planFunctionsSubnet`). Null when the Project is on
  * Azure's default network. Refuses as `planNetwork` does, before any write.
  */
 export async function planFunctionsNetwork(arm: ArmClient, choices: FunctionsNetworkChoices): Promise<PlannedFunctionsNetwork | null> {
   const group = choices.resourceGroup;
-  const projectVnet = await projectVnetId(group.id, choices.projectId);
+  const { project: projectVnet, beside } = choices.vnets;
   const read = (id: string) => (group.exists ? arm.get(id, networkApiVersion, virtualNetwork) : Promise.resolve(null));
   const functionsVnet = await read(projectVnet);
   const named = choices.functionsSubnet;
 
   if (functionsVnet !== null) {
-    // Named by the Project ID's hash: another Project's is never written.
+    // Another Project's is never written.
     refuseTaken(choices.projectId, functionsVnet);
 
     if (named !== undefined) throw functionsSubnetUnused("azine's");
@@ -478,7 +528,7 @@ export async function planFunctionsNetwork(arm: ArmClient, choices: FunctionsNet
     });
   }
 
-  const id = choices.environmentId === null ? projectVnet : vnetIdFor(choices.environmentId);
+  const id = choices.environmentId === null ? projectVnet : beside;
   const [existing, listed] = await Promise.all([id === projectVnet ? Promise.resolve(null) : read(id), listNetworks(arm, choices.subscription)]);
 
   // Made by an earlier deploy cut short, beside the Environment it was for.
@@ -493,7 +543,7 @@ export async function planFunctionsNetwork(arm: ArmClient, choices: FunctionsNet
   }
 
   // Beside a new Environment, the VNet is laid out as the Container Apps' Plan lays it, whichever App's apply makes it first.
-  const item: PlannedFunctionsNetwork["vnet"]["item"] = { addressRange: range, ...(id !== projectVnet && { subnets }), ...(overlaps.length > 0 && { overlaps }) };
+  const item: PlannedFunctionsNetwork["vnet"]["item"] = { addressRange: range, ...(choices.environmentId !== null && { subnets }), ...(overlaps.length > 0 && { overlaps }) };
 
   return {
     vnet: { input: { kind: "virtual-network", id, name: nameOf(id), location: choices.region, wanted: true, existing: null }, item },
@@ -574,23 +624,22 @@ export function readsEveryNetwork(arm: ArmClient, subscription: string): Promise
 /**
  * The range azine would give a new Environment's VNet, before the Plan, for
  * a person to keep or change: the range a VNet left by a deploy cut short
- * already has (`made`), else the allocation's, from the same list and
+ * (`vnetId`) already has (`made`), else the allocation's, from the same list and
  * rules as the Plan. `unseen` when the login couldn't read VNets outside
  * its group, so the range is a best guess.
  * ADDRESS_BAND_FULL and a malformed `--taken-range` as the Plan refuses them.
  */
 export async function proposedAddressRange(
   arm: ArmClient,
-  at: { subscription: string; resourceGroup: { name: string; id: string; exists: boolean }; environmentId: string; takenRanges: readonly string[]; vnetId?: string | null },
+  at: { subscription: string; resourceGroup: { name: string; id: string; exists: boolean }; takenRanges: readonly string[]; vnetId: string },
 ): Promise<{ range: string; made: boolean; unseen: boolean }> {
-  // A Functions-only Project's VNet is named by its ID (`vnetId`; null before it has one).
-  const id = at.vnetId === undefined ? vnetIdFor(at.environmentId) : at.vnetId;
-  const [existing, listed, every] = await Promise.all([at.resourceGroup.exists && id !== null ? arm.get(id, networkApiVersion, virtualNetwork) : Promise.resolve(null), listNetworks(arm, at.subscription), readsEveryNetwork(arm, at.subscription)]);
+  const id = at.vnetId;
+  const [existing, listed, every] = await Promise.all([at.resourceGroup.exists ? arm.get(id, networkApiVersion, virtualNetwork) : Promise.resolve(null), listNetworks(arm, at.subscription), readsEveryNetwork(arm, at.subscription)]);
   const range = existing === null ? null : rangeOf(existing);
 
   if (range !== null) return { range, made: true, unseen: !every };
 
-  const allocation = await allocateAddressRange({ resourceGroupId: at.resourceGroup.id, taken: { networks: knownNetworks(listed, id ?? ""), declared: [...at.takenRanges] } });
+  const allocation = await allocateAddressRange({ resourceGroupId: at.resourceGroup.id, taken: { networks: knownNetworks(listed, id), declared: [...at.takenRanges] } });
 
   return { range: usable(allocation).range, made: false, unseen: !every };
 }

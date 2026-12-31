@@ -1,5 +1,5 @@
 import { printJson } from "./json-print.ts";
-import { AzineError, productionStage, projectOf, stagePlace } from "@azine/engine";
+import { AzineError, projectOf } from "@azine/engine";
 
 import { Box, Text } from "ink";
 
@@ -60,7 +60,7 @@ export async function settingsBuild(invocation: Invocation): Promise<void> {
   // Only a choice that needs this machine's Docker, or none at all, depends on it.
   const docker = build === "remote" || (build === "local" && location === undefined) ? null : await io.findDocker();
   // What this machine knows of the subscription's ACR Tasks, without reading Azure.
-  const tasks = knownRefusal(await noTasksOf(io.configFolder, stagePlace(link, productionStage).subscription));
+  const tasks = knownRefusal(await noTasksOf(io.configFolder, link.stages.production.subscription));
 
   printLines(io, <SettingsBuildLines app={key.app} build={build} set={location !== undefined} docker={docker} tasks={tasks} />);
 }

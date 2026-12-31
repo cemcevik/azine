@@ -6,6 +6,7 @@ import { Box, Text, useInput } from "ink";
 
 import { shownPath } from "./tui/fit.ts";
 import { stringValue } from "./flag-values.ts";
+import { RowsInView, useListRoom } from "./tui/in-view.tsx";
 import { ask, Cancelled, Dim, Hints, Line, Styled, useCancel, wrapped } from "./tui/look.tsx";
 import { plain } from "@azine/engine";
 import { AnswerLine } from "./tui/questions.tsx";
@@ -20,7 +21,7 @@ import type { Finish } from "./tui/look.tsx";
 // root; APP_REQUIRED for a script or agent that names none there.
 
 /** The App whose folder `here` is in, from the Project's root: the deepest one holding it (the root's holds every folder), never one moved to another Target, whose folder its new App has; undefined at the root or in no App's folder. */
-export function appOfFolder(link: Link, root: string, here: string): AppEntry | undefined {
+export function appOfFolder(link: Pick<Link, "apps">, root: string, here: string): AppEntry | undefined {
   const at = relative(root, here).split(sep).join("/");
 
   if (at === "") return undefined;
@@ -78,6 +79,8 @@ export async function oneApp(invocation: Invocation, link: Link, root: string, c
   return askWhichApp(invocation, link.apps);
 }
 
+const whichAppKeys = "↑↓ move · ⏎ choose · ctrl+c cancel";
+
 /**
  * `? Which App?  2 in azine.json` (a single choice in
  * the style of the Apps picker, with one tick): each App with its folder, the
@@ -86,6 +89,8 @@ export async function oneApp(invocation: Invocation, link: Link, root: string, c
 function WhichApp({ apps, finish }: { apps: AppEntry[]; finish: Finish<AppEntry> }) {
   const [at, setAt] = useState(0);
   const [answered, setAnswered] = useState<AppEntry | null>(null);
+  const counted = `  ${apps.length} in azine.json`;
+  const { room, lines } = useListRoom(`Which App?${counted}`, whichAppKeys, apps.length);
 
   useCancel(finish.cancel);
 
@@ -112,17 +117,19 @@ function WhichApp({ apps, finish }: { apps: AppEntry[]; finish: Finish<AppEntry>
     <Box flexDirection="column">
       <Line mark="ask">
         <Styled bold>Which App?</Styled>
-        <Dim>{`  ${apps.length} in azine.json`}</Dim>
+        <Dim>{counted}</Dim>
       </Line>
-      {apps.map((app, index) => (
-        <Text key={app.name} wrap="truncate-end">
-          <Styled hue="cyan">{index === at ? "  ❯ " : "    "}</Styled>
-          {index === at ? <Styled hue="green">◉ </Styled> : <Dim>◯ </Dim>}
-          {plain(app.name).padEnd(nameWidth)}
-          <Dim>{shownPath(app.path)}</Dim>
-        </Text>
-      ))}
-      <Hints>↑↓ move · ⏎ choose · ctrl+c cancel</Hints>
+      <RowsInView rows={apps} lines={lines} at={at} room={room}>
+        {(app, index) => (
+          <Text key={app.name} wrap="truncate-end">
+            <Styled hue="cyan">{index === at ? "  ❯ " : "    "}</Styled>
+            {index === at ? <Styled hue="green">◉ </Styled> : <Dim>◯ </Dim>}
+            {plain(app.name).padEnd(nameWidth)}
+            <Dim>{shownPath(app.path)}</Dim>
+          </Text>
+        )}
+      </RowsInView>
+      <Hints>{whichAppKeys}</Hints>
     </Box>
   );
 }

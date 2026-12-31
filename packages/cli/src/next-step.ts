@@ -1,6 +1,6 @@
 // The engine's next steps worded as the CLI says them: the command to run.
 // The engine returns what the person does next
-// as facts (`NextStep`); a dashboard words the same facts its own way.
+// as facts (`NextStep`), without the CLI's words.
 
 import { plain, scopeWords, settingLabel } from "@azine/engine";
 
@@ -27,6 +27,15 @@ const thenAgain: Record<Again, string> = {
 /** ` in .env`: the file a key comes from; nothing for a key no file gave. */
 function inFile(file: string | undefined): string {
   return file === undefined ? "" : ` in ${file}`;
+}
+
+/** A key that can't be an App's address: name another App, or give it a value. */
+function addressHint({ key, app, targets }: Extract<NextStep, { kind: "address-unusable" }>): string {
+  const value = `azine env set ${key} --app ${app} to give it a value of its own`;
+
+  if (targets.length === 0) return `run ${value}`;
+
+  return `run azine env set ${key} --address-of ${targets.length === 1 ? targets.join("") : `<${targets.join("|")}>`} --app ${app} to name another App, or ${value}`;
 }
 
 /** `next` as the hint azine prints and `--json` carries. */
@@ -92,10 +101,25 @@ export function wordNext(next: NextStep): string {
       return `use --scope ${next.scopes.map((scope) => scopeWords[scope]).join(",")}`;
     case "env-scope-flags":
       return next.scopes.length === 0 ? "run the same command without a scope flag" : `run the same command with ${next.scopes.map((scope) => scopeFlags[scope]).join(" or ")}, or with neither`;
+    case "env-scope-one": {
+      const flags = next.scopes.map((scope) => scopeFlags[scope]);
+      const each = flags.length === 1 ? `with ${flags.join("")}` : flags.map((flag) => `once with ${flag}`).join(" and ");
+
+      return next.command === "set"
+        ? `run azine env set ${flags.length === 1 ? "again " : ""}${each} in place of --scope: ${flags.length === 1 ? "it" : "each"} writes that scope alone and adds it to the key; without --scope, azine writes every scope the key has`
+        : `run azine env push again without --scope to write every scope the key has; to write one scope alone and add it to the key, run azine env set ${each}`;
+    }
+
+    case "env-off-production":
+      return "run azine env set for a key that isn't on production: it writes every scope the key has";
+    case "address-unusable":
+      return addressHint(next);
     case "env-conflict":
       return `keep Azure's ${next.keys.length === 1 ? "value" : "values"} with --env-keep-remote or use the files' with --env-overwrite, each for every conflict or for the keys listed (--env-overwrite=${next.keys[0] ?? "KEY"})`;
     case "env-keys-unset":
       return "name only keys the --env-file files set; to delete keys azine wrote that the files no longer set, add --prune-env";
+    case "conventions-unusable":
+      return "fix names in that file, or set the conventions with azine defaults set <kind> <convention>";
     case "ci-previews-unscoped":
       return `run azine ci ${next.run} --previews off for production alone; or use a registry with repository permissions (roleAssignmentMode AbacRepositoryPermissions, as azine makes one); or accept it with azine ci ${next.run} --accept-registry-wide-push`;
     case "ci-destroy-from-terminal":

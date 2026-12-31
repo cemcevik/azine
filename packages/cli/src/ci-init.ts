@@ -2,7 +2,7 @@ import { printJson } from "./json-print.ts";
 import { mkdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 
-import { ArmClient, AzineError, applyCi, applyCiPlan, applyHolder, ciRightsNeeded, asksPreviewAccess, asksPreviewRegistration, checkCiDeployed, checkCiPlanRights, ciGroupRights, ciIdentityName, ciWorkflowPath, defaultRunner, envScopes, environmentWildcard, graphClient, keyScopesFor, linkedPreviewGroup, missingRights, needsLogin, plain, planCi, planPreviewsEnv, previewGroupState, productionOnlyKeyNames, previewRegistrationsWanted, previewsRegistrationName, projectOf, readCi, readSignIn, registrationName, registryPushUnscoped, registryWidePushIn, runnerLabelProblem, signInModes } from "@azine/engine";
+import { ArmClient, AzineError, ciSecretNames, appPreviewsKey, applyCi, applyCiPlan, applyHolder, ciRightsNeeded, asksPreviewAccess, checkCiDeployed, checkCiPlanRights, ciGroupRights, ciRequiredTags, ciTaggable, tagItems, tagOn, tagRefusalSchema, tagsToSettle, withCiTags, writeTags, ciWorkflowPath, defaultRunner, envScopes, environmentWildcard, graphClient, keyScopesFor, linkedPreviewGroup, missingRights, needsLogin, plain, planCi, planPreviewsEnv, previewGroupState, productionOnlyKeyNames, previewRegistrationsWanted, projectOf, readCi, readSignIn, registryPushUnscoped, registryWidePushIn, runnerLabelProblem, signInModes, namingOf, ciIdentityChoice, withCiNames, withPlannedNames, previewAccessApps, previewRegistrationsOf, nothingLeft, planPreviewsLeft, copyAtRisk, copyIsGone, isSavedCopy, withoutSavedCopy } from "@azine/engine";
 
 import { commandHelp } from "./help.ts";
 import { commands } from "./commands.ts";
@@ -11,31 +11,52 @@ import { armDeps, githubClient } from "./deps.ts";
 import { describeEnvelope, envelopeFor, exitCodeFor, toAzineError } from "./envelope.ts";
 import { writeAtomically } from "./files.ts";
 import { stringValue } from "./flag-values.ts";
+import { RefusedTags, withTagsSaved } from "./deploy-refused.ts";
+import { askTagsAlone, tagsGiven, tagsNeeded, tagsToAsk, withAnswers } from "./deploy-tags.tsx";
 import { currentBranch, remoteRepository, repositoryRoot } from "./git.ts";
-import { githubLogin, githubLoginFound, githubLoginFrom, githubOkQuestion, githubSources, isGitHubSource, loginHint, rememberedGithubLogin } from "./github-login.ts";
-import { deployedAppOf, findLink, groupIdAt, writeLink } from "./link.ts";
+import { githubLogin, githubLoginFound, githubLoginFrom, githubOkQuestion, githubSources, isGitHubSource, loginHint, rememberedGithubLogin, rememberGithubOk, settledGithubLogin } from "./github-login.ts";
+import { checkCiPin, printBumped } from "./ci-pin.tsx";
+import { pushable, shownRepository } from "./github-repository.ts";
+import { repositoryPublic } from "./public-repo-notices.ts";
+import { checkSecretFits, checkStillThere, clientIdSecrets, localFileSecret, replaceSecretsFlag, riskSaid, savedCopy, saveSecrets, secretsIn, tenantSecret } from "./ci-secrets.ts";
+import { ciCopyGone } from "./link-notices.ts";
+import { wholeLink } from "./local-details.tsx";
+import { deployedAppOf, findProjectFiles, notDeployedHere, secretTextOf, writeLink } from "./link.ts";
+import { rememberTags } from "./machine-state.ts";
 import { previewGroupOf } from "./deploy.ts";
 import { LogFeed } from "./deploy-log.ts";
-import { whileReadingPlan } from "./deploy-screens.tsx";
+import { planReading, whileReadingPlan } from "./deploy-screens.tsx";
 import { loginForSubscription } from "./login/project.ts";
+import { signedInLine } from "./login/screens.tsx";
 import { loginWriter } from "./login/token.ts";
-import { askPreviewsKeys, githubActionsLine, previewsLine, printCiDone, printCiPlan, printCiSection, printCiUpdated, printWorkflowDiff, registryWidePushWhy, registryWidePushWords, roleDelayMessage, workflowNotCommitted } from "./ci-init-screens.tsx";
+import { ciDoneText, githubActionsLine, previewsLine, previewsOptions, previewsQuestion, printCiDone, printCiPlan, printDeployEnd, printCiSection, printCiUpdated, printWorkflowDiff, registryWidePushWhy, registryWidePushWords, roleDelayMessage, sharedRegistrationWords, workflowNotCommitted } from "./ci-init-screens.tsx";
 import { lineDiff, diffText } from "./text-diff.ts";
-import { askNoByDefault, choose, confirmNoByDefault } from "./tui/questions.tsx";
-import { Cancelled, printCancelled, whileWorking } from "./tui/look.tsx";
+import { askCiQuestions } from "./ci-questions.tsx";
+import { once, onceBy } from "./once.ts";
+import { previewSideReads } from "./preview-questions.ts";
+import { askedAny, askNoByDefault, chooseInFlow, confirmNoByDefault, confirmNoByDefaultOrBack, linesOfAnswers, newTrail, skip, wentBackLine } from "./tui/questions.tsx";
+import { Cancelled, goBackOver, lineCount, printCancelled, printLines, whileWorking } from "./tui/look.tsx";
 import { planLabelWidth } from "./tui/kinds.ts";
 import { azineVersion } from "./version.ts";
-import { askSignIn, signInChoices } from "./ci-sign-in-question.tsx";
-import { previewAccessApps, previewAccessFlag, previewAccessLine, previewAccessOptions, previewAccessTitle, previewRegistrationFlag, previewRegistrationLine, previewRegistrationOptions, previewRegistrationTitle, previewRegistrationsOf, previewRegistrationsToMake, settlePreviewSide, withBrought } from "./preview-access.tsx";
+import { signInChoices } from "./ci-sign-in-question.tsx";
+import { previewAccessFlag, previewAccessLine, previewAccessOptions, previewAccessTitle, previewRegistrationFlag, previewRegistrationFor, registrationsAtRisk, previewRegistrationsToMake, previewRegistrationsToSetUp, withPreviewSide } from "./preview-access.tsx";
 import { clientIdPrompt } from "./deploy-logins.tsx";
 import { previewRegistrationsStep } from "./ci-preview-registrations.ts";
+import { readPreviewApprovals } from "./sign-in-approval.ts";
+import { registrationLeft } from "./ci-previews-left.ts";
+import { previewPeopleFlag, previewPeopleLine, previewPeopleOptions, previewPeopleTitle, settlePreviewPeople } from "./preview-people.tsx";
 
-import type { Access, AppEntry, CiIdentityIds, CiInput, CiProduction, CiPlan, CiPlanItem, CiRead, CiReading, CiSetup, GitHubRepository, GraphClient, HeldWrite, Link, PreviewAccessApp, PreviewRegistration, SignInRead, Tenant } from "@azine/engine";
+import type { TemplateSettings, AppEntry, CiApplied, CiIdentityIds, CiInput, CiPlan, CiPlanItem, CiPlanned, CiProduction, CiRead, CiReading, CiSetup, GitHubRepository, GraphClient, CiTaggable, HeldWrite, GitHubSecretHeld, Link, Naming, PlanItem, PreviewAccess, PreviewAccessApp, PreviewRegistration, PreviewRegistrationWanted, ProjectTags, RegistrationNaming, SignInRead, Tenant } from "@azine/engine";
 import type { Option } from "./tui/choose.tsx";
-import type { Prompt, Question } from "./tui/questions.tsx";
-import type { CiSection, WorkflowOutcome } from "./ci-init-screens.tsx";
+import type { Question } from "./tui/questions.tsx";
+import type { CiPreviews, CiSection, TagsLater, WorkflowOutcome } from "./ci-init-screens.tsx";
+import type { CiInitAnswers, CiQuestionReads } from "./ci-questions.tsx";
+import type { AnsweredSide } from "./preview-access.tsx";
+import type { PreviewPeople, ProductionPeople } from "./preview-people.tsx";
 import type { Login } from "./login/logins.ts";
 import type { GitHubLogin } from "./github-login.ts";
+import type { CiIds, SecretsAt } from "./ci-secrets.ts";
+import type { WholeLink } from "./local-details.tsx";
 import type { Invocation } from "./cli.ts";
 import type { GitHubRemote } from "./git.ts";
 
@@ -48,8 +69,6 @@ import type { GitHubRemote } from "./git.ts";
 /** azine.json's `ci.signIn`: how Previews sign in. */
 type SignIn = NonNullable<NonNullable<Link["ci"]>["signIn"]>;
 
-/** azine.json's `ci.previews`: whether CI deploys Previews. */
-type CiPreviews = NonNullable<NonNullable<Link["ci"]>["previews"]>;
 
 /** `ci init --json`'s `identities`: production's CI identity, and the Previews' when it was set up. */
 type CiIdentitiesJson = { production: CiIdentityIds | undefined; preview?: CiIdentityIds };
@@ -87,50 +106,69 @@ export async function ciUpdate(invocation: Invocation): Promise<void> {
  */
 export type CiFromDeploy = { login: Login; shown: readonly CiPlanItem[] };
 
+/**
+ * What a first deploy leaves for the end of its CI setup, which changes the
+ * same files once more: the files to commit (`toCommit`) and why
+ * (`commit`), and what to do with a new local file (`keep`, null without
+ * one). `said`: the notices that aren't CI's to say again.
+ */
+export type DeployEnd = { toCommit: readonly string[]; commit: string; keep: { message: string } | null; said: readonly string[] };
+
 /** `ci init` and `ci update`: `key` is the one run, its key in the definitions and in its JSON output; `answered`, what a first deploy asked up front. */
-async function setUpCi(invocation: Invocation, key: "ci init" | "ci update", answered?: CiAnswers, deploy?: CiFromDeploy): Promise<void> {
+async function setUpCi(invocation: Invocation, key: "ci init" | "ci update", answered?: CiAnswers, deploy?: CiFromDeploy, end?: DeployEnd): Promise<void> {
   const { io } = invocation;
   // The command as messages name it.
   const command = `azine ${key}` as const;
-  const found = await findLink(io.cwd, io);
+  const found = await findProjectFiles(io.cwd, io);
 
   if (found === null) throw new AzineError("NOT_LINKED", `No azine.json in this folder: ${command} sets up CI for the Project a folder is linked to`);
 
-  const run = await planCiRun(invocation, command, { link: found.link, root: found.root, answered, login: deploy?.login });
+  const { read, root } = found;
+
+  if (read.link === null) throw notDeployedHere(io.env);
+
+  const start = await startCi(invocation, command, { link: read.link, localApps: read.localApps, inherited: read.template?.ci, root, answered, login: deploy?.login });
+  // At a terminal the questions, the Plan and its one question come in one go: esc under the Plan goes back to them.
+  const run = invocation.interactive && answered === undefined ? await askedCiRun(start) : await planCiRun(start, answered === undefined ? { github: await githubLogin(invocation, start.githubNamed) } : await withTagsAsked(start, answered));
   const { plan, holder, changes, planned, existing, groups } = run;
   // After a deploy whose Plan showed these rows: applied with no second Plan or question.
   const asShown = deploy !== undefined && sameCiRows(plan.items, deploy.shown);
 
-  if (invocation.interactive && deploy === undefined) printCiPlan(io, reading(run).setup, plan, run.repository.defaultBranch, holder, reading(run).registryWidePush);
+  // The Project's details become public with azine.json and the workflow: said before anyone commits them.
+  const publicNotices = run.link.template === true || run.repository.private || answered?.publicSaid === true ? [] : [repositoryPublic(shownRepository(run.repository))];
+
+  // What the caller hears before its yes.
+  const saidFirst = [...run.secretsNotices, ...publicNotices];
 
   // Rows the deploy's Plan didn't show: shown now under its heading, and asked about.
   if (invocation.interactive && deploy !== undefined && !asShown) printCiSection(io, ciSectionOf(run), planLabelWidth);
 
-  // A first deploy's yes to "Set up GitHub Actions?" is the OK, for the rows its Plan showed.
-  if (changes && invocation.values.yes !== true && (answered === undefined || (deploy !== undefined && !asShown))) {
+  // Asked under the Plan already at a terminal. A first deploy's yes to "Set up GitHub Actions?" is the OK, for the rows its Plan showed.
+  if (changes && invocation.values.yes !== true && (answered === undefined ? !invocation.interactive : deploy !== undefined && !asShown)) {
     if (!invocation.interactive) {
       throw new AzineError("CONFIRM_REQUIRED", `${command} makes the CI identities, the CI role and their assignments in ${groups.join(" and ")}; it goes ahead only with --yes`, {
         hint: commands[key].errors.CONFIRM_REQUIRED,
         // The holder's rows and the keys whose values it gets, never the values.
-        details: { plan, ...(holder.items.length > 0 && { envHolder: { items: holder.items, keys: Object.fromEntries(heldKeys(holder.set)) } }) },
+        details: { plan, ...(holder.items.length > 0 && { envHolder: { items: holder.items, keys: Object.fromEntries(heldKeys(holder.set)) } }), ...(saidFirst.length > 0 && { notices: saidFirst }) },
       });
     }
 
-    await confirmNoByDefault(io, "Apply?", new Cancelled("Aborted.", "Nothing was changed."));
+    await confirmNoByDefault(io, applyQuestion, nothingChanged());
   }
 
   // Off a terminal with nothing to change on Azure, a file that differs is replaced only with --yes.
   if (!changes && invocation.values.yes !== true && !invocation.interactive && existing !== null && planned.workflow !== null && existing !== planned.workflow) {
     throw new AzineError("CONFIRM_REQUIRED", `${command} replaces ${ciWorkflowPath}, which differs from the one azine writes; it goes ahead only with --yes`, {
       hint: commands[key].errors.CONFIRM_REQUIRED,
-      details: { plan, diff: diffText(lineDiff(existing, planned.workflow)) },
+      details: { plan, diff: diffText(lineDiff(existing, planned.workflow)), ...(saidFirst.length > 0 && { notices: saidFirst }) },
     });
   }
 
   // A deploy's CI writes take a while after its outcome: a turning line meanwhile.
-  const writing = applyCiRun(invocation, command, run);
-  const done = invocation.interactive && deploy !== undefined ? await whileWorking(io, "Setting up GitHub Actions…", writing) : await writing;
-  const { applied, outcome, notices } = done;
+  const working: Working = invocation.interactive && deploy !== undefined ? (work) => whileWorking(io, "Setting up GitHub Actions…", work) : (work) => work;
+  const done = await applyCiRun(invocation, command, run, working);
+  const { applied, outcome } = done;
+  const notices = [...done.notices, ...publicNotices];
 
   if (invocation.json) {
     const { ids } = applied;
@@ -141,8 +179,75 @@ async function setUpCi(invocation: Invocation, key: "ci init" | "ci update", ans
     const workflow = { path: ciWorkflowPath, written: outcome === "written" };
     const { role } = reading(run).setup;
 
-    printJson(io, key, { ok: true, repository: run.repositoryIds, identities, role: { id: role.id, name: role.name }, workflow, notices });
-  } else if (invocation.interactive) printCiDone(io, applied.azureChanged, outcome, ciWorkflowPath, applied.signInNotices, done.otherChanges);
+    printJson(io, key, { ok: true, repository: run.repositoryIds, identities, role: { id: role.id, name: role.name }, ...(done.secrets.length > 0 && { secrets: done.secrets }), workflow, notices });
+  } else if (invocation.interactive) {
+    // What the deploy said isn't said again, and what it left for the end is said now.
+    const shared = done.shared.filter((notice) => end === undefined || !end.said.includes(notice.kind));
+
+    printCiDone(io, {
+      changed: applied.azureChanged,
+      workflow: outcome,
+      path: ciWorkflowPath,
+      notices: [...applied.signInNotices, ...shared, ...publicNotices, ...(end?.keep == null ? [] : [end.keep])],
+      otherChanges: done.otherChanges,
+      tagsLater: done.tagsLater,
+      toCommit: [...new Set([...(end?.toCommit ?? []), ...done.toCommit])],
+      ofDeploy: end !== undefined,
+    });
+  } else {
+    io.stdout(ciDoneText({ section: ciSectionOf(run), changed: applied.azureChanged, workflow: outcome, path: ciWorkflowPath, otherChanges: done.otherChanges, tagsLater: done.tagsLater, toCommit: done.toCommit, secrets: done.secrets, notices }));
+  }
+}
+
+/** The question under CI's Plan. */
+const applyQuestion = "Apply?";
+
+function nothingChanged(): Cancelled {
+  return new Cancelled("Aborted.", "Nothing was changed.");
+}
+
+/**
+ * The questions, the Plan they lead to, and `Apply?` under it at a
+ * terminal. Esc there takes the Plan off the screen and goes back to the
+ * last question asked, every answer kept; the same answers again show the
+ * same Plan, with nothing read anew. A Plan that changes nothing on Azure,
+ * and --yes, ask nothing.
+ */
+async function askedCiRun(start: CiStart): Promise<CiRun> {
+  const { invocation } = start;
+  const { io } = invocation;
+  const trail = newTrail<CiInitAnswers>();
+  const known = await settledGithubLogin(invocation, start.githubNamed);
+  const planned = onceBy((answers: CiInitAnswers) => JSON.stringify(answers), (answers) => planCiRun(start, answers));
+
+  for (;;) {
+    const answers = await askCiQuestions(invocation, start.questions, known, trail);
+
+    // The OK given is remembered, so no later run asks for it.
+    if (answers.github !== null && answers.github.source !== known?.source) await rememberGithubOk(invocation, answers.github);
+
+    const run = await planned(answers);
+    const { setup, registryWidePush } = reading(run);
+    // With nothing to change no question follows, and the outcome says what a shared registration risks, with the command that ends it.
+    const planLines = printCiPlan(io, setup, run.plan, run.repository.defaultBranch, run.holder, registryWidePush, run.changes ? run.atRisk : [], run.left.warnings);
+
+    if (!run.changes || invocation.values.yes === true) return run;
+
+    if (!askedAny(trail)) {
+      await confirmNoByDefault(io, applyQuestion, nothingChanged());
+
+      return run;
+    }
+
+    if (await confirmNoByDefaultOrBack(io, applyQuestion, nothingChanged())) return run;
+
+    const went = goBackOver(io, linesOfAnswers(io, trail) + planLines + lineCount(io, wentBackLine(applyQuestion, "esc")), true);
+
+    // On a cleared screen, the login's line is drawn again above the answers.
+    if (went === "back cleared") printLines(io, signedInLine(start.login));
+
+    trail.answersErased = went !== "back";
+  }
 }
 
 /** The reading a CI run planned from. */
@@ -155,60 +260,115 @@ function reading(run: CiRun): CiReading {
  * kinds, actions and names, whatever their order. Rows kept, the
  * Preview group, which the deploy may have made since, and the wildcard
  * line's redirect URI, known once the deploy made the Environment and
- * shown before it by the Sign-in row, don't count.
+ * shown before it by the Sign-in row, don't count; one taken off does.
  */
 function sameCiRows(rows: readonly CiPlanItem[], shown: readonly CiPlanItem[]): boolean {
-  const counted = (item: CiPlanItem) => item.action !== "keep" && item.kind !== "preview-group" && item.kind !== "redirect-uri";
+  const counted = (item: CiPlanItem) => item.action !== "keep" && item.kind !== "preview-group" && (item.kind !== "redirect-uri" || item.action === "delete");
   const keys = (items: readonly CiPlanItem[]) => items.flatMap((item) => (counted(item) ? [`${item.kind}|${item.action}|${item.name}`] : [])).toSorted();
 
   return keys(rows).join("\n") === keys(shown).join("\n");
 }
 
-/** Where a CI run starts: the Project, a first deploy's answers, and the login a deploy signed in with; `projected` before that deploy, its sign-in reading as its questions read it. */
-type CiRunAt = { link: Link; root: string; answered?: CiAnswers | undefined; login?: Login | undefined; projected?: { signIn: CiSignInReading | null } };
+/** The CI choices a Template's azine.json holds for a copy, which has no CI of its own yet. */
+type InheritedCi = TemplateSettings["ci"];
+
+/** Where a CI run starts: the Project and what its azine.json says of CI for a copy, a first deploy's answers, and the login a deploy signed in with; `projected` before that deploy, its sign-in reading as its questions read it. */
+type CiRunAt = { link: Link; localApps?: readonly string[]; inherited?: InheritedCi; root: string; answered?: CiAnswers | undefined; login?: Login | undefined; projected?: { signIn: CiSignInReading | null } };
+
+/** A CI run before the tags its Plan needs are known. */
+type CiOpened = Awaited<ReturnType<typeof openCi>>;
+
+/** What a CI run knows before any question: its flags, its login, the Project deployed, and the reads its questions and its Plan share, each made once. */
+type CiStart = Awaited<ReturnType<typeof startCi>>;
+
+/** Waits on a part of CI's writes, under a turning line where there is one: never on a part that asks. */
+type Working = <T>(work: Promise<T>) => Promise<T>;
+
+/** `openCi`, with the Plan before the tags are answered, read once for the answers before them: the tags to ask for come from it. */
+async function startCi(invocation: Invocation, command: "azine ci init" | "azine ci update", at: CiRunAt) {
+  const opened = await openCi(invocation, command, at);
+  const { link, arm, log } = opened;
+  const withoutTags = ({ tagsToAsk: _asked, tags: _given, ...answers }: CiInitAnswers): CiInitAnswers => answers;
+  const untagged = onceBy((answers: CiInitAnswers) => JSON.stringify(withoutTags(answers)), (answers) => planUntagged(opened, withoutTags(answers)));
+
+  const questions: CiQuestionReads = {
+    ...opened.questions,
+    tags: {
+      saved: link.tags,
+      reading: planReading(log),
+      async toAsk(answers) {
+        const { required } = await untagged(answers);
+
+        return required === null ? [] : tagsToAsk(invocation.io.configFolder, arm, link.stages.production.subscription, required, link.tags);
+      },
+    },
+  };
+
+  return { ...opened, questions, untagged };
+}
+
+/** A first deploy's answers, with the values of the tags a rule requires on CI's own resources and the deploy didn't ask for: asked here at a terminal, as the deploy is done. */
+async function withTagsAsked(start: CiStart, answered: CiAnswers): Promise<CiInitAnswers> {
+  const { invocation, link, log, questions } = start;
+
+  if (!invocation.interactive) return answered;
+
+  const toAsk = await whileReadingPlan(invocation, log, questions.tags.toAsk(answered));
+
+  if (toAsk.length === 0) return answered;
+
+  return { ...answered, tags: await askTagsAlone(invocation, toAsk, link.tags, new Cancelled("Cancelled.", "GitHub Actions wasn't set up. Run azine ci init to do it later."), newTrail()) };
+}
 
 /** Everything `ci init` read and planned before its question, which its writes go on from. */
 type CiRun = Awaited<ReturnType<typeof planCiRun>>;
 
 /**
- * `ci init`'s reads and Plan, up to its question: the flags, the login,
- * the Project deployed, its GitHub repository, the choices, the reads,
- * the Plan and the rights for it. `projected`, before a
- * first deploy: nothing of CI's or production's read but the Preview
- * group, and no rights check or env holder, which the run after the
- * deploy does.
+ * `ci init` up to its questions: the flags checked, the login, the Project
+ * deployed, its git remote, and the reads after them. A Template's Link is
+ * first completed from Azure, as this run saves it for CI (`wholeLink`). `projected`, before
+ * a first deploy: nothing of CI's or production's read but the Preview
+ * group.
  */
-async function planCiRun(invocation: Invocation, command: "azine ci init" | "azine ci update", at: CiRunAt) {
+async function openCi(invocation: Invocation, command: "azine ci init" | "azine ci update", at: CiRunAt) {
   const { io, values } = invocation;
-  const { link, root, answered, projected } = at;
+  const { root, answered, projected } = at;
   const named = stringValue(values, "github-login");
 
   if (named !== undefined && !isGitHubSource(named)) {
     throw new AzineError("INVALID_ARGUMENTS", `--github-login takes gh or env, not ${plain(named)}`, { hint: `run ${command} --github-login gh, or --github-login env for GH_TOKEN or GITHUB_TOKEN` });
   }
 
-  const runner = stringValue(values, "runner") ?? link.ci?.runner ?? defaultRunner;
+  const runner = stringValue(values, "runner") ?? at.link.ci?.runner ?? defaultRunner;
   const runnerProblem = runnerLabelProblem(runner);
 
   if (runnerProblem !== null) {
     throw new AzineError("INVALID_ARGUMENTS", `--runner takes ${runnerProblem}, not ${plain(runner)}`, { hint: `run ${command} --runner ubuntu-latest, or the label of your own runners such as --runner self-hosted` });
   }
 
-  const production = link.stages.production;
-  const previewsSaid = previewsOf(stringValue(values, "previews"), link.ci?.previews, command);
+  const previewsSaid = previewsOf(stringValue(values, "previews"), (at.link.ci ?? at.inherited)?.previews, command);
   // Checked before any read: the mode is settled once the repository is read.
-  signInOf(stringValue(values, "sign-in"), link, previewsSaid, command);
-  const previewNamed = { access: answered?.previewAccess ?? previewAccessFlag(invocation, command), registration: answered?.previewRegistration ?? previewRegistrationFlag(invocation, command) };
-  const previewGroupNamed = previewGroupOf(invocation, link, command);
+  signInOf(stringValue(values, "sign-in"), at.link, previewsSaid, command);
 
-  if (command === "azine ci update" && link.ci === undefined) {
-    throw new AzineError("CI_NOT_SET_UP", `${plain(link.name)} has no CI to update: azine.json names no repository CI deploys from; nothing was read or written`, {
+  const accessFlag = previewAccessFlag(invocation, command);
+  const registration = answered?.previewRegistration ?? previewRegistrationFlag(invocation, command);
+  const peopleFlag = previewPeopleFlag(invocation, command);
+  const previewGroupNamed = previewGroupOf(invocation, at.link, command);
+
+  if (command === "azine ci update" && at.link.ci === undefined) {
+    throw new AzineError("CI_NOT_SET_UP", `${plain(at.link.name)} has no CI to update: azine.json names no repository CI deploys from; nothing was read or written`, {
       hint: "run azine ci init to set CI up",
     });
   }
 
   // CI deploys to a Project a person deployed first, never its first deploy: the engine reads it from Azure. A deploy's own login goes on.
-  const login = at.login ?? (await loginForSubscription(invocation, projectOf(link), production.subscription));
+  const login = at.login ?? (await loginForSubscription(invocation, projectOf(at.link), at.link.stages.production.subscription));
+  // After a deploy that has just written the local file there is nothing to look for.
+  const whole: WholeLink = at.link.template !== true || answered !== undefined ? { link: at.link, others: [], notices: [] } : await wholeLink(invocation, login, { localApps: [...(at.localApps ?? [])] }, at.link, command);
+  const { link } = whole;
+  // What the Project says of its CI: its own, else the author's choices where this is a copy that sets CI up for the first time.
+  const saved = link.ci ?? at.inherited;
+  const production = link.stages.production;
   // The engine's entries followed, so the rights check's wait for a grant shows.
   const deps = armDeps(invocation, login.credential);
   const log = new LogFeed(deps.logger, io.clock);
@@ -216,105 +376,229 @@ async function planCiRun(invocation: Invocation, command: "azine ci init" | "azi
   const ports = { arm, graph: graphClient(deps, invocation.cloud) };
 
   // Before the first deploy, nothing is deployed yet: it is, by the time the run after it checks.
-  if (projected === undefined) await checkCiDeployed(arm, { name: link.name, production, apps: link.apps });
+  if (projected === undefined) await checkCiDeployed(arm, { projectId: link.projectId, name: link.name, production, apps: link.apps });
 
   const remote = await githubRemote(root, io.env, command);
-  const github = answered === undefined ? await githubLogin(invocation, named) : answered.github;
-  const client = githubClient(invocation, github?.token ?? null);
-  const repository = await client.repository(remote.owner, remote.name);
+  const shown = shownRepository(remote);
+  const repository = onceBy((github: GitHubLogin) => github.token, (github) => githubClient(invocation, github.token).repository(remote.owner, remote.name));
 
-  if (repository === null && github === null) {
-    throw new AzineError("GITHUB_LOGIN_REQUIRED", `GitHub shows no repository ${plain(remote.owner)}/${plain(remote.name)} without a login: it is private, or not there; nothing was written`, {
-      hint: loginHint,
-      details: { remote: remote.url },
+  // A Template's: the secrets GitHub has, read once with each login.
+  const secretsWith = onceBy(({ github, repository: from }: SecretsAt) => `${from.id} ${github?.token ?? ""}`, (from) => secretsIn(invocation, from));
+
+  // The trust rules let the repository's runs change this Azure, so CI is set up only for one the person can push to: after a plain clone the remote is its author's.
+  const repositoryToPush = async (github: GitHubLogin | null): Promise<GitHubRepository> => {
+    if (github === null) {
+      throw new AzineError("GITHUB_LOGIN_REQUIRED", `${command} needs a GitHub login, to check that you can push to ${shown}; nothing was written`, { hint: loginHint, details: { remote: remote.url } });
+    }
+
+    // CI moves to the repository the remote names, which may be another than azine.json has: no ID to hold it to.
+    return pushable(await repository(github), {
+      asked: remote,
+      login: github,
+      unseen: (why) =>
+        new AzineError("GITHUB_REPO_NOT_FOUND", `${why}; nothing was written`, {
+          hint: `check that git remote ${remote.remote} names the repository, and that the login from ${github.shown} can read it, then run ${command} again`,
+          details: { remote: remote.url },
+        }),
+      refused: { rest: "", hint: commands["ci init"].errors.GITHUB_PUSH_REQUIRED },
     });
-  }
+  };
 
-  if (repository === null) {
-    throw new AzineError("GITHUB_REPO_NOT_FOUND", `GitHub shows the login from ${github?.shown ?? "gh"} no repository ${plain(remote.owner)}/${plain(remote.name)}; nothing was written`, {
-      hint: `check that git remote ${remote.remote} names the repository, and that the login from ${github?.shown ?? "gh"} can read it, then run ${command} again`,
-      details: { remote: remote.url },
-    });
-  }
-
-  const repositoryIds = { owner: repository.owner, ownerId: repository.ownerId, name: repository.name, id: repository.id };
-
-  // A deploy's Plan names the repository in its CI heading.
-  if (invocation.interactive && at.login === undefined) io.stdout(`  Repository   ${plain(repository.owner)}/${plain(repository.name)}  (from git remote ${plain(remote.remote)})\n`);
-
+  // The Previews' side: the Preview group azine.json links, else `--preview-group`, else the one named after the Project; none with `previews: off`.
+  const previewGroup = once(() => linkedPreviewGroup(arm, link, previewGroupNamed));
   // Whether CI makes Previews: a first deploy's answer, else asked by ci init at a terminal when neither --previews nor azine.json says; ci update keeps the saved value.
-  // The Previews' side: the Preview group azine.json links, else `--preview-group`, else `<group>-preview`; none with `previews: off`.
-  const previews = linkedPreviewGroup(link.stages.preview === undefined && previewGroupNamed !== undefined ? { ...link, stages: { ...link.stages, preview: { resourceGroup: previewGroupNamed } } } : link);
-  const asksPreviews = answered === undefined && command === "azine ci init" && invocation.interactive && stringValue(values, "previews") === undefined && link.ci?.previews === undefined;
+  const asksPreviews = answered === undefined && command === "azine ci init" && invocation.interactive && stringValue(values, "previews") === undefined && saved?.previews === undefined;
   // Push and delete on a whole registry for the Previews' CI identity: accepted by the flag, or by a run before this one. Read here, where
   // Previews may be on and it isn't, for the question's Yes and to refuse ahead of the run's other questions; `readCi` refuses for every caller.
   const accepted = values["accept-registry-wide-push"] === true || link.ci?.registryWidePush === "accepted";
-  const widePush = answered === undefined && !accepted && (asksPreviews || previewsSaid === "pull-request") ? await registryWidePushIn(arm, production) : null;
-  // Yes greyed out where the Preview group is missing and this login may not make it, or where a pull request's run could push to the whole registry.
-  const previewsMode = answered?.previews ?? (asksPreviews ? await askPreviews(io, new Cancelled("Cancelled.", "Nothing was changed."), (await previewsRefusal(arm, previews)) ?? (widePush === null ? null : registryWidePushWhy(widePush, "ci init"))) : previewsSaid);
 
-  if (previewsMode === "pull-request" && widePush !== null) throw registryPushUnscoped(widePush, command === "azine ci init" ? "init" : "update");
+  // Why Yes is greyed out: the Preview group missing and this login not allowed to make it, or a pull request's run able to push to the whole registry.
+  const refusedPreviews = once(async () => {
+    if (!asksPreviews && (answered !== undefined || previewsSaid !== "pull-request")) return null;
 
-  // Previews turning on: which of each App's production keys they get, asked per App at a terminal; every key off one, said by a notice. A first deploy's grid asked it already.
-  const turnsOn = answered === undefined && previewsMode === "pull-request" && link.ci?.previews !== "pull-request";
-  const offered = turnsOn ? previewsCandidates(link) : [];
-  const chosen = invocation.interactive ? await askEachApp(io, offered) : offered;
-  // Who may open the Previews, after the keys: a first deploy's answers, else asked here; the registrations azine.json has no client ID for are made after the confirm.
-  const settledSide = await settlePreviewSide(invocation, ports.graph, { ...link, ci: { ...link.ci, provider: "github", repository: repositoryIds, previews: previewsMode } }, previewNamed, answered === undefined && invocation.interactive);
-  // A first deploy's client ID for the registration the Previews need, given in its questions where the login may not create one.
-  const sided = answered?.previewBrought === undefined ? settledSide : withBrought(settledSide, answered.previewBrought.key, answered.previewBrought.clientId);
-  const registrations = previewRegistrationsStep(link, sided);
-  const signIn = signInOf(stringValue(values, "sign-in"), sided, previewsMode, command);
+    const widePush = accepted ? null : await registryWidePushIn(arm, production);
 
-  const ciInput = (from: Link): CiInput => ({
-    projectId: link.projectId,
-    production,
-    previewGroup: previewsMode === "off" ? null : { subscription: previews.subscription, name: previews.name },
-    repository: { ...repositoryIds, defaultBranch: repository.defaultBranch },
-    signsIn: signIn !== undefined,
-    // Previews going off on a setup that had them: their CI identity and grants go; a run already off reads nothing more.
-    previewsOff: previewsMode === "off" && link.ci !== undefined && link.ci.previews !== "off" ? { group: previews.name, grant: link.ci.signIn === "per-preview" } : null,
-    registrations: loginRegistrations(from),
-    made: previewRegistrationsToMake(from).map((entry) => ({ name: entry.name, apps: entry.apps })),
-    tenantFallback: login.tenants[0],
-    registryWidePush: { accepted, run: command === "azine ci init" ? "init" : "update" },
+    if (asksPreviews) return (await previewsRefusal(arm, await previewGroup())) ?? (widePush === null ? null : registryWidePushWhy(widePush, "ci init"));
+
+    if (widePush !== null) throw registryPushUnscoped(widePush, command === "azine ci init" ? "init" : "update");
+
+    return null;
   });
 
-  const read = await readCi(ports, ciInput(sided), projected === undefined ? {} : { projected });
+  const modeOf = (answers: CiInitAnswers) => answers.previews ?? previewsSaid;
 
-  // The workflow at the repository's root; azine runs in the Project's folder of it.
-  const top = await repositoryRoot(root, io.env);
-  const projectFolder = await realpath(root);
-  const folder = top === null ? "" : relative(top, projectFolder).split(sep).join("/");
-  const workflowFile = join(top ?? projectFolder, ciWorkflowPath);
-  const existing = await readFile(workflowFile, "utf8").catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+  // azine.json with the Previews' login as answered; the registrations it has no client ID for are made after the confirm.
+  const sideOf = (answers: CiInitAnswers, from: GitHubRepository, brought = answers.previewBrought) =>
+    withPreviewSide({ ...link, ci: { ...saved, provider: "github", repository: idsOf(from), previews: modeOf(answers) } }, { access: answers.previewAccess ?? accessFlag, registration, brought });
 
-  // How Previews sign in: asked at a terminal when neither --sign-in nor azine.json says.
-  const ask = invocation.interactive && stringValue(values, "sign-in") === undefined && link.ci?.signIn === undefined;
-  const signInRead = read.signIn;
-  const asksNow = answered === undefined && ask && signInRead !== null && signInRead.read.registrations.length > 0;
-  // Previews with a login of their own follow up with the wildcard line or each Preview's URI; "production only" is dropped.
-  const ownLogin = asksPreviewAccess(previewAccessApps(sided)) && needsLogin(sided.ci?.previewAccess ?? "public");
-  const mode = asksNow ? await askSignIn(io, signInRead.read, signInRead.line, signInRead.identity, signInRead.apps, !ownLogin) : (answered?.signIn ?? signIn);
-  const choices = { signIn: mode, savedSignIn: link.ci?.signIn, workflow: { existing, runner, folder, version: azineVersion } };
+  // Previews turning on: which of each App's production keys they get, asked per App at a terminal; every key off one, said by a notice. A first deploy's grid asked it already.
+  const candidates = (answers: CiInitAnswers) => (answered === undefined && modeOf(answers) === "pull-request" && link.ci?.previews !== "pull-request" ? previewsCandidates(link) : []);
+  const people = { command, flag: peopleFlag };
+  const sideReads = previewSideReads(ports.graph, link);
+  const setUpOf = onceBy((side: AnsweredSide) => JSON.stringify(side), (side) => previewRegistrationsToSetUp(ports.graph, side));
+  // What the Previews leave in Entra, taken back; before a first deploy, read by the run after it.
+  const leftOf = onceBy((sided: Link) => JSON.stringify(sided), (sided) => (projected === undefined ? planPreviewsLeft(ports, link, sided) : Promise.resolve(nothingLeft)));
+  const readOf = onceBy((input: CiInput) => JSON.stringify(input), (input) => readCi(ports, input, projected === undefined ? {} : { projected }));
+
+  /** What the Plan is made from, as answered so far: "Sign-in on Previews" is drawn from it too. */
+  const readsFor = async (answers: CiInitAnswers) => {
+    const found = answers.repository ?? (await repositoryToPush(answers.github));
+
+    await refusedPreviews();
+
+    const previews = await previewGroup();
+    const previewsMode = modeOf(answers);
+    const side = sideOf(answers, found);
+    const setUp = await setUpOf(side);
+    const left = await leftOf(side.link);
+    const signIn = signInOf(stringValue(values, "sign-in"), side.link, previewsMode, command);
+
+    const ciInput = (from: Link): CiInput => ({
+      naming: namingOf(link),
+      production,
+      previewGroup: previewsMode === "off" ? null : { subscription: previews.subscription, name: previews.name },
+      repository: { ...idsOf(found), defaultBranch: found.defaultBranch },
+      tags: link.tags,
+      signsIn: signIn !== undefined,
+      // Previews going off on a setup that had them: their CI identity and grants go; a run already off reads nothing more.
+      previewsOff: previewsMode === "off" && link.ci !== undefined && link.ci.previews !== "off" ? { group: previews.name, grant: link.ci.signIn === "per-preview" } : null,
+      // Previews going off: those their CI identity's grant is on, as azine.json had them, less those this run deletes.
+      registrations: previewsMode !== "off" ? loginRegistrations(from) : loginRegistrations(link).filter((entry) => !left.deleted.has(entry.clientId)),
+      left: previewsMode !== "off" && link.ci?.signIn === "per-preview" ? left.left : [],
+      made: previewRegistrationsToMake(from).map((entry) => ({ name: entry.name, apps: entry.apps })),
+      tenantFallback: login.tenants[0],
+      registryWidePush: { accepted, run: command === "azine ci init" ? "init" : "update" },
+    });
+
+    return { repository: found, previews, previewsMode, sided: side.link, setUp, left, signIn, ciInput, read: await readOf(ciInput(side.link)) };
+  };
+
+  const signInSaid = stringValue(values, "sign-in") !== undefined || saved?.signIn !== undefined;
+
+  const questions: Omit<CiQuestionReads, "tags"> = {
+    remote: { shown, from: remote.remote },
+    asksGitHub: named === undefined,
+    repository,
+    pushable: repositoryToPush,
+    async secrets(answers) {
+      if (link.template !== true || answers.repository === undefined) return { risk: null, gone: null };
+
+      const held = await secretsWith({ repository: answers.repository, github: answers.github });
+      const risk = values[replaceSecretsFlag] === true ? null : copyAtRisk(link, answers.repository.id, held);
+
+      return { risk: risk === null ? null : riskSaid(risk, { command, project: link.name, repository: answers.repository }), gone: copyIsGone(link, answers.repository.id, held) ? ciCopyGone().message : null };
+    },
+    asksPreviews,
+    previewsRefusal: refusedPreviews,
+    candidates: (answers) => candidates(answers).map((entry) => ({ app: entry.app.name, keys: entry.keys })),
+    linkOf: (answers) => (answers.repository === undefined || modeOf(answers) === "off" ? null : sideOf(answers, answers.repository).link),
+    accessSaid: accessFlag !== undefined || saved?.previewAccess !== undefined,
+    toMake: (answers) => (answers.repository === undefined ? [] : previewRegistrationsToMake(sideOf(answers, answers.repository, []).link)),
+    setUp: async (answers) => (answers.repository === undefined ? [] : setUpOf(sideOf(answers, answers.repository))),
+    peopleFlag,
+    side: sideReads,
+    // How Previews sign in: asked when neither --sign-in nor azine.json says, and an App uses a login.
+    async signIn(answers) {
+      if (signInSaid || modeOf(answers) === "off") return null;
+
+      const { read, sided } = await readsFor(answers);
+
+      // Previews with a login of their own follow up with the wildcard line or each Preview's URI: "production only" is dropped.
+      const ownLogin = asksPreviewAccess(previewAccessApps(sided)) && needsLogin(sided.ci?.previewAccess ?? "public");
+
+      return read.signIn === null || read.signIn.read.registrations.length === 0 ? null : { reading: read.signIn, withProduction: !ownLogin };
+    },
+  };
+
+  return { invocation, command, link, secretsWith, others: whole.others, completed: whole.notices, root, login, log, arm, ports, projected, runner, githubNamed: named, questions, candidates, readsFor, people, peopleReads: sideReads.people };
+}
+
+/** The IDs azine.json keeps of a repository. */
+function idsOf({ owner, ownerId, name, id }: GitHubRepository) {
+  return { owner, ownerId, name, id };
+}
+
+/**
+ * `ci init`'s reads and Plan for `answers`, with azine.json's tags as they
+ * are: the repository, the choices, the reads, the Plan, the rights for it,
+ * and the tags the organisation requires on CI's own resources. Before a
+ * first deploy, no rights check, env holder or tags, which the run after
+ * the deploy reads.
+ */
+async function planUntagged(opened: CiOpened, answers: CiInitAnswers) {
+  const { invocation, command, link, others, root, arm, projected, runner } = opened;
+  const { io } = invocation;
+  const production = link.stages.production;
+  const { repository, previews, previewsMode, sided, setUp, left, signIn, ciInput, read } = await opened.readsFor(answers);
+  const chosen = opened.candidates(answers).map((entry) => ({ app: entry.app, keys: answers.keys?.[entry.app.name] ?? entry.keys }));
+  const lists = await settlePreviewPeople(opened.peopleReads, sided, setUp, { ...opened.people, answers: answers.previewPeople });
+  const approvals = await readPreviewApprovals(opened.ports.graph, read.tenantId, setUp);
+  const registrations = previewRegistrationsStep(link, { link: sided, setUp, lists, approvals });
+
+  const { file: workflowFile, folder, existing } = await workflowAt(root, io.env);
+
+  const mode = answers.signIn ?? signIn;
+  // Refused before the Plan's question where GitHub would refuse them: a login that may not see the secrets, or a local file too large for one.
+  const savedSecrets = link.template === true ? (answers.savedSecrets ?? (await opened.secretsWith({ repository, github: answers.github }))) : undefined;
+  const risk = savedSecrets === undefined ? null : copyAtRisk(link, repository.id, savedSecrets);
+
+  if (risk !== null && answers.replaceSecrets !== true && invocation.values[replaceSecretsFlag] !== true) throw riskSaid(risk, { command, project: link.name, repository }).refusal;
+
+  if (savedSecrets !== undefined) await checkLocalFileFits(invocation, { root, others }, { ...sided, ci: { ...sided.ci, provider: "github", repository: idsOf(repository), previews: previewsMode, runner } }, { repository, github: answers.github });
+
+  const choices = { signIn: mode, savedSignIn: link.ci?.signIn, workflow: { existing, runner, folder, version: azineVersion }, savedSecrets: savedSecrets?.map((secret) => secret.name) };
 
   const planned = planCi(read, choices);
-  const { groups } = planned;
-
-  // The Previews' registrations made, deleted or shared with production, on rows of their own after CI's.
-  const plan = { items: [...planned.plan.items, ...registrations.rows] };
   const hint = `ask whoever owns ${planned.owned.join(" and ")} for Owner there (or a role with the actions in details.needed), then run ${command} again`;
 
   // Rights before any write; before a first deploy, the CI offer read them at its question.
-  if (projected === undefined) await whileReadingPlan(invocation, log, checkCiPlanRights(arm, planned, hint));
+  const checkPlanRights = (plan: CiPlanned) => (projected === undefined ? checkCiPlanRights(arm, plan, hint) : Promise.resolve());
+
+  await checkPlanRights(planned);
 
   // The env holder made or written with production's values for the keys Previews get, as rows of this Plan.
-  const groupId = groupIdAt(production);
-  const asked = chosen.map((entry) => ({ target: deployedAppOf(entry.app, groupId), keys: entry.keys }));
-  const holder = await whileReadingPlan(invocation, log, planPreviewsEnv(arm, { subscription: previews.subscription, projectId: link.projectId, region: production.region, previewGroup: previews.name, environment: production.environment ?? null }, asked));
-  const changes = planned.changesAzure || registrations.changes || holder.set.length > 0;
+  const asked = await Promise.all(chosen.map(async (entry) => ({ target: await deployedAppOf(arm, link, entry.app), keys: entry.keys })));
+  const holder = await planPreviewsEnv(arm, namingOf(link), { subscription: previews.subscription, region: production.region, previewGroup: previews.name, environment: production.environment ?? null, tags: link.tags }, asked);
+  // A first deploy's own rules were read with its Plan.
+  const required = projected === undefined ? await ciRequiredTags(arm, production.subscription, ciTaggable(read, holder.items)) : null;
 
-  return { link, root, login, arm, ports, ciInput, projected: projected !== undefined, repository, repositoryIds, previewsMode, registrations, choices, planned, plan, groups, holder, changes, existing, workflowFile, runner };
+  return { repository, savedSecrets, risk, previewsMode, sided, ciInput, read, registrations, left, choices, planned, holder, required, checkPlanRights, existing, workflowFile };
+}
+
+/**
+ * `ci init`'s Plan, up to its question, for `answers`, the tags' values
+ * among them: on everything its Plan makes, and on what is there of CI's.
+ * CHOICE_REQUIRED for a tag the organisation requires there that has no
+ * value, before any write.
+ */
+async function planCiRun(start: CiStart, answers: CiInitAnswers) {
+  const { invocation, command, link, others, completed, root, login, log, arm, ports, projected, runner } = start;
+  const before = await whileReadingPlan(invocation, log, start.untagged(answers));
+  const { repository, savedSecrets = [], risk, previewsMode, sided, registrations, left, choices, existing, workflowFile } = before;
+  const repositoryIds = idsOf(repository);
+  const tags = withAnswers(link.tags, answers.tags);
+  const tagsMissing = before.required === null ? [] : tagsToSettle(before.required, tags ?? {});
+
+  if (tagsMissing.length > 0) throw tagsNeeded(tagsMissing, tags ?? {}, command);
+
+  const planned = answers.tags === undefined ? before.planned : planCi(await withCiTags(before.read, tags), choices);
+
+  // The tags given add writes on what is there.
+  if (answers.tags !== undefined) await whileReadingPlan(invocation, log, before.checkPlanRights(planned));
+
+  const { groups } = planned;
+  const holder = { ...before.holder, items: tagItems(before.holder.items, tags, "production") };
+  const ciInput = (from: Link): CiInput => ({ ...before.ciInput(from), tags });
+  // The Previews' registrations made, deleted or shared with production, on rows of their own after CI's.
+  const plan = { items: [...planned.plan.items, ...registrations.rows, ...left.rows] };
+  const changes = choices.savedSecrets !== undefined || planned.changesAzure || registrations.changes || left.changes || holder.set.length > 0;
+
+  // Production's registrations a Preview can receive a sign-in for, as the person chose to share them: said with the Plan and after it.
+  const atRisk = registrationsAtRisk(sided, choices.signIn);
+
+  const secretsNotices = choices.savedSecrets !== undefined && copyIsGone(link, repository.id, savedSecrets) ? [ciCopyGone()] : [];
+
+  return { link, others, completed, savedSecrets, risk, secretsNotices, tags, root, login, github: answers.github, arm, ports, ciInput, atRisk, projected: projected !== undefined, repository, repositoryIds, previewsMode, registrations, left, choices, planned, plan, groups, holder, changes, existing, workflowFile, runner };
 }
 
 /**
@@ -322,54 +606,206 @@ async function planCiRun(invocation: Invocation, command: "azine ci init" | "azi
  * registrations, CI on Azure, the env holder, azine.json, the workflow
  * file; what they did, for the summary or `--json`.
  */
-async function applyCiRun(invocation: Invocation, command: "azine ci init" | "azine ci update", run: CiRun) {
+async function applyCiRun(invocation: Invocation, command: "azine ci init" | "azine ci update", run: CiRun, working: Working) {
   const { io } = invocation;
-  const { link, root, login, arm, ports, ciInput, registrations, choices, planned, holder, previewsMode, repositoryIds, runner, existing, workflowFile, projected } = run;
-  const production = link.stages.production;
+  const { link, others, root, login, ports, ciInput, registrations, left, choices, planned, holder, previewsMode, repositoryIds, runner, existing, workflowFile, projected } = run;
 
   if (projected) throw new AzineError("INTERNAL_ERROR", "A CI Plan read before the deploy is applied once read again after it");
 
-  // The Previews' registrations before the CI writes: once made, the Plan is read again so the sign-in rows name them by client ID.
-  const { link: done, made: registrationsMade } = await registrations.apply(ports.graph, reading(run).tenantId);
-  const final = !registrationsMade ? planned : planCi(await readCi(ports, ciInput(done)), choices);
-  const applied = await applyCi(ports, final);
+  // The tag values just given are offered in the next Project, however this run ends.
+  await rememberTags(io.configFolder, tagsGiven(run.tags, link.tags));
 
-  // After the Preview group CI's Plan made.
-  if (holder.set.length > 0) {
-    await applyHolder(arm, { items: holder.items, region: production.region, now: io.clock.now(), inEnvironment: production.environment ?? null }, { set: holder.set, by: await loginWriter(invocation.cloud, login.credential) }, untracked);
-  }
+  const template = link.template === true;
+
+  // The one value known before CI is made is saved before anything else: a login that may not save secrets stops here, with Azure, the files and what CI had as they were.
+  if (template) await working(checkStillThere(invocation, run, link, { passed: run.risk, command }));
+
+  if (template) await working(saveSecrets(invocation, run, [tenantSecret(reading(run).tenantId)]));
+
+  // The Previews' registrations before the CI writes: once made, the Plan is read again so the sign-in rows name them by client ID.
+  const { link: done, made: registrationsMade, notices: unapproved } = await working(registrations.apply(invocation, { graph: ports.graph, logger: armDeps(invocation, login.credential).logger }, reading(run).tenantId));
+  const { applied, final, tags } = await writeCi(invocation, command, run, { planned: registrationsMade ? planCi(await working(readCi(ports, ciInput(done))), choices) : planned, link: done }, working);
 
   const held = heldKeys(holder.set);
   // The whole registry the Previews' CI identity may now push to and delete from, as accepted.
   const widePush = final.reading.registryWidePush;
 
-  // azine.json after the writes, so a refused or cancelled run leaves it as it was (decided during the run, 5).
-  // The Preview group as a Preview deploy links it once made or found (`existing` when someone else made it), so deploys and destroy find it.
+  // What becomes of the workflow is settled before azine.json is written, so a file CI's azine can't read never sits beside a workflow someone kept.
+  const workflow = await settleWorkflow(invocation, { command: command === "azine ci init" ? "ci init" : "ci update", root, file: workflowFile, existing, written: applied.workflow, azureChanged: applied.azureChanged, template });
+
+  // Last in Entra, once nothing can stop the run and the Previews' new registrations are set up: cut short here, a rerun from the same azine.json goes on.
+  const cleared = await working(left.apply(ports.graph, done));
+  const settled = cleared.link;
+  const leftNotices = [...cleared.notices, ...cleared.kept.map(registrationLeft)];
+
+  // azine.json after the writes, so a refused or cancelled run leaves it as it was. The Preview group as a Preview deploy links it once made
+  // or found (`existing` when someone else made it), so deploys and destroy find it.
   const made = applied.previewGroup;
   const previewStage = made === null || link.stages.preview !== undefined ? link.stages.preview : { resourceGroup: made.name, ...(made.existing && { existing: ["resourceGroup" as const] }) };
 
-  await writeLink(root, {
-    ...done,
+  // With the names CI's setup and the holder took that their conventions don't give.
+  const named = await withCiNames({ ...done, stages: { ...link.stages, ...(previewStage !== undefined && { preview: previewStage }) } }, final.reading.place.names);
+  const { stages } = await withPlannedNames(named, { stage: { kind: "production" }, items: holder.items });
+
+  const written: Link = {
+    ...settled,
     // The keys whose values went to the holder take the Preview scope.
-    apps: done.apps.map((app) => withPreviewScope(app, held.get(app.name) ?? [])),
-    stages: { ...link.stages, ...(previewStage !== undefined && { preview: previewStage }) },
+    apps: settled.apps.map((app) => withPreviewScope(app, held.get(app.name) ?? [])),
+    stages,
     // With Previews off nothing signs in on a Preview: `signIn` goes. The repository keeps what this azine doesn't know of it.
     // `registryWidePush` only while the Previews' CI identity has it: so the repository shows it, and a later run doesn't refuse.
-    ci: { ...withoutChoices(done.ci), provider: "github", repository: { ...done.ci?.repository, ...repositoryIds }, previews: previewsMode, ...(applied.signIn !== undefined && { signIn: applied.signIn }), runner, ...(widePush !== null && { registryWidePush: "accepted" as const }) },
-  }, io.formats);
+    ci: { ...withoutChoices(settled.ci), provider: "github", repository: { ...settled.ci?.repository, ...repositoryIds }, previews: previewsMode, ...(applied.signIn !== undefined && { signIn: applied.signIn }), runner, ...(widePush !== null && { registryWidePush: "accepted" as const }) },
+  };
 
-  const outcome = await placeWorkflow(invocation, workflowFile, existing, applied.workflow);
+  let saved = tags === undefined ? written : withTagsSaved(written, tags);
+  // The secrets the Plan named, less one that GitHub has as it would be saved.
+  let secrets = run.plan.items.flatMap((item) => (item.kind === "github-secret" ? [item.name] : []));
+
+  // Before azine.json and the workflow, which reads them: a push of the workflow finds its secrets.
+  if (template) {
+    const { production, preview } = applied.ids;
+    const text = await secretTextOf(root, saved, io, others);
+    const isThere = await isSavedCopy(link, run.savedSecrets, text);
+
+    await working(saveSecrets(invocation, run, [...clientIdSecrets({ production: production?.clientId ?? null, preview: previewsMode === "off" ? null : (preview?.clientId ?? null) }), ...(isThere ? [] : [localFileSecret(text)])]));
+
+    if (isThere) secrets = secrets.filter((name) => name !== ciSecretNames.localFile);
+    else saved = withSavedCopy(saved, await working(savedCopy(invocation, run, text, copyTimeIn(run.savedSecrets))));
+  }
+
+  const { toCommit, notices: linkSaid } = await writeLink(root, saved, io, { secretSaved: true, others });
+  const { outcome } = workflow;
+
+  await workflow.write();
+
+  // `ci update` says how a Project still sharing stops, here alone.
+  const switching = "azine ci update --preview-registration separate";
+  const how = command === "azine ci update" ? { said: ` To give the Previews registrations of their own, run ${switching}.`, field: { command: switching } } : { said: "", field: {} };
+  const shared = run.atRisk.length === 0 ? [] : [{ kind: "preview-registration-shared", message: `${sharedRegistrationWords(run.atRisk)}.${how.said}`, registrations: run.atRisk, ...how.field }];
+
+  const people = await working(registrations.notices(ports.graph));
 
   const notices = [
+    ...run.secretsNotices,
+    ...run.completed,
     ...(applied.azureChanged ? [{ kind: "role-delay", message: roleDelayMessage }] : []),
-    ...(outcome === "written" ? [{ kind: "workflow-not-committed", message: workflowNotCommitted(ciWorkflowPath) }] : []),
+    ...(outcome === "written" ? [{ kind: "workflow-not-committed", message: workflowNotCommitted(ciWorkflowPath, toCommit) }] : []),
     ...applied.signInNotices,
     ...(widePush === null ? [] : [{ kind: "registry-wide-push", message: `${registryWidePushWords(widePush)}.`, registry: widePush }]),
+    ...shared,
+    ...leftNotices,
+    ...people,
+    ...unapproved,
+    ...linkSaid,
     // Off a terminal every key went to Previews: said, with the command that takes one off.
     ...(invocation.interactive ? [] : previewsEnvNotices(held, link.apps.length > 1)),
   ];
 
-  return { applied, outcome, notices, otherChanges: registrations.changes || holder.set.length > 0 };
+  return { applied, outcome, notices, secrets, toCommit, shared: [...shared, ...leftNotices, ...people, ...unapproved, ...linkSaid], otherChanges: secrets.length > 0 || registrations.changes || left.changes || holder.set.length > 0, tagsLater: tagsLaterOf(tags, link.tags) };
+}
+
+/** GITHUB_SECRETS_REFUSED where the local file is larger than GitHub takes, near enough as this run will write it: what CI's setup adds is a few names more, checked again as it is saved. */
+async function checkLocalFileFits(invocation: Invocation, { root, others }: Pick<CiRun, "root" | "others">, value: Link, at: SecretsAt): Promise<void> {
+  await checkSecretFits(at, localFileSecret(await secretTextOf(root, value, invocation.io, others)));
+}
+
+/** The workflow of the Project in `root`: its file at the repository's root, the Project's folder in the repository, where azine runs, and the text there, null for none. */
+export async function workflowAt(root: string, env: Record<string, string | undefined>): Promise<{ file: string; folder: string; existing: string | null }> {
+  const top = await repositoryRoot(root, env);
+  const projectFolder = await realpath(root);
+  const file = join(top ?? projectFolder, ciWorkflowPath);
+  const existing = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+
+  return { file, folder: top === null ? "" : relative(top, projectFolder).split(sep).join("/"), existing };
+}
+
+/** Whether a workflow reads the deployment from the GitHub secrets, as a Template's does: a run of it fails without them. */
+export function readsSecrets(workflow: string): boolean {
+  return Object.values(ciSecretNames).some((name) => workflow.includes(`secrets.${name}`));
+}
+
+/** When CI's copy of the local file was last saved, as GitHub says; null for none. */
+export const copyTimeIn = (held: readonly GitHubSecretHeld[]): string | null => held.find((secret) => secret.name === ciSecretNames.localFile)?.updatedAt ?? null;
+
+/** The Link whose local file goes with the save of CI's copy just made; with none, where GitHub didn't say which that is. */
+export function withSavedCopy(link: Link, savedCopy: NonNullable<Link["ci"]>["savedCopy"]): Link {
+  const { ci, ...rest } = withoutSavedCopy(link);
+
+  return ci === undefined ? link : { ...rest, ci: { ...ci, ...(savedCopy !== undefined && { savedCopy }) } };
+}
+
+/**
+ * CI's writes on Azure, then the env holder's. A write Azure refuses over a
+ * tag no rule named before is asked about at a terminal, as in a deploy:
+ * what is there by then is read again, and the rest is made with the answer.
+ */
+async function writeCi(invocation: Invocation, command: "azine ci init" | "azine ci update", run: CiRun, first: { planned: CiPlanned; link: Link }, working: Working): Promise<{ applied: CiApplied; final: CiPlanned; tags: ProjectTags | undefined }> {
+  const { io } = invocation;
+  const { arm, ports, login, holder, choices, ciInput } = run;
+  const refusedTags = new RefusedTags(invocation, login);
+  const { subscription, region, environment } = run.link.stages.production;
+  let { tags } = run;
+  let final = first.planned;
+
+  const write = async (items: PlanItem[]): Promise<CiApplied> => {
+    const applied = await applyCi(ports, final);
+
+    // After the Preview group CI's Plan made.
+    if (holder.set.length > 0) {
+      const { items: rest } = await writeTags(arm, { items }, untracked);
+
+      await applyHolder(arm, { items: rest, region, now: io.clock.now(), inEnvironment: environment ?? null }, { set: holder.set, by: await loginWriter(invocation.cloud, login.credential) }, untracked);
+    }
+
+    return applied;
+  };
+
+  for (;;) {
+    const items = tagItems(holder.items, tags, "production");
+
+    try {
+      return { applied: await working(write(items)), final, tags };
+    } catch (error) {
+      if (!(error instanceof AzineError)) throw error;
+
+      const from = { ...refusedIn(error, ciTaggable(final.reading, items)), tags, subscription };
+
+      if (!refusedTags.asks(error, from)) throw error;
+
+      const answers = await refusedTags.ask(error, from, new Cancelled("Cancelled.", leftAsTheyWere(command, true, run.link.template === true)));
+
+      if (Object.keys(answers).length === 0) throw error;
+
+      tags = withAnswers(tags, answers);
+      await rememberTags(io.configFolder, tagsGiven(tags, run.link.tags));
+      final = planCi(await working(readCi(ports, { ...ciInput(first.link), tags })), choices);
+    }
+  }
+}
+
+/** The resource of CI's own a refusal is about, with the Stage whose values it takes: none for a part of one, which carries no tags. */
+function refusedIn(error: AzineError, taggable: CiTaggable): { items: PlanItem[]; stage: "production" | "preview" } {
+  const resource = tagRefusalSchema.safeParse(error.details).data?.resource.toLowerCase();
+  const own = (stage: "production" | "preview") => taggable[stage].filter((item) => item.id.toLowerCase() === resource);
+  const [production, preview] = [own("production"), own("preview")];
+
+  return production.length > 0 ? { items: production, stage: "production" } : { items: preview, stage: "preview" };
+}
+
+/** The tags this run gave a value azine.json didn't have, and what is on Azure already that only its own next deploy puts them on; null for none. */
+function tagsLaterOf(tags: ProjectTags | undefined, saved: ProjectTags | undefined): TagsLater | null {
+  const given = tagsGiven(tags, saved);
+  const names = Object.keys(given);
+  const isNew = (stage: "production" | "preview") => names.some((name) => tagOn(given, name, stage) !== tagOn(saved ?? {}, name, stage));
+
+  return names.length === 0 ? null : { names, production: isNew("production"), previews: isNew("preview") };
+}
+
+/** What a run stopped after CI's writes on Azure leaves; a Template's has saved its first secret by then too. */
+function leftAsTheyWere(command: "azine ci init" | "azine ci update", azureChanged: boolean, template: boolean): string {
+  const stays = [...(azureChanged ? ["What was set up in Azure stays"] : []), ...(template ? [`${azureChanged ? "the" : "The"} GitHub secret ${ciSecretNames.tenantId} stays`] : [])].join(", and ");
+
+  return `azine.json and ${ciWorkflowPath} were left as they were.${stays === "" ? "" : ` ${stays}; ${command} goes on from it.`}`;
 }
 
 /**
@@ -378,16 +814,17 @@ async function applyCiRun(invocation: Invocation, command: "azine ci init" | "az
  * answers its questions gave, shown under the deploy's rows.
  */
 export async function plannedCiSection(invocation: Invocation, at: { link: Link; root: string; answered: CiAnswers; login: Login }): Promise<CiSection> {
-  const run = await planCiRun(ciInvocation(invocation), "azine ci init", { link: at.link, root: at.root, answered: at.answered, login: at.login, projected: { signIn: at.answered.signInRead ?? null } });
+  const inherited = at.link.template === true ? (await findProjectFiles(at.root, invocation.io))?.read.template?.ci : undefined;
+  const start = await startCi(ciInvocation(invocation), "azine ci init", { link: at.link, inherited, root: at.root, answered: at.answered, login: at.login, projected: { signIn: at.answered.signInRead ?? null } });
 
-  return ciSectionOf(run);
+  return ciSectionOf(await planCiRun(start, at.answered));
 }
 
 /** A CI run's Plan as the deploy's `CI` section draws it. */
 function ciSectionOf(run: CiRun): CiSection {
   const widePush = reading(run).registryWidePush;
 
-  return { repository: `${run.repository.owner}/${run.repository.name}`, previews: run.previewsMode === "pull-request", setup: reading(run).setup, items: run.plan.items, holder: run.holder, branch: run.repository.defaultBranch, ...(widePush !== null && { registryWidePush: widePush }) };
+  return { repository: `${run.repository.owner}/${run.repository.name}`, previews: run.previewsMode === "pull-request", setup: reading(run).setup, items: run.plan.items, holder: run.holder, branch: run.repository.defaultBranch, ...(widePush !== null && { registryWidePush: widePush }), ...(run.atRisk.length > 0 && { atRisk: run.atRisk }), ...(run.left.warnings.length > 0 && { warnings: run.left.warnings }) };
 }
 
 
@@ -407,15 +844,6 @@ function previewsCandidates(link: Link): PreviewsCandidate[] {
 
     return keys.length === 0 ? [] : [{ app, keys }];
   });
-}
-
-/** The keys Previews get, asked App by App at a terminal; an App's name shown where there are several. */
-async function askEachApp(io: Invocation["io"], offered: PreviewsCandidate[]): Promise<PreviewsCandidate[]> {
-  const chosen: PreviewsCandidate[] = [];
-
-  for (const entry of offered) chosen.push({ app: entry.app, keys: await askPreviewsKeys(io, entry.keys, offered.length > 1 ? entry.app.name : null) });
-
-  return chosen;
 }
 
 
@@ -449,41 +877,101 @@ function untracked(_id: string, change: () => Promise<void>): Promise<void> {
   return change();
 }
 
+/** The workflow as a CI run leaves it: what became of it, and the write that does it, after azine.json's. */
+type SettledWorkflow = { outcome: WorkflowOutcome; write(): Promise<void> };
+
 /**
- * Writes the workflow unless the repository holds it already; one that
- * differs is replaced at a yes to its diff at a terminal, or with --yes.
+ * What becomes of the workflow: written unless the repository holds it
+ * already; one that differs is replaced at a yes to its diff at a terminal,
+ * or with --yes. A no keeps it; where the azine it pins can't read the
+ * azine.json this run writes, the CI-pin question then moves its pin alone,
+ * or stops with both files as they were.
  */
-async function placeWorkflow(invocation: Invocation, file: string, existing: string | null, written: string): Promise<WorkflowOutcome> {
-  if (existing === written) return "same";
+async function settleWorkflow(invocation: Invocation, at: { command: "ci init" | "ci update"; root: string; file: string; existing: string | null; written: string; azureChanged: boolean; template: boolean }): Promise<SettledWorkflow> {
+  const { file, existing, written } = at;
+
+  if (existing === written) return { outcome: "same", write: () => Promise.resolve() };
 
   if (existing !== null && invocation.values.yes !== true && invocation.interactive) {
+    const leftAlone = leftAsTheyWere(`azine ${at.command}`, at.azureChanged, at.template);
+
     printWorkflowDiff(invocation.io, ciWorkflowPath, lineDiff(existing, written));
 
-    const replace = await askNoByDefault(invocation.io, `Replace ${ciWorkflowPath}?`, new Cancelled("Aborted.", `${ciWorkflowPath} was left as it was.`));
+    if (!(await askNoByDefault(invocation.io, `Replace ${ciWorkflowPath}?`, new Cancelled("Aborted.", leftAlone)))) {
+      const bump = await checkCiPin(invocation, { command: at.command, root: at.root, writes: ["azine.json"] }, new Cancelled("Cancelled.", leftAlone));
 
-    if (!replace) return "kept";
+      if (bump === null) return { outcome: "kept", write: () => Promise.resolve() };
+
+      return {
+        outcome: "bumped",
+        write: async () => {
+          await bump.write();
+          printBumped(invocation, bump);
+        },
+      };
+    }
   }
 
-  await mkdir(dirname(file), { recursive: true });
-  await writeAtomically(file, written);
-
-  return "written";
+  return {
+    outcome: "written",
+    write: async () => {
+      await mkdir(dirname(file), { recursive: true });
+      await writeAtomically(file, written);
+    },
+  };
 }
 
 /** The `ci-offer` notice: an agent's first deploy names the command, as nothing can ask. */
 export const ciOfferNotice = { kind: "ci-offer", message: "Set up GitHub Actions for this Project with azine ci init.", command: "azine ci init" } as const;
 
-/** Whether a first deploy offers CI: the Project's folder has a git remote on github.com. */
-export async function ciOffered(root: string, env: Record<string, string | undefined>): Promise<boolean> {
-  return "owner" in (await remoteRepository(root, env));
+/** Whether a first deploy names `azine ci init`: the Project's folder has a git remote on github.com, and it isn't known to be someone else's repository. */
+export async function ciOffered(invocation: Invocation, root: string): Promise<boolean> {
+  return "owner" in (await remoteRepository(root, invocation.io.env)) && !(await someoneElses(invocation, root));
+}
+
+/** How long a first deploy's CI questions wait for GitHub, each time they read it: they are on the way to a deploy, which goes on without an answer. */
+const offerReadMs = 3_000;
+
+/** `read` of GitHub with a login, for the CI questions of a first deploy: its answer, or why there is none, which never ends the deploy. */
+async function onTheWay<T>(login: GitHubLogin, read: (signal: AbortSignal) => Promise<T>): Promise<{ answer: T } | { unread: string }> {
+  const signal = AbortSignal.timeout(offerReadMs);
+
+  try {
+    return { answer: await read(signal) };
+  } catch (error) {
+    if (error instanceof AzineError && (error.code === "AUTH_FAILED" || error.details?.["githubSso"] === true)) return { unread: `GitHub refused the login from ${login.shown}` };
+
+    if (error instanceof AzineError || signal.aborted) return { unread: "GitHub gave no answer" };
+
+    throw error;
+  }
+}
+
+/** The repository the git remote names, as `login` sees it: `answer` null where GitHub shows it none. */
+const offerRepository = (invocation: Invocation, { owner, name }: GitHubRemote, login: GitHubLogin) => onTheWay(login, (signal) => githubClient(invocation, login.token, signal).repository(owner, name));
+
+/**
+ * Whether `root`'s remote is a repository the GitHub login already OK'd on
+ * this machine can't push to, as after a plain clone of someone else's: CI
+ * isn't offered there. False when azine can't tell, with no login OK'd or
+ * GitHub not answering within `offerReadMs`: `ci init` checks it again.
+ */
+async function someoneElses(invocation: Invocation, root: string): Promise<boolean> {
+  const login = await rememberedGithubLogin(invocation);
+  const remote = await remoteRepository(root, invocation.io.env);
+
+  if (login === null || !("owner" in remote)) return false;
+
+  const read = await offerRepository(invocation, remote, login);
+
+  return "answer" in read && read.answer !== null && !read.answer.push;
 }
 
 /**
  * Why `ci init` can't be set up from `root` on this machine, as the CI
  * offer's greyed-out Yes names it, or null when it can. Checked in the order a person fixes them: a git
  * repository, its remote, the remote on github.com, a GitHub login (OK'd
- * or not: the OK is asked at a yes) unless the repository is public.
- * Reads only.
+ * or not: the OK is asked at a yes). Reads only.
  */
 async function ciRefusal(invocation: Invocation, root: string): Promise<string | null> {
   const { env } = invocation.io;
@@ -496,65 +984,57 @@ async function ciRefusal(invocation: Invocation, root: string): Promise<string |
 
   if (!("owner" in remote)) return remote.reason === "no-remote" ? "no git remote" : `${plain(remote.remote)} isn't on github.com`;
 
-  if (!(await githubLoginFound(invocation)) && (await publicRepository(invocation, root)) === null) return noGithubLogin;
-
-  return null;
+  return (await githubLoginFound(invocation)) ? null : noGithubLogin;
 }
-
-/** How long the CI offer waits for GitHub to show a repository without a login: it is a question on the way to a deploy. */
-const publicReadMs = 3_000;
 
 const noGithubLogin = "no GitHub login (gh auth login or GH_TOKEN)";
 
-/**
- * The repository at `root`'s remote as GitHub shows it to anyone, or null
- * when it shows none: private, not there, or GitHub not answering within
- * `publicReadMs` (its limit on reads without a login, no network, a
- * firewall that drops the request). A login is then the way in, so the
- * offer asks for one, and never stops the deploy or holds it up.
- */
-async function publicRepository(invocation: Invocation, root: string): Promise<GitHubRepository | null> {
-  const remote = await remoteRepository(root, invocation.io.env);
-
-  if (!("owner" in remote)) return null;
-
-  const signal = AbortSignal.timeout(publicReadMs);
-
-  return githubClient(invocation, null, signal)
-    .repository(remote.owner, remote.name)
-    .catch((error: Error) => {
-      if (error instanceof AzineError || signal.aborted) return null;
-
-      throw error;
-    });
-}
+/** What GitHub says of CI with a login: why it can't be set up there, or the repository with, for a Template, the secrets it has; so the Plan before the deploy reads GitHub no second time. */
+type OnGitHub = { refused: string } | { refused: null; repository?: GitHubRepository; savedSecrets?: GitHubSecretHeld[] };
 
 /**
  * Why `ci init`'s GitHub side would be refused with `login`, or null when
- * it wouldn't: GitHub shows the login no repository at `root`'s remote.
- * With it, the repository's default branch as GitHub names it, the one the
- * workflow deploys production on (`ciWorkflow`), where it was read.
+ * it wouldn't: GitHub shows the login no repository at `root`'s remote, or
+ * one it can't push to, or for a Template (`isTemplate`) one it can't save
+ * secrets in, or whose secrets deploy a Project already, which a first
+ * deploy's isn't: the author's, after a plain clone; or GitHub gives no answer, which stops CI's setup and never
+ * the deploy. With it, the repository as read, whose default branch the
+ * workflow deploys production on (`ciWorkflow`).
  */
-async function githubRefusal(invocation: Invocation, root: string, login: GitHubLogin): Promise<{ refused: string | null; defaultBranch?: string }> {
+async function githubRefusal(invocation: Invocation, root: string, login: GitHubLogin, isTemplate: boolean): Promise<OnGitHub> {
   const remote = await remoteRepository(root, invocation.io.env);
 
   if (!("owner" in remote)) return { refused: null };
 
   const where = `${plain(remote.owner)}/${plain(remote.name)}`;
-  const client = githubClient(invocation, login.token);
-  const repository = await client.repository(remote.owner, remote.name);
+  const read = await offerRepository(invocation, remote, login);
+
+  if ("unread" in read) return { refused: read.unread };
+
+  const repository = read.answer;
 
   if (repository === null) return { refused: `GitHub shows the login from ${login.shown} no repository ${where}` };
 
-  return { refused: null, defaultBranch: repository.defaultBranch };
+  if (!repository.push) return { refused: `you can't push to ${where}` };
+
+  if (!isTemplate) return { refused: null, repository };
+
+  const saved = await onTheWay(login, (signal) => secretsIn(invocation, { repository, github: login }, signal).catch((error: Error) => (error instanceof AzineError && error.code === "GITHUB_SECRETS_REFUSED" ? null : Promise.reject(error))));
+
+  if ("unread" in saved) return { refused: saved.unread };
+
+  if (saved.answer === null) return { refused: `the login from ${login.shown} can't save secrets in ${where}` };
+
+  if (copyAtRisk({}, repository.id, saved.answer) !== null) return { refused: `the secrets of ${where} already deploy a Project: give a copy a repository of its own` };
+
+  return { refused: null, repository, savedSecrets: saved.answer };
 }
 
-/** `githubRefusal` for a yes with no GitHub login: a public repository's default branch, else why the yes can't stand. */
-async function withoutLogin(invocation: Invocation, root: string): Promise<{ refused: string | null; defaultBranch?: string }> {
-  const repository = await publicRepository(invocation, root);
+/** What `githubRefusal` read, as the CI answers carry it. */
+const readOnGitHub = (github: OnGitHub): Pick<CiAnswers, "repository" | "savedSecrets"> => (github.refused !== null ? {} : { ...(github.repository !== undefined && { repository: github.repository }), ...(github.savedSecrets !== undefined && { savedSecrets: github.savedSecrets }) });
 
-  if (repository !== null) return { refused: null, defaultBranch: repository.defaultBranch };
-
+/** `githubRefusal` for a yes with no GitHub login OK'd: `ci init` needs one, so the yes can't stand. */
+async function withoutLogin(invocation: Invocation): Promise<{ refused: string }> {
   return { refused: (await githubLoginFound(invocation)) ? "GitHub login not approved" : noGithubLogin };
 }
 
@@ -570,32 +1050,33 @@ export async function ciRightsRefusal(arm: ArmClient, group: { subscription: str
   return missing.length === 0 ? null : `needs Owner on ${plain(group.name)}`;
 }
 
-/** What a first deploy's person answered up front for `ci init`: the GitHub login they OK'd, whether CI deploys Previews, and how Previews sign in when it was asked; `okGiven` when the login's OK was given in these questions, remembered once the deploy is confirmed; `defaultBranch` as GitHub gave it with a remembered login, for the GitHub Actions row. */
+/** What a first deploy's person answered up front for `ci init`: the GitHub login they OK'd, whether CI deploys Previews, and how Previews sign in when it was asked; `okGiven` when the login's OK was given in these questions, remembered once the deploy is confirmed; `repository`, and for a Template `savedSecrets`, as the questions read them. */
 export type CiAnswers = {
   github: GitHubLogin | null;
   previews: CiPreviews;
   signIn: SignIn | undefined;
   okGiven?: boolean;
-  defaultBranch?: string;
+  repository?: GitHubRepository | undefined;
+  savedSecrets?: GitHubSecretHeld[] | undefined;
+  /** The person was asked about the public repository, and lets it have the Azure details. */
+  publicSaid?: boolean;
   /** A first deploy's `--preview-access` and `--preview-registration`. */
-  previewAccess?: Access | undefined;
+  previewAccess?: PreviewAccess | undefined;
   previewRegistration?: PreviewRegistration | undefined;
-  /** The client ID the person gave for the registration the Previews need, where the login may not create one: its key as `previewRegistrationsWanted` gives it. */
-  previewBrought?: { key: string; clientId: string } | undefined;
+  /** The client ID the person gave for each registration the Previews need, where the login may not create one: its key as `previewRegistrationsWanted` gives it. */
+  previewBrought?: { key: string; clientId: string }[] | undefined;
+  /** Who may open the Previews of each App limited to people, by its name. */
+  previewPeople?: Record<string, PreviewPeople> | undefined;
   /** What "Sign-in on Previews" was drawn from, for the CI section a first deploy's Plan shows. */
   signInRead?: CiSignInReading | undefined;
 };
 
-/** What "Who may open the Previews?" is drawn from before a first deploy: the Project's name and the client ID of its registration given in the flow, each App with its production access, the tenant, and the Graph client where the login may not create registrations (null where it may). */
-export type PreviewLoginReading = { name: string; clientId: string | undefined; apps: PreviewAccessApp[]; tenant: Tenant; refused: { graph: GraphClient } | null };
+/** What the questions on the Previews' login are drawn from before a first deploy: the Project's name and the client ID of its registration given in the flow, each App with its production access, the tenant, and the Graph client where the login may not create registrations (null where it may). */
+export type PreviewLoginReading = { naming: RegistrationNaming; clientId: string | undefined; apps: PreviewAccessApp[]; tenant: Tenant; refused: { graph: GraphClient } | null };
 
-/** A flow's answers that hold the CI questions': `ci` undefined where they weren't asked, null at a no. */
-export type CiHeld = { ci?: CiAnswers | null };
+/** A flow's answers that hold the CI questions': `ci` undefined where they weren't asked, null at a no. `keepsDetails`: the answer on a public repository (public-repo.tsx), which makes the Project a Template. */
+export type CiHeld = { ci?: CiAnswers | null; keepsDetails?: boolean };
 
-/** A CI question passed over: the answers as they are, no line on the screen. */
-function skip<T>(answers: T): Prompt<T> {
-  return { auto: { answers, line: null } };
-}
 
 /** The CI answers so far: null where CI wasn't asked or got a no. */
 function yesOf(answers: CiHeld): CiAnswers | null {
@@ -615,52 +1096,60 @@ export type CiChecks<T> = {
   offered: (answers: T) => boolean;
   azure: (answers: T) => Promise<string | null>;
   previews: (answers: T) => Promise<string | null>;
-  /** Null where no App serving requests is public in production: the Previews' login is production's. */
-  previewLogin: (answers: T) => Promise<PreviewLoginReading | null>;
+  /** What a copy's azine.json says of CI, as its author chose it: taken where it can be, never asked again. */
+  inherited: InheritedCi;
+  /** How many Apps the deploy may have: as many as there can be registrations to ask about. */
+  apps: number;
+  previewLogin: (answers: T) => Promise<PreviewLoginReading>;
+  /** Production's list of an App limited to people, as the deploy leaves it. */
+  productionPeople: (answers: T, app: PreviewAccessApp) => Promise<ProductionPeople>;
   signIn: (answers: T) => Promise<CiSignInReading | null>;
 };
 
 const offerQuestion = "Set up GitHub Actions?";
 
-const previewsQuestion = "Make a Preview for each pull request?";
+/** Where an answer nobody was asked for came from. */
+const fromAzineJson = "from azine.json";
 
-/** The Previews question's answers: Yes (`pull-request`), greyed out with `refused` when it says why, and No (`off`). */
-function previewsOptions(refused: string | null): Option<CiPreviews>[] {
-  return [
-    { value: "pull-request", label: "Yes", detail: "each pull request deploys to a Preview of its own, removed when it closes", ...(refused !== null && { refused }) },
-    { value: "off", label: "No", detail: "CI deploys production alone" },
-  ];
+/** `value` where a question's `options` have it and it isn't refused; else null. */
+function pickable<V extends string>(options: readonly Option<V>[], value: V | undefined): V | null {
+  return options.find((option) => option.value === value && option.refused === undefined)?.value ?? null;
 }
+
 
 /**
  * The CI questions of a first production deploy at a terminal, in the
  * question flow before the Plan: each an ordinary question,
  * esc going back to the one before it, and a no to "Deploy to
- * production?" coming back to the last one asked.
+ * production?" coming back to the last one asked. None is asked in a
+ * repository known to be someone else's (`someoneElses`).
  *
  * "Set up GitHub Actions?": No and Yes, starting on No, Yes greyed out
  * with the reason when `root` and this machine can't set CI up
  * (`ciRefusal`, then `checks.azure`, then `githubRefusal` with a login
  * already OK'd: every check before the question, never after the deploy).
  * At a yes: the GitHub login's OK for each source found when this machine
- * has none, the repository read with it once given, or without a login
- * (refused, or no OK given for a repository that isn't public: the answer
- * turns to no, with why); "Make a Preview for each pull
+ * has none, and the repository read with it (refused, or no OK given: the
+ * answer turns to no, with why); "Make a Preview for each pull
  * request?", Yes greyed out where `checks.previews` says why; with
  * Previews on and an App that uses a login, "Sign-in on Previews", its
- * per-preview answer only for a login that can make the grant.
+ * per-preview answer only for a login that can make the grant. What a
+ * copy's azine.json says of Previews isn't asked, unless it can't be had.
  */
 export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root: string, checks: CiChecks<T>): Question<T>[] {
+  const theirs = once(() => someoneElses(invocation, root));
+  // A Template's CI needs a login that can save secrets: the folder's already, or the Project the answers make one.
+  const onGitHub = async (answers: T, login: GitHubLogin) => githubRefusal(invocation, root, login, answers.keepsDetails === true || ((await findProjectFiles(root, invocation.io))?.read.template ?? null) !== null);
 
   const offer: Question<T> = {
     id: "ci-offer",
     reading: "Checking whether GitHub Actions can be set up…",
     async ask(answers) {
-      if (!checks.offered(answers)) return skip(answers);
+      if (!checks.offered(answers) || (await theirs())) return skip(answers);
 
       const remembered = await rememberedGithubLogin(invocation);
       const local = (await ciRefusal(invocation, root)) ?? (await checks.azure(answers));
-      const github = local === null && remembered !== null ? await githubRefusal(invocation, root, remembered) : null;
+      const github = local === null && remembered !== null ? await onGitHub(answers, remembered) : null;
       const refused = local ?? github?.refused ?? null;
 
       return {
@@ -674,7 +1163,7 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
               detail: "a GitHub Actions workflow deploys production on each push",
               ...(refused !== null && { refused }),
               // No row yet: the GitHub login's OK, and the repository read, settle it (`read` below draws the one row).
-              answer: () => ({ answers: { ...answers, ci: { github: remembered, previews: "pull-request", signIn: undefined, ...(github?.defaultBranch !== undefined && { defaultBranch: github.defaultBranch }) } }, line: null }),
+              answer: () => ({ answers: { ...answers, ci: { github: remembered, previews: "pull-request", signIn: undefined, ...(github !== null && readOnGitHub(github)) } }, line: null }),
             },
           ],
           start: "no",
@@ -705,7 +1194,7 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
             options: [
               // The OK never stays in the history: it folds into the GitHub Actions row `read` draws.
               { key: "yes", label: "Yes", detail: "remembered on this machine", answer: () => ({ answers: { ...answers, ci: { ...ci, github: login, okGiven: true } }, line: null }) },
-              { key: "no", label: "No", detail: "a private repository needs it", answer: () => ({ answers, line: null }) },
+              { key: "no", label: "No", detail: "GitHub Actions can't be set up without it", answer: () => ({ answers, line: null }) },
             ],
             start: "yes",
           },
@@ -714,8 +1203,8 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
     }),
   );
 
-  // The OK just given: GitHub read with it now, still before the deploy; refused, the yes turns to no with why. With no OK given, GitHub is read
-  // without a login, as ci init does, and the yes stands for a public repository alone. Draws the choice's one row.
+  // The OK just given: GitHub read with it now, still before the deploy; refused, or with no OK given, the yes turns to no with why. Draws the
+  // choice's one row.
   const read: Question<T> = {
     id: "ci-github-read",
     reading: "Reading the GitHub repository…",
@@ -724,10 +1213,13 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
 
       if (ci === null) return skip(answers);
 
-      const github = ci.github === null ? await withoutLogin(invocation, root) : ci.okGiven === true ? await githubRefusal(invocation, root, ci.github) : null;
-      const why = github?.refused ?? null;
+      const github = ci.github === null ? await withoutLogin(invocation) : ci.okGiven === true ? await onGitHub(answers, ci.github) : null;
 
-      return why === null ? { auto: { answers, line: githubActionsLine(true, undefined, github?.defaultBranch ?? ci.defaultBranch) } } : { auto: { answers: { ...answers, ci: null }, line: githubActionsLine(false, why) } };
+      if (github !== null && github.refused !== null) return { auto: { answers: { ...answers, ci: null }, line: githubActionsLine(false, github.refused) } };
+
+      const settled = { ...ci, ...(github !== null && readOnGitHub(github)) };
+
+      return { auto: { answers: { ...answers, ci: settled }, line: githubActionsLine(true, undefined, settled.repository?.defaultBranch) } };
     },
   };
 
@@ -739,21 +1231,12 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
 
       if (ci === null) return skip(answers);
 
-      const refused = await checks.previews(answers);
+      const said = checks.inherited?.previews;
+      const refused = said === "off" ? null : await checks.previews(answers);
 
-      return {
-        choose: {
-          title: previewsQuestion,
-          options: previewsOptions(refused).map((option) => ({
-            key: option.value,
-            label: option.label,
-            ...(option.detail !== undefined && { detail: option.detail }),
-            ...(option.refused !== undefined && { refused: option.refused }),
-            answer: () => ({ answers: { ...answers, ci: { ...ci, previews: option.value } }, line: previewsLine(option.value, refused ?? undefined) }),
-          })),
-          start: refused === null ? "pull-request" : "off",
-        },
-      };
+      if (said !== undefined && refused === null) return { auto: { answers: { ...answers, ci: { ...ci, previews: said } }, line: previewsLine(said, fromAzineJson) } };
+
+      return chooseInFlow({ title: previewsQuestion, options: previewsOptions(refused), start: refused === null ? "pull-request" : "off", answered: (value) => previewsLine(value, refused ?? undefined) }, (value) => ({ ...answers, ci: { ...ci, previews: value } }));
     },
   };
 
@@ -762,110 +1245,115 @@ export function ciOfferQuestions<T extends CiHeld>(invocation: Invocation, root:
 
 /**
  * The questions on how Previews sign in, at a first deploy's yes to the CI
- * offer with Previews on, after the env files (the order the
- * user set, 2026-12-02: Previews, the keys they get, then their login):
- * "Who may open the Previews?" where an App serving requests is public in
- * production, unless --preview-access says; "Should production and
- * Previews share one app registration?" where an App has the same login
- * in production, unless --preview-registration says; the client ID of the
- * registration they need where the login may not create one, "People you
- * choose" greyed out; then "Sign-in on Previews" where an App's Previews
- * use a login, its "Production only" dropped where the Previews have a
- * login of their own.
+ * offer with Previews on, after the env files (first Previews, then the keys
+ * they get, then their login): "Who may open the Previews?" where an App
+ * serving requests is public in production, unless --preview-access says; the
+ * client ID of each registration they need where the login may not create one,
+ * "People you choose" greyed out; "Who may open <app>'s Previews?" for each App
+ * limited to people, unless --preview-people says; then "Sign-in on Previews"
+ * where an App's Previews use a login, its "Production only" dropped where the
+ * Previews have a login of their own. What a copy's azine.json says of them
+ * isn't asked, unless this login or these Apps can't have it.
  */
 export function ciPreviewLoginQuestions<T extends CiHeld>(invocation: Invocation, checks: CiChecks<T>): Question<T>[] {
   const command = "azine deploy";
-  const flagged = { access: previewAccessFlag(invocation, command), registration: previewRegistrationFlag(invocation, command) };
+  const flagged = { access: previewAccessFlag(invocation, command), registration: previewRegistrationFlag(invocation, command), people: previewPeopleFlag(invocation, command) };
   const withCi = (answers: T, ci: CiAnswers): T => ({ ...answers, ci });
 
   const access: Question<T> = {
     id: "ci-preview-access",
     reading: "Reading your tenant…",
     async ask(answers) {
-      const ci = yesOf(answers);
+      const yes = yesOf(answers);
 
-      if (ci === null || ci.previews === "off") return skip(answers);
+      if (yes === null || yes.previews === "off") return skip(answers);
+
+      // --preview-registration, which nothing asks for: the questions after this one name the registration it picks.
+      const registration = flagged.registration ?? checks.inherited?.previewRegistration;
+      const ci: CiAnswers = { ...yes, ...(registration !== undefined && { previewRegistration: registration }) };
 
       if (flagged.access !== undefined) return skip(withCi(answers, { ...ci, previewAccess: flagged.access }));
 
       const reading = await checks.previewLogin(answers);
 
-      if (reading === null) return skip(answers);
+      if (!asksPreviewAccess(reading.apps)) return skip(withCi(answers, ci));
 
       const refused = reading.refused === null ? null : `${plain(reading.tenant.name)} doesn't let your login create app registrations`;
 
-      return {
-        choose: {
-          title: previewAccessTitle,
-          options: previewAccessOptions(reading.tenant, refused).map((option) => ({
-            key: option.value,
-            label: option.label,
-            ...(option.detail !== undefined && { detail: option.detail }),
-            ...(option.refused !== undefined && { refused: option.refused }),
-            answer: () => ({ answers: withCi(answers, { ...ci, previewAccess: option.value }), line: previewAccessLine(option.value, reading.tenant) }),
-          })),
-          start: "public",
-        },
-      };
+      const options = previewAccessOptions(reading.tenant, refused);
+      const said = pickable(options, checks.inherited?.previewAccess);
+
+      if (said !== null) return { auto: { answers: withCi(answers, { ...ci, previewAccess: said }), line: previewAccessLine(said, reading.tenant, fromAzineJson) } };
+
+      return chooseInFlow({ title: previewAccessTitle, options, start: "public", answered: (value) => previewAccessLine(value, reading.tenant) }, (value) => withCi(answers, { ...ci, previewAccess: value }));
     },
   };
 
-  const registration: Question<T> = {
-    id: "ci-preview-registration",
-    reading: "Reading the Apps' logins…",
-    async ask(answers) {
-      const ci = yesOf(answers);
+  // The registrations the Previews need that the deploy leaves to be made, as the answers so far have them.
+  const toMake = (reading: PreviewLoginReading, ci: CiAnswers) =>
+    previewRegistrationsWanted({ naming: reading.naming, clientId: reading.clientId }, reading.apps, { previewAccess: ci.previewAccess, previewRegistration: ci.previewRegistration }).filter((entry) => entry.clientId === undefined);
 
-      if (ci === null || ci.previews === "off" || ci.previewAccess === undefined) return skip(answers);
+  // One per registration: as many as the Apps, each limited to people, or one fewer and the one the others share. The first drops the answers before it.
+  const clientIds = Array.from(
+    { length: checks.apps },
+    (_, index): Question<T> => ({
+      id: `ci-preview-client-id:${String(index)}`,
+      reading: "Reading what your login may do in Entra…",
+      async ask(answers) {
+        const ci = yesOf(answers);
 
-      if (flagged.registration !== undefined) return skip(withCi(answers, { ...ci, previewRegistration: flagged.registration }));
+        if (ci === null) return skip(answers);
 
-      const reading = await checks.previewLogin(answers);
+        const { previewBrought, ...rest } = ci;
+        const before = (previewBrought ?? []).slice(0, index);
+        const kept = withCi(answers, { ...rest, ...(before.length > 0 && { previewBrought: before }) });
 
-      if (reading === null || !asksPreviewRegistration(reading.apps, ci.previewAccess)) return skip(answers);
+        if (ci.previews === "off") return skip(kept);
 
-      return {
-        choose: {
-          title: previewRegistrationTitle,
-          options: previewRegistrationOptions.map((option) => ({
-            key: option.value,
-            label: option.label,
-            ...(option.detail !== undefined && { detail: option.detail }),
-            answer: () => ({ answers: withCi(answers, { ...ci, previewRegistration: option.value }), line: previewRegistrationLine(option.value) }),
-          })),
-          start: "shared",
-        },
-      };
-    },
-  };
+        const reading = await checks.previewLogin(answers);
+        const missing = reading.refused === null ? undefined : toMake(reading, ci)[index];
 
-  const clientId: Question<T> = {
-    id: "ci-preview-client-id",
-    reading: "Reading what your login may do in Entra…",
-    async ask(answers) {
-      const ci = yesOf(answers);
+        if (reading.refused === null || missing === undefined) return skip(kept);
 
-      if (ci === null) return skip(answers);
+        return {
+          name: clientIdPrompt<T>(
+            reading.refused.graph,
+            reading.tenant,
+            (given) => withCi(answers, { ...rest, previewBrought: [...before, { key: missing.key, clientId: given.clientId }] }),
+            `${plain(reading.tenant.name)} doesn't let your login create app registrations · ask your platform team for one`,
+            previewRegistrationFor(missing, { production: [reading.clientId, ...reading.apps.map((app) => app.clientId)], previews: before.map((given) => given.clientId) }),
+          ),
+        };
+      },
+    }),
+  );
 
-      const { previewBrought: _given, ...rest } = ci;
-      const without = withCi(answers, rest);
+  // Who may open the Previews of each App limited to people, one App after another.
+  const people = Array.from(
+    { length: checks.apps },
+    (_, index): Question<T> => ({
+      id: `ci-preview-people:${String(index)}`,
+      reading: "Reading who can sign in…",
+      async ask(answers) {
+        const ci = yesOf(answers);
 
-      if (ci.previews === "off" || ci.previewAccess === undefined || !needsLogin(ci.previewAccess)) return skip(without);
+        if (ci === null || ci.previews === "off" || flagged.people !== undefined) return skip(answers);
 
-      const reading = await checks.previewLogin(answers);
+        const reading = await checks.previewLogin(answers);
+        const limited = reading.apps.filter((app) => app.access === "people" && toMake(reading, ci).some((entry) => entry.key === appPreviewsKey(app.app)));
+        const app = limited[index];
 
-      if (reading === null || reading.refused === null) return skip(without);
+        if (app === undefined) return skip(answers);
 
-      const side = { previewAccess: ci.previewAccess, previewRegistration: ci.previewRegistration };
-      const [missing] = previewRegistrationsWanted({ name: reading.name, clientId: reading.clientId }, reading.apps, side).filter((entry) => entry.clientId === undefined);
+        const production = await checks.productionPeople(answers, app);
 
-      if (missing === undefined) return skip(without);
-
-      return {
-        name: clientIdPrompt<T>(reading.refused.graph, reading.tenant, (given) => withCi(answers, { ...rest, previewBrought: { key: missing.key, clientId: given.clientId } }), `${plain(reading.tenant.name)} doesn't let your login create app registrations · ask your platform team for one`),
-      };
-    },
-  };
+        return chooseInFlow(
+          { title: previewPeopleTitle(app.app), options: previewPeopleOptions(app.app, production), start: "refused" in production ? "me" : "production", answered: (value) => previewPeopleLine(app.app, value) },
+          (value) => withCi(answers, { ...ci, previewPeople: { ...ci.previewPeople, [app.app]: value } }),
+        );
+      },
+    }),
+  );
 
   const signIn: Question<T> = {
     id: "ci-sign-in",
@@ -880,79 +1368,43 @@ export function ciPreviewLoginQuestions<T extends CiHeld>(invocation: Invocation
       if (reading === null) return skip(answers);
 
       // Previews with a login of their own follow up with the wildcard line or each Preview's URI: "Production only" is dropped.
-      const ownLogin = ci.previewAccess !== undefined && needsLogin(ci.previewAccess) && (await checks.previewLogin(answers)) !== null;
+      const ownLogin = ci.previewAccess !== undefined && needsLogin(ci.previewAccess) && asksPreviewAccess((await checks.previewLogin(answers)).apps);
       const shown = signInChoices(reading.read, reading.line, reading.identity, reading.apps, !ownLogin);
 
-      return {
-        choose: {
-          title: shown.title,
-          subtitle: shown.subtitle,
-          options: shown.options.map((option) => ({
-            key: option.value,
-            label: option.label,
-            ...(option.detail !== undefined && { detail: option.detail }),
-            ...(option.more !== undefined && { more: option.more }),
-            answer: () => ({ answers: { ...answers, ci: { ...ci, signIn: option.value, signInRead: reading } }, line: shown.answered(option.value) }),
-          })),
-          start: "wildcard",
-        },
-      };
+      const settle = (value: SignIn) => ({ ...answers, ci: { ...ci, signIn: value, signInRead: reading } });
+      const said = pickable(shown.options, checks.inherited?.signIn);
+
+      return said === null ? chooseInFlow({ ...shown, start: "wildcard" }, settle) : { auto: { answers: settle(said), line: shown.answered(said, fromAzineJson) } };
     },
   };
 
-  return [access, registration, clientId, signIn];
+  return [access, ...clientIds, ...people, signIn];
 }
 
 /**
  * The reading "Sign-in on Previews" is drawn from before a first deploy
- * for `logins`, each App that uses a login with the client ID
- * of the registration it brings (none: the deploy makes it, named as
- * `registrationName` names it, the person its owner); null where no App
- * uses a login. The Environment's wildcard line where it is there
+ * for the registrations the Previews sign in with, each with the client ID
+ * of one brought (none: the deploy or its CI step makes it, the person its
+ * owner); null where no App uses a login. The Environment's wildcard line where it is there
  * already (`environmentId`); the Previews' CI identity isn't made yet.
  */
 export async function ciSignInReading(
   invocation: Invocation,
   credential: Parameters<typeof armDeps>[1],
-  project: { projectId: string; name: string; environmentId: string | null },
-  logins: { app: string; access: "tenant" | "people"; clientId: string | undefined; separate?: boolean }[],
+  project: { naming: Naming; environmentId: string | null },
+  registrations: PreviewRegistrationWanted[],
 ): Promise<CiSignInReading | null> {
-  if (logins.length === 0) return null;
+  if (registrations.length === 0) return null;
 
-  const tenantApps = logins.filter((entry) => entry.access === "tenant" && entry.separate !== true);
-  const shared = tenantApps.find((entry) => entry.clientId !== undefined)?.clientId;
-  const brought: { clientId: string; name: string; apps: string[] }[] = [];
-  const made: { name: string; apps: string[] }[] = [];
-
-  if (tenantApps.length > 0) {
-    const apps = tenantApps.map((entry) => entry.app);
-
-    if (shared === undefined) made.push({ name: registrationName(project.name), apps });
-    else brought.push({ clientId: shared, name: shared, apps });
-  }
-
-  // The Previews' own registration, separate: one for every App whose Previews sign in with it.
-  const separateApps = logins.filter((entry) => entry.separate === true);
-  const separateId = separateApps.find((entry) => entry.clientId !== undefined)?.clientId;
-
-  if (separateApps.length > 0) {
-    const apps = separateApps.map((entry) => entry.app);
-
-    if (separateId === undefined) made.push({ name: previewsRegistrationName(project.name), apps });
-    else brought.push({ clientId: separateId, name: separateId, apps });
-  }
-
-  for (const entry of logins.filter((login) => login.access === "people" && login.separate !== true)) {
-    if (entry.clientId === undefined) made.push({ name: registrationName(project.name, entry.app), apps: [entry.app] });
-    else brought.push({ clientId: entry.clientId, name: entry.clientId, apps: [entry.app] });
-  }
+  const brought = registrations.flatMap((entry) => (entry.clientId === undefined ? [] : [{ clientId: entry.clientId, name: entry.clientId, apps: entry.apps }]));
+  const made = registrations.flatMap((entry) => (entry.clientId === undefined ? [{ name: entry.name, apps: entry.apps }] : []));
 
   const deps = armDeps(invocation, credential);
   const read = await readSignIn(graphClient(deps, invocation.cloud), { registrations: brought, principalId: null, made });
   const line = await environmentWildcard(new ArmClient(deps, invocation.cloud), project.environmentId);
-  const identity = await ciIdentityName(project.projectId, "preview");
+  const identity = (await ciIdentityChoice(project.naming, "preview")).name;
 
-  return { read, line, identity, apps: logins.map((entry) => entry.app) };
+  return { read, line, identity, apps: registrations.flatMap((entry) => entry.apps) };
 }
 
 /**
@@ -981,33 +1433,15 @@ export async function registryPushRefusal(arm: ArmClient, production: CiProducti
   return widePush === null ? null : registryWidePushWhy(widePush, "deploy");
 }
 
-/**
- * Whether CI makes a Preview for each pull request (`ci.previews`): Yes (`pull-request`, where it starts) or
- * No (`off`), as `--previews` answers it. Asked at a first deploy's yes to
- * the CI offer, and by `ci init` at a terminal when neither `--previews`
- * nor azine.json says. `refused` greys Yes out with why (`previewsRefusal`),
- * starting on No. ctrl+c is `cancelled`.
- */
-async function askPreviews(io: Invocation["io"], cancelled: Cancelled, refused: string | null = null): Promise<CiPreviews> {
-  return choose<CiPreviews>(
-    io,
-    {
-      title: previewsQuestion,
-      options: previewsOptions(refused),
-      start: refused === null ? 0 : 1,
-      answered: (previews) => previewsLine(previews, refused ?? undefined),
-    },
-    cancelled,
-  );
-}
 
 /**
  * The end of a first deploy at a terminal that offered CI: at a no, the
  * command for later; at a yes, `ci init` with the deploy's login flags and
  * the answers given up front, its Plan applied with no second question;
- * its failure is told as ci init's, the deploy done.
+ * its failure is told as ci init's, the deploy done, and what the deploy
+ * left for the end (`end`) is said after it, also when ctrl+c stops it.
  */
-export async function finishCiOffer(invocation: Invocation, answers: CiAnswers | null, deploy?: CiFromDeploy): Promise<number> {
+export async function finishCiOffer(invocation: Invocation, answers: CiAnswers | null, end: DeployEnd, deploy?: CiFromDeploy): Promise<number> {
   const { io } = invocation;
   const command = commands["ci init"];
 
@@ -1020,13 +1454,19 @@ export async function finishCiOffer(invocation: Invocation, answers: CiAnswers |
   // ci init's part, set off from the deploy's end; under a deploy that showed its rows, the outcome follows the deploy's.
   if (deploy === undefined) io.stdout("\n");
 
+  const stopListening = io.processes.onStop(() => io.stdout(`\n  Stopped. GitHub Actions may be half set up: run azine ci init to go on.\n  Next: commit ${end.commit}.\n${end.keep === null ? "" : `  ! ${end.keep.message}\n`}`));
+
   try {
-    await setUpCi(ciInvocation(invocation), "ci init", answers, deploy);
+    // GitHub is read again: the deploy may have taken a while.
+    const { repository: _read, savedSecrets: _saved, ...answered } = answers;
+
+    await setUpCi(ciInvocation(invocation), "ci init", answered, deploy, end);
 
     return 0;
   } catch (cause) {
     if (cause instanceof Cancelled) {
       printCancelled(io, cause);
+      printDeployEnd(io, end);
 
       return 130;
     }
@@ -1034,14 +1474,17 @@ export async function finishCiOffer(invocation: Invocation, answers: CiAnswers |
     const error = toAzineError(cause, io.env);
 
     io.stderr(describeEnvelope(envelopeFor(error, command), io));
+    printDeployEnd(io, end);
 
     return exitCodeFor(error.code);
+  } finally {
+    stopListening();
   }
 }
 
 /** A deploy's invocation as `ci init` runs within it: the login flags, and the Previews' login's, carried over. */
 function ciInvocation(invocation: Invocation): Invocation {
-  const loginNames = new Set([...loginFlags.map((flag) => flag.name), "preview-access", "preview-registration"]);
+  const loginNames = new Set([...loginFlags.map((flag) => flag.name), "preview-access", "preview-registration", "preview-people"]);
   const values = Object.fromEntries(Object.entries(invocation.values).filter(([name]) => loginNames.has(name)));
 
   return { ...invocation, command: commands["ci init"], positionals: [], values };
@@ -1052,7 +1495,7 @@ function ciInvocation(invocation: Invocation): Invocation {
  * azine.json saved (a later run keeps it), else `pull-request`. Any other
  * value is INVALID_ARGUMENTS, before any read of Azure.
  */
-function previewsOf(named: string | undefined, saved: CiPreviews | undefined, command: string): CiPreviews {
+export function previewsOf(named: string | undefined, saved: CiPreviews | undefined, command: string): CiPreviews {
   if (named === undefined) return saved ?? "pull-request";
 
   if (named === "pull-request" || named === "off") return named;
@@ -1101,7 +1544,18 @@ function withoutChoices(ci: Link["ci"]): Omit<NonNullable<Link["ci"]>, "signIn" 
  */
 export function loginRegistrations(link: Link): { clientId: string; name: string; apps: string[] }[] {
   // Those the Previews sign in with: an App public in production signs in on its Previews where `ci.previewAccess` says.
-  return previewRegistrationsOf(link).flatMap((entry) => (entry.clientId === undefined ? [] : [{ clientId: entry.clientId, name: entry.name, apps: entry.apps }]));
+  // One that several Apps' Previews share is given once, with all of them.
+  const byId = new Map<string, { clientId: string; name: string; apps: string[] }>();
+
+  for (const { clientId, name, apps } of previewRegistrationsOf(link)) {
+    if (clientId === undefined) continue;
+
+    const had = byId.get(clientId);
+
+    byId.set(clientId, had === undefined ? { clientId, name, apps } : { ...had, apps: [...had.apps, ...apps] });
+  }
+
+  return [...byId.values()];
 }
 
 /** The GitHub repository the git remote names; GITHUB_REPO_NOT_FOUND when there is no remote, or it isn't on github.com. */
@@ -1123,6 +1577,58 @@ async function githubRemote(root: string, env: Record<string, string | undefined
   });
 }
 
+/** The CI azine.json says is set up: `ci` with its repository. */
+type SavedCi = NonNullable<Link["ci"]>;
+
+function ciPorts(invocation: Invocation, login: Login) {
+  const deps = armDeps(invocation, login.credential);
+
+  return { arm: new ArmClient(deps, invocation.cloud), graph: graphClient(deps, invocation.cloud) };
+}
+
+/** What `readCi` reads of CI as it was set up, for a command that changes nothing of it: a registry-wide push counts as accepted. How Previews sign in is `ci update`'s, which reads Entra: this reads Azure alone. */
+async function savedCiInput(arm: ArmClient, link: Link, ci: SavedCi, login: Login, defaultBranch: string): Promise<CiInput> {
+  const previews = await linkedPreviewGroup(arm, link);
+
+  return {
+    naming: namingOf(link),
+    production: link.stages.production,
+    previewGroup: ci.previews === "off" ? null : { subscription: previews.subscription, name: previews.name },
+    repository: { ...ci.repository, defaultBranch },
+    tags: link.tags,
+    signsIn: false,
+    previewsOff: null,
+    registrations: loginRegistrations(link),
+    made: [],
+    tenantFallback: login.tenants[0],
+    registryWidePush: { accepted: true, run: "update" },
+  };
+}
+
+/** The two workflows of a Project whose CI is set up, the one that names the GitHub secrets and the one that holds the IDs, and those IDs. */
+export type CiWorkflows = { withSecrets: string; withIds: string; ids: CiIds };
+
+/**
+ * Both workflows, from Azure as it is now, which is only read: `azine
+ * template` writes one in the other's place. CI_NOT_SET_UP where a CI
+ * identity is gone, which `azine ci update` makes again.
+ */
+export async function ciWorkflowsOf(invocation: Invocation, login: Login, at: { link: Link; ci: SavedCi; repository: GitHubRepository; folder: string; command: string }): Promise<CiWorkflows> {
+  const { link, ci, repository, folder, command } = at;
+  const ports = ciPorts(invocation, login);
+  const reading = await readCi(ports, { ...(await savedCiInput(ports.arm, link, ci, login, repository.defaultBranch)) });
+  const choices = { signIn: ci.signIn, savedSignIn: ci.signIn, workflow: { existing: null, runner: ci.runner ?? defaultRunner, folder, version: azineVersion } };
+  const withIds = planCi(reading, choices).workflow;
+  const withSecrets = planCi(reading, { ...choices, savedSecrets: [] }).workflow;
+  const { production, preview } = reading.read.ids;
+
+  if (withIds === null || withSecrets === null || production == null) {
+    throw new AzineError("CI_NOT_SET_UP", `A CI identity of ${plain(link.name)} isn't in Azure any more, so its workflow can't sign in; nothing was changed`, { hint: `run azine ci update, which makes it again. Then run ${command} again` });
+  }
+
+  return { withSecrets, withIds, ids: { tenantId: reading.tenantId, production: production.clientId, preview: preview?.clientId ?? null } };
+}
+
 /**
  * A later production deploy's CI: what `azine ci update`
  * would change on Azure (the CI role's actions, a CI identity's tag, a
@@ -1139,28 +1645,10 @@ export async function plannedCiUpdate(invocation: Invocation, link: Link, login:
 
   if (ci?.repository === undefined) return null;
 
-  const production = link.stages.production;
-  const deps = armDeps(invocation, login.credential);
-  const arm = new ArmClient(deps, invocation.cloud);
-  const ports = { arm, graph: graphClient(deps, invocation.cloud) };
-  const previews = linkedPreviewGroup(link);
-
-  const input: CiInput = {
-    projectId: link.projectId,
-    production,
-    previewGroup: ci.previews === "off" ? null : { subscription: previews.subscription, name: previews.name },
-    repository: { ...ci.repository, defaultBranch: "" },
-    // How Previews sign in is `ci update`'s, which reads Entra: the deploy reads Azure alone.
-    signsIn: false,
-    previewsOff: null,
-    registrations: loginRegistrations(link),
-    made: [],
-    tenantFallback: login.tenants[0],
-    // Read as accepted, and refused below once the deploy has CI rows to apply: a deploy that changes nothing of CI's goes on.
-    registryWidePush: { accepted: true, run: "update" },
-  };
-
-  const reading = await readCi(ports, input, { savedBranch: true });
+  const ports = ciPorts(invocation, login);
+  const { arm } = ports;
+  // The registry-wide push is refused below once the deploy has CI rows to apply: a deploy that changes nothing of CI's goes on.
+  const reading = await readCi(ports, await savedCiInput(arm, link, ci, login, ""), { savedBranch: true });
   const planned = planCi(reading, { signIn: ci.signIn, savedSignIn: ci.signIn, workflow: { existing: null, runner: ci.runner ?? defaultRunner, folder: "", version: azineVersion } });
   const items = planned.azurePlan.items.filter((item) => item.action !== "keep");
 
@@ -1173,7 +1661,7 @@ export async function plannedCiUpdate(invocation: Invocation, link: Link, login:
   // The line under the rows only where one of them is an assignment on that registry.
   const shownWide = widePush !== null && items.some((item) => item.kind === "ci-grant" && item.stage === "preview" && item.scope?.toLowerCase() === widePush.toLowerCase());
   const section: CiSection = { repository: `${ci.repository.owner}/${ci.repository.name}`, previews: ci.previews === "pull-request", setup: reading.setup, items, holder: { items: [], set: [] }, branch: reading.repository.defaultBranch, ...(shownWide && { registryWidePush: widePush }) };
-  const remade = items.some((item) => item.kind === "preview-group" || (item.kind === "ci-identity" && item.action === "create"));
+  const remade = items.some((item) => (item.kind === "preview-group" || item.kind === "ci-identity") && item.action === "create");
   const lacking = remade || reading.repository.defaultBranch === "" ? [] : await missingRights(arm, ciRightsNeeded(reading.setup, { items }));
 
   if (remade || reading.repository.defaultBranch === "") return { section: { ...section, items: [], hint: "CI is out of date: run azine ci update" }, planned: null };

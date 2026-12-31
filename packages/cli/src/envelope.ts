@@ -1,4 +1,4 @@
-import { AzineError, ciWorkflowPath, errorCodes, explainNetworkError, formatNewerDetails, newerSentence, plain, signInAgainHint } from "@azine/engine";
+import { AzineError, ciWorkflowPath, errorCodes, explainNetworkError, formatNewerDetails, newerSentence, plain, shownValues, signInAgainHint, tagRefusalSchema } from "@azine/engine";
 import { z } from "zod";
 
 import { ciIsNewer } from "./ci-version.ts";
@@ -15,7 +15,7 @@ import { azineVersion } from "./version.ts";
 import type { Io } from "./cli.ts";
 import type { CommandDefinition } from "./command-definition.ts";
 import type { LogsRow } from "./logs-block.ts";
-import type { ErrorCode, ErrorDetails } from "@azine/engine";
+import type { ErrorCode, ErrorDetails, TagRefusal } from "@azine/engine";
 
 /** What `--json` prints on stdout when a command fails. */
 export type ErrorEnvelope = {
@@ -118,7 +118,7 @@ function described(envelope: ErrorEnvelope, env: Record<string, string | undefin
   // Role assignments the login can't make: who to ask, then one line per entry, the code under them; no arrow.
   if (code === "PERMISSION_DENIED" && neededDetails.safeParse(details).success) return `✗ ${message.split("\n").map(plain).join("\n")}\n(${code})\n${log}`;
 
-  const shown = forPerson(hint, envelope.error.retryable);
+  const shown = forPerson(hint, envelope.error);
 
   // A production deploy's PREVIEW_GROUP_MISSING: its way round on a line of its own, under the arrow's.
   if (code === "PREVIEW_GROUP_MISSING" && shown.endsWith(productionWayRound)) {
@@ -144,15 +144,32 @@ function logLines(log: string | null, logs: LogsRow[]): string {
 /** AZURE_OPERATION_FAILED's hint for agents, which names the envelope's fields (commands.ts). */
 const agentBusyHint = /[Ii]f retryable is true, Azure was busy, so run the same command again later\. Otherwise, fix what Azure's message \(details\.azureCode\) names, then run the same command again/;
 
+/** What TAG_REQUIRED's hints tell an agent, deploy's own and the other commands', before what comes after the deploy (commands/). */
+const agentTagHint = /^ask your user for a value for each tag in details\.tags\. .*? Then run azine deploy again with the flag of each tag|^run azine deploy with the flag of each tag in details\.tags \(.*?\)/;
+
+/** A refused tag's flags as a person types them: `--tag environment=<prod or dev>`, with the values the rule allows where they are few. */
+function tagFlagToType({ flag, allowed = [] }: TagRefusal["tags"][number]): string {
+  const values = allowed.length < 2 ? allowed.join("") : `${allowed.slice(0, -1).join(", ")} or ${allowed.at(-1) ?? ""}`;
+
+  return allowed.length === 0 || allowed.length > shownValues ? flag : flag.replace("<value>", () => (allowed.length === 1 ? values : `<${values}>`));
+}
+
 /**
  * The hint as a person reads it: the agents' AZURE_OPERATION_FAILED hint
- * names `retryable` and `details.azureCode`, so a person gets what it means
- * for this error instead.
+ * names `retryable` and `details.azureCode`, and TAG_REQUIRED's
+ * `details.tags`, so a person gets what it means for this error instead.
  */
-function forPerson(hint: string, retryable: boolean): string {
+function forPerson(hint: string, { code, details, retryable }: ErrorEnvelope["error"]): string {
+  const refused = code === "TAG_REQUIRED" ? tagRefusalSchema.safeParse(details) : null;
+
+  if (refused?.success === true) return hint.replace(agentTagHint, `run azine deploy ${refused.data.tags.map(tagFlagToType).join(" ")}`);
+
   if (!agentBusyHint.test(hint)) return hint;
 
-  const forThisError = retryable ? "Azure was busy, so run the same command again in a few minutes" : "fix what Azure's message names, then run the same command again";
+  // An HTTP 5xx is a fault on the other side, not a busy one: "busy" would hide it from the person.
+  const failed = z.object({ status: z.number().min(500) }).safeParse(details).success;
+  const again = failed ? "Azure failed to answer, which isn't your App's fault. Run the same command again in a few minutes" : "Azure was busy, so run the same command again in a few minutes";
+  const forThisError = retryable ? again : "fix what Azure's message names, then run the same command again";
 
   // After an earlier sentence (job run's "resume the Job … . If retryable …"), the replacement starts a sentence.
   return hint.replace(agentBusyHint, (_match, offset: number) => (offset === 0 ? forThisError : `${forThisError.charAt(0).toUpperCase()}${forThisError.slice(1)}`));

@@ -71,8 +71,7 @@ export type DestroyApplied = {
 /**
  * Whether Azure is still deleting a resource group a destroy sent its one
  * delete for: its `provisioningState` reads `Deleting`. Gone, or made
- * again since, it is done. What `azine status` (and the dashboard) shows
- * as `deleting`.
+ * again since, it is done. What `azine status` shows as `deleting`.
  */
 export async function groupDeleting(arm: ArmClient, groupId: string): Promise<boolean> {
   const group = await arm.get(groupId, apiVersions.resourceGroup, resourceGroup);
@@ -464,7 +463,7 @@ async function destroySteps(arm: ArmClient, plan: DestroyPlan, deps: EngineDeps,
 
     // A private registry's images: a Job in the Environment deletes them from inside its network; one that fails leaves them, and the destroy goes on.
     if (entry.kind === "images" && entry.purge !== undefined) {
-      const { job, environment, location } = entry.purge;
+      const { job, environment, location, tags } = entry.purge;
       const registry = plan.registry;
 
       if (registry === null) return;
@@ -475,7 +474,7 @@ async function destroySteps(arm: ArmClient, plan: DestroyPlan, deps: EngineDeps,
       const ended = await steps.run(entry.id, () => {
         deps.logger.log("info", "apply.step", { kind: entry.kind, id: entry.id, action: "purge", job });
 
-        return runPurge(arm, { project: { projectId: plan.projectId, stage: plan.stage, app: plan.app }, repositories: removedRepositories(plan), jobId: job, environmentId: environment, location, registry, deleteJob }, deps, destroyRun.signal);
+        return runPurge(arm, { project: { projectId: plan.projectId, stage: plan.stage, app: plan.app }, repositories: removedRepositories(plan), jobId: job, environmentId: environment, location, tags, registry, deleteJob }, deps, destroyRun.signal);
       });
 
       purge = ended;
@@ -695,7 +694,7 @@ async function destroyOne(arm: ArmClient, plan: DestroyPlan, entry: DestroyItem,
     return stepDone;
   }
 
-  // CI's role definition goes by its ID at the group it was PUT at, as ci init reads it there (that real Azure deletes it there is not yet checked).
+  // CI's role definition goes by its ID at the group it was PUT at, as ci init reads it there (assumed: that Azure deletes it there wasn't observed).
   if (entry.kind === "ci-role") {
     await arm.delete(entry.id, apiVersions.permissions);
 

@@ -31,6 +31,10 @@ GitHub-hosted runners on github.com, and self-hosted runners with GitHub CLI 2.1
 | `tenant-id` | yes | That identity's Microsoft Entra tenant. |
 | `github-token` | no | The token the action reads azine's release and attestation with, and azine writes the pull request comment with. Defaults to the run's own, which needs `pull-requests: write`. |
 
+## When an ID is empty
+
+The job stops and installs nothing if `client-id` or `tenant-id` is empty. A workflow that keeps your Azure details out of the repository reads them from GitHub secrets: `AZINE_TENANT_ID`, and `AZINE_CLIENT_ID` or, for previews, `AZINE_PREVIEW_CLIENT_ID`. See [`client-id` or `tenant-id` is empty](https://azine.dev/docs/ci#client-id-or-tenant-id-is-empty) for what to do.
+
 ## Learn more
 
 - [CI and previews](https://azine.dev/docs/ci)

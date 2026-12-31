@@ -5,8 +5,8 @@
 //   bun scripts/platform-tests.ts docker <folder>
 //   bun scripts/platform-tests.ts tests [<bun test args>]
 //
-// Platform tests (.github/workflows/platform-tests.yml): the binaries on the OSes the dev container
-// can't run, with no Azure credentials.
+// Platform tests (.github/workflows/platform-tests.yml): the binaries on Windows and macOS, with no
+// Azure credentials.
 //
 // `binary` runs the `binary` job's checks on GitHub's Windows and macOS
 // runners against a binary built from the commit or a release draft's own.
@@ -35,12 +35,12 @@
 //
 // `railpack <folder>` keeps azine's pinned Railpack for this machine in
 // <folder> (railpackBinary, its download and SHA-256 check) and prints the
-// folder holding the program, for the workflow to put on PATH before the
-// tape tests, as ci.yml installs it on Linux.
+// folder holding the program, for the workflow to put on PATH before the tests
+// that deploy.
 //
-// `tests` runs the product's tests (packages/) with `bun run test`'s own
-// command line (unitTestArgs), so the workflow keeps no copy of it or of
-// its limit per test.
+// `tests` runs the product's tests (packages/) where the repository has them,
+// with the command line the tests themselves give (unitTestArgs), so the
+// workflow keeps no copy of it or of its limit per test.
 
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -76,14 +76,14 @@ if (mode === "docker") {
 
   if (folder === undefined) usage();
 
-  // The tape tests find docker on PATH and never run it; macOS runners have none.
+  // The tests that deploy find docker on PATH and never run it; macOS runners have none.
   if (Bun.which("docker") === null) console.log(await fakeDocker(resolve(folder)));
 
   process.exit(0);
 }
 
 if (mode === "tests") {
-  // `bun run test`'s own line over packages/ alone, run with this Bun; `rest` goes to `bun test`.
+  // The tests' own command line over packages/ alone, run with this Bun; `rest` goes to `bun test`.
   // Imported here alone: the public repository holds no tests and runs none, and its binary checks must still load.
   const { unitTestArgs } = await import("../e2e/harness/unit-tests.ts");
   const child = Bun.spawn([process.execPath, ...unitTestArgs(rest, ["packages"])], { cwd: resolve(import.meta.dir, ".."), stdio: ["inherit", "inherit", "inherit"] });

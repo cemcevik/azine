@@ -1,13 +1,13 @@
 // What a deploy knows before it asks: the answers flags and azine.json give, and the choices still missing.
 
-import { ArmClient, AzineError, choiceNames, fallbackRegion, nameRules, sharesKind, targetOf, nameOf } from "@azine/engine";
+import { ArmClient, AzineError, choiceNames, fallbackRegion, nameRules, sharesKind, suggestedName, targetOf, nameOf, plain } from "@azine/engine";
 import { listChoices } from "./choices.ts";
 import { stringValue } from "./flag-values.ts";
 import { environmentIdOf, environmentIdParts } from "@azine/engine";
 
 import type { Invocation } from "./cli.ts";
 import type { ChoiceList } from "./choices.ts";
-import type { ChoiceName, InfrastructureChoices, Link, NameRules, RegionChoice, StagePlace } from "@azine/engine";
+import type { ChoiceName, InfrastructureChoices, Link, NameRules, Naming, RegionChoice, Stage, StagePlace } from "@azine/engine";
 
 export type Answers = Partial<Record<ChoiceName, string>>;
 
@@ -22,6 +22,8 @@ type MissingChoice = {
   /** Whether a name that doesn't exist yet makes a new one. */
   newNeedsName: boolean;
   nameRules?: NameRules;
+  /** The name azine proposes for a new one, its hash added when the plain name is taken; checked once every choice in `dependsOn` is made. None in a Project from before 0.1.4. */
+  suggested?: string;
   dependsOn: ChoiceName[];
   /** The command that searches the whole list, when `options` doesn't hold all of it. */
   searchCommand?: string;
@@ -29,6 +31,9 @@ type MissingChoice = {
 
 /** The env choice in CHOICE_REQUIRED's `details.missing`, on a first deploy of a folder with env files: `details.env.files` lists them. */
 export const missingEnv = { choice: "env", flags: ["--env-file <path>", "--no-env"], dependsOn: [] };
+
+/** What a required tag is called in CHOICE_REQUIRED's `details.missing`, whatever its name. */
+export const tagChoice = "tag";
 
 const dependsOn: Record<ChoiceName, ChoiceName[]> = {
   subscription: [],
@@ -51,8 +56,8 @@ export function regionNearTimeZone(timeZone: string): string | undefined {
   return byArea.get(timeZone.split("/")[0] ?? "");
 }
 
-/** The answers from flags and the Link; a flag that contradicts the Link is refused. */
-export function answersOf(invocation: Invocation, stage: StagePlace | null): Answers {
+/** The answers from flags and the Link; a flag that contradicts the Link is refused. `deployed`: the Stage `stage` is the place of, whose group, for a Preview, isn't the one azine.json has for production. */
+export function answersOf(invocation: Invocation, stage: StagePlace | null, deployed: Stage): Answers {
   // A Functions-only Project's Link names no Environment or registry.
   const linked: Answers =
     stage === null
@@ -74,6 +79,12 @@ export function answersOf(invocation: Invocation, stage: StagePlace | null): Ans
     const known = linked[choice];
 
     if (known !== undefined && !sameAnswer(choice, known, value, stage)) {
+      if (deployed.kind === "preview" && choice === "resource-group") {
+        throw new AzineError("INVALID_ARGUMENTS", `This deploys ${plain(deployed.branch)}'s Preview, whose resource group is ${known}; --resource-group ${value} names production's`, {
+          hint: "run azine deploy again with --prod to deploy production, or without --resource-group to deploy the Preview (--preview-group names the Previews' group)",
+        });
+      }
+
       throw new AzineError("INVALID_ARGUMENTS", `This folder is linked to ${choice} ${known} in azine.json; --${choice} ${value} would move the Project`, {
         hint: `run azine deploy again without --${choice}; moving a Project is azine destroy, then azine deploy`,
       });
@@ -115,16 +126,22 @@ export function linkedEnvironment(place: StagePlace | null): string | null {
 }
 
 /** What a missing choice offers; lists that need an earlier choice stay empty until it is made. */
-export async function describeMissing(arm: ArmClient, choice: ChoiceName, answers: Answers, lastSubscription: string | undefined): Promise<MissingChoice> {
+export async function describeMissing(arm: ArmClient, choice: ChoiceName, answers: Answers, known: { naming: Naming; lastSubscription: string | undefined }): Promise<MissingChoice> {
   const needs = dependsOn[choice];
   const ready = needs.every((earlier) => answers[earlier] !== undefined);
   const entry: MissingChoice = { choice, flag: `--${choice}`, options: [], total: null, newNeedsName: choice !== "subscription", dependsOn: needs };
 
-  if (choice !== "subscription") entry.nameRules = nameRules[choice];
+  if (choice !== "subscription") {
+    entry.nameRules = nameRules[choice];
+
+    const suggested = await suggestedName(arm, known.naming, choice, { subscription: answers.subscription, resourceGroup: answers["resource-group"] });
+
+    if (suggested !== null) entry.suggested = suggested;
+  }
 
   if (!ready) return entry;
 
-  const list = await listChoices(arm, choice, { subscription: answers.subscription, resourceGroup: answers["resource-group"], lastUsed: lastSubscription }).catch(
+  const list = await listChoices(arm, choice, { subscription: answers.subscription, resourceGroup: answers["resource-group"], lastUsed: known.lastSubscription }).catch(
     (error: Error) => {
       // A resource group that doesn't exist yet holds no Environments.
       if (error instanceof AzineError && error.code === "RESOURCE_GROUP_NOT_FOUND") return { options: [], total: 0 };

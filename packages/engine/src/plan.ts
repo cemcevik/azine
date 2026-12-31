@@ -9,6 +9,7 @@ import { formatNewer, generationNewer, newestGeneration } from "./format-newer.t
 import { newestOf, releaseFormats, upgradedToNewest } from "./formats.ts";
 import { jobPlanSchema } from "./job-spec.ts";
 import { registrationItemSchema } from "./login-plan.ts";
+import { plannedAddressSchema } from "./planned-addresses.ts";
 import { inStage, sharedTagParts, stageSchema, stageTagParts } from "./stage.ts";
 
 import type { AppSettings } from "./app-settings.ts";
@@ -18,6 +19,7 @@ import type { FingerprintKind } from "./fingerprint.ts";
 import type { Formats } from "./formats.ts";
 import type { JobPlan } from "./job-spec.ts";
 import type { RegistrationItem } from "./login-plan.ts";
+import type { PlannedAddress } from "./planned-addresses.ts";
 import type { Stage } from "./stage.ts";
 import type { Json } from "./http/send.ts";
 import type { TelemetrySink } from "./telemetry.ts";
@@ -103,6 +105,8 @@ export const envSummarySchema = z.object({
   change: z.array(z.string()),
   remove: z.array(z.string()),
   notice: z.string().exactOptional(),
+  /** Those of `add` whose value a person gave at the terminal, in place of a file. */
+  given: z.array(z.string()).exactOptional(),
   /** The App whose env a new App made beside it on another Target takes, as it runs on Azure, in place of files. */
   fromApp: z.string().exactOptional(),
   /** A new Preview's keys come from the env holder in place of files: `own`, those whose value is its branch's own. */
@@ -130,6 +134,8 @@ export const planNoticeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("environment-outside-vnet"), message: z.string(), environment: z.string(), vnet: z.string() }),
   /** An imported image whose delete from the staging registry failed: the deploy went on. */
   z.object({ kind: z.literal("staging-image-kept"), message: z.string(), registry: z.string(), image: z.string() }),
+  /** An ASP.NET Core App for which Azure refused the setting that keeps people signed in: the deploy went on without it. */
+  z.object({ kind: z.literal("sign-in-keys-refused"), message: z.string(), app: z.string() }),
   /** A login that may not approve its endpoint to a resource: the endpoint goes as a request its owner approves, and the deploy stops before the Container App. */
   z.object({ kind: z.literal("endpoint-approval"), message: z.string(), endpoint: z.string(), resource: z.string() }),
   /** A Function App Preview's timer functions, turned off after its upload: `functions` by name, empty when it has none. */
@@ -153,6 +159,25 @@ export const planNoticeSchema = z.discriminatedUnion("kind", [
     apps: z.array(z.string()),
     stage: stageSchema,
   }),
+  /**
+   * People who can't sign in until an administrator approves the app
+   * registration for the tenant, which the login may not do: those on an
+   * App's list (`access` `people`), or everyone in a tenant that lets nobody
+   * approve for themselves (`tenant`). `link`: Entra's page where they approve it, null where no address
+   * is on the registration to come back to; `command`: the same by `az`.
+   */
+  z.object({
+    kind: z.literal("sign-in-approval-needed"),
+    message: z.string(),
+    registration: z.object({ name: z.string(), clientId: z.string() }),
+    link: z.string().nullable(),
+    command: z.string(),
+    access: z.enum(["tenant", "people"]),
+    apps: z.array(z.string()),
+    stage: z.enum(["production", "preview"]),
+  }),
+  /** Resources of the Project whose tags this login may not write, with the tags they go without: the deploy goes on. */
+  z.object({ kind: z.literal("tags-not-set"), message: z.string(), resources: z.array(z.object({ id: z.string(), name: z.string(), tags: z.record(z.string(), z.string()) })) }),
   /** A new Environment whose name an Environment in another group of the subscription has: `environment` is that one's ID, which `--environment` takes to share it. One per match. */
   z.object({ kind: z.literal("environment-name-taken"), message: z.string(), environment: z.string() }),
 ]);
@@ -163,6 +188,16 @@ export type PlanNotice = z.infer<typeof planNoticeSchema>;
 const grantSchema = z.object({ role: z.string(), condition: z.string().exactOptional(), principal: z.string().exactOptional() });
 
 type PlanGrant = z.infer<typeof grantSchema>;
+
+/**
+ * What a deploy does about the sign-in keys of an ASP.NET Core App: `set`
+ * has Azure keep them from now on, `kept` leaves Azure keeping them, `off`
+ * leaves the setting off, as someone turned it off in Azure, and `refused`
+ * says that Azure doesn't take the API version that has it.
+ */
+const signInKeysSchema = z.enum(["set", "kept", "off", "refused"]);
+
+export type SignInKeys = z.infer<typeof signInKeysSchema>;
 
 /** One resource of the Plan and what applying it does. */
 const planItemSchema = z.object({
@@ -178,10 +213,22 @@ const planItemSchema = z.object({
   location: z.string().exactOptional(),
   /** Every tag the resource carries once created or updated. */
   tags: z.record(z.string(), z.string()).exactOptional(),
+  /** The tags the Project's own resource has in Azure, on one that is there and takes tags. */
+  has: z.record(z.string(), z.string()).exactOptional(),
+  /** The Project's own tags a tags write adds to that resource or corrects on it; its other tags stay. */
+  retag: z.record(z.string(), z.string()).exactOptional(),
   /** Why the Project's own resource is updated (`new image`, or `failed` when it is sent again). */
   reason: z.string().exactOptional(),
+  /** A Container App only its Environment's other Apps reach: no public address (internal-app.ts). */
+  internal: z.literal(true).exactOptional(),
+  /** What this deploy does to an existing Container App's public address, as its access changed: gives it one (`opens`) or takes it away (`closes`). */
+  ingress: z.enum(["opens", "closes"]).exactOptional(),
+  /** What this write does about an ASP.NET Core App's sign-in keys (sign-in-keys.ts); absent for any other App. */
+  signInKeys: signInKeysSchema.exactOptional(),
   /** The Container App's env, on a first deploy's create. */
   env: envSummarySchema.exactOptional(),
+  /** The App's env keys that stand for another App's address, and what the deploy does with each. */
+  addresses: z.array(plannedAddressSchema).exactOptional(),
   /** A VNet's address range. */
   addressRange: z.string().exactOptional(),
   /** A VNet's subnets, inside its range: the Environment's (delegated to Container Apps) and the endpoints'. */
@@ -248,8 +295,14 @@ export type PlanInput = {
   conflicts?: DriftConflict[];
   /** The values its drift only notes in `h=` (drift.ts), carried to the Plan item a tags-only write updates. */
   noted?: Noted[];
+  /** What the deploy does to a Container App's public address, carried to the Plan item. */
+  ingress?: "opens" | "closes";
+  /** What the deploy does about an ASP.NET Core App's sign-in keys, carried to the Plan item. */
+  signInKeys?: SignInKeys;
   /** A job's Plan with the values its drift applies from Azure, which its write sends in place of `azine.json`'s. */
   job?: JobPlan;
+  /** An App resource's keys that stand for another App's address, carried to its Plan item. */
+  addresses?: PlannedAddress[];
 };
 
 /** The Project the engine works for, in one Stage: its shared resources carry its ID and no App, and the Stage. */
@@ -349,8 +402,11 @@ function withConfigReset(entry: PlanItem, app: string, registrations: readonly R
 /** The reason the Plan gives for sending an Owned resource left Failed again. */
 export const failedReason = "failed";
 
-const projectTag = "azine-project";
-const packedTag = "azine";
+/** The tag every resource of a Project carries its ID in. */
+export const projectTag = "azine-project";
+
+/** The packed tag: whose a resource is and how azine made it. */
+export const packedTag = "azine";
 
 // Only an azine-made registry or Environment is shared between Projects; anything else of another Project is Borrowed.
 // A VNet goes with its Environment: Shared when the Environment is.
@@ -374,6 +430,11 @@ export function isLoginGrant(kind: string): boolean {
 // Neither a provider nor a role assignment can carry tags.
 // A subnet can't either: it is part of its VNet.
 const untagged = new Set<ResourceKind>(["provider", "pull-grant", "push-grant", "list-grant", "reader", "subnet"]);
+
+/** Whether a resource of `kind` carries tags; the build tools are images in the registry, no resource. */
+export function takesTags(kind: ResourceKind): boolean {
+  return !untagged.has(kind) && kind !== "build-tools";
+}
 
 /** The packed tag of a resource azine made, at the newest tag format `formats` know: the App's name only on an App's own resource, then its Stage (`s=`, and a Preview's `p=` on an App's own). */
 function packed(stageParts: string[], app: string | null, formats: Formats): string {
@@ -467,10 +528,10 @@ export function withMadeMark(tags: Tags) {
 /**
  * The identity write that marks an App's resource made: the identity
  * whole, as Azure read it, with the made mark, once the deploy's create of the App resource was accepted. Null
- * when there is nothing to write: the App resource was there before (an
- * update: no apps before 1.0, so none lacks the mark), the identity is not
- * this App's own (a Container App Preview's, shared by every Preview), or
- * it carries the mark already (a recreate).
+ * when there is nothing to write: the App resource was there before (an update:
+ * its create wrote the mark), the identity is not this App's own (a Container
+ * App Preview's, shared by every Preview), or it carries the mark already (a
+ * recreate).
  */
 export function madeIdentityWrite(identity: { location: string; tags?: Tags | null | undefined }, app: { action: PlanAction; name: string }, appName: string): { location: string; tags: Tags } | null {
   const tags = identity.tags ?? {};
@@ -583,6 +644,13 @@ export function madeForProject(tags: Tags, projectId: string): boolean {
   return tagValue(tags, projectTag) === projectId;
 }
 
+/** Whether the tags say another Project has the resource: its name is then taken, and azine never changes it. */
+export function heldByOther(projectId: string, tags: Tags): boolean {
+  const owner = ownerOf(tags);
+
+  return owner !== null && owner !== projectId;
+}
+
 /** The hint of RESOURCE_TAKEN. */
 const takenHint = "rename or remove the resource in Azure, or deploy from the Project it belongs to";
 
@@ -594,9 +662,11 @@ const takenHint = "rename or remove the resource in Azure, or deploy from the Pr
  * `azine-project` keeps its kind's own rule.
  */
 export function refuseTaken(projectId: string, resource: { id: string; tags?: Tags | null | undefined }): void {
-  const owner = ownerOf(resource.tags ?? {});
+  const tags = resource.tags ?? {};
 
-  if (owner === null || owner === projectId) return;
+  if (!heldByOther(projectId, tags)) return;
+
+  const owner = ownerOf(tags) ?? "";
 
   throw new AzineError("RESOURCE_TAKEN", `${nameOf(resource.id)} belongs to another azine Project (${owner}); azine won't change it`, { hint: takenHint, details: { resource: resource.id, project: owner } });
 }
@@ -663,7 +733,7 @@ export function ownershipOf(project: Pick<ProjectIdentity, "projectId">, kind: R
 }
 
 /** The name a resource spells a tag with (Azure's tag names are case-insensitive), else azine's spelling. */
-function keyOf(tags: Tags, name: string): string {
+export function keyOf(tags: Tags, name: string): string {
   return Object.keys(tags).find((key) => key.toLowerCase() === name) ?? name;
 }
 
@@ -716,7 +786,7 @@ export function appAmong(projectId: string, resources: { id: string; tags?: Tags
 }
 
 function item(input: PlanInput, ownership: Ownership | null, action: PlanAction): PlanItem {
-  return { kind: input.kind, id: input.id, name: input.name, ownership, action, symbol: symbols[action], ...(input.grant !== undefined && { grant: input.grant }) };
+  return { kind: input.kind, id: input.id, name: input.name, ownership, action, symbol: symbols[action], ...(input.grant !== undefined && { grant: input.grant }), ...(input.addresses !== undefined && input.addresses.length > 0 && { addresses: input.addresses }) };
 }
 
 /** One of a Project's App resources a Shared row's owner is named from: a Container App, with its tags. */
@@ -744,6 +814,8 @@ function diffOne(project: ProjectIdentity, input: PlanInput, apps: AppResource[]
 
     if (input.location !== undefined) created.location = input.location;
 
+    if (input.signInKeys !== undefined) created.signInKeys = input.signInKeys;
+
     if (!untagged.has(input.kind)) created.tags = madeWith ?? (input.app === undefined ? projectTags(project) : appTags({ ...project, app: input.app }));
 
     return withOwner(created, madeWith ?? {}, apps);
@@ -760,14 +832,20 @@ function diffOne(project: ProjectIdentity, input: PlanInput, apps: AppResource[]
     const reason = input.existing.failed === true ? failedReason : input.change;
     const drifted = { ...(input.drift !== undefined && input.drift.length > 0 && { drift: input.drift }), ...(input.conflicts !== undefined && input.conflicts.length > 0 && { conflicts: input.conflicts }) };
 
-    if (reason === undefined) return { ...item(input, ownership, "keep"), ...drifted };
+    const has = untagged.has(input.kind) ? {} : { has: input.existing.tags };
+
+    if (reason === undefined) return { ...item(input, ownership, "keep"), ...has, ...drifted };
 
     // The update is a PUT of the whole resource, so it carries the location and every tag it has.
-    const updated: PlanItem = { ...item(input, ownership, "update"), reason, tags: input.existing.tags, ...drifted };
+    const updated: PlanItem = { ...item(input, ownership, "update"), reason, tags: input.existing.tags, ...has, ...drifted };
 
     if (isNotedReason(reason) && input.noted !== undefined) updated.noted = input.noted;
 
     if (input.location !== undefined) updated.location = input.location;
+
+    if (input.ingress !== undefined) updated.ingress = input.ingress;
+
+    if (input.signInKeys !== undefined) updated.signInKeys = input.signInKeys;
 
     return updated;
   }

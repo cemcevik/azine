@@ -9,8 +9,7 @@ import type { TargetName } from "./target-names.ts";
 // share one build per deploy, the first web App's when it has one, while
 // each web App builds its own (a copy from `app add` has build-time values
 // of its own); a `--from`
-// job builds nothing, running its App's image. Plain data, so the
-// dashboard works out the same answer the CLI does.
+// job builds nothing, running its App's image. Plain data in and out.
 
 /** An App's entry as far as its image goes: its folder, the App a `--from` job runs the image of, its kind and Target, and the commands its image is built with. */
 export type ImageEntry = { name: string; path: string; from?: string | undefined; kind?: AppSort | undefined; target?: TargetName | undefined; buildCommand?: string | undefined; startCommand?: string | undefined };

@@ -9,16 +9,18 @@ export const platformTargets = ["win32-x64", "darwin-arm64", "win32-arm64", "dar
 export type PlatformTarget = (typeof platformTargets)[number];
 
 /**
- * Each target's runner, the standard ones GitHub offers a private repository
+ * Each target's runner, GitHub's standard ones
  * (docs.github.com, "GitHub-hosted runners", read 2026-12-06), and whether
- * the `tests` job runs there too: the unit, screen and tape tests run on one
- * Windows and one macOS.
+ * the `tests` job runs there too, and in how many parts: it runs on one
+ * Windows and one macOS. Windows takes several times as long as macOS (over
+ * 30 minutes in one job, observed 2026-12-31), so its test files are split
+ * over four jobs side by side.
  */
-export const platformRunners: Record<PlatformTarget, { runner: string; binary: string; tests: boolean }> = {
-  "win32-x64": { runner: "windows-2025", binary: "azine-win32-x64.exe", tests: true },
-  "darwin-arm64": { runner: "macos-15", binary: "azine-darwin-arm64", tests: true },
-  "win32-arm64": { runner: "windows-11-arm", binary: "azine-win32-arm64.exe", tests: false },
-  "darwin-x64": { runner: "macos-15-intel", binary: "azine-darwin-x64", tests: false },
+export const platformRunners: Record<PlatformTarget, { runner: string; binary: string; testParts: number }> = {
+  "win32-x64": { runner: "windows-2025", binary: "azine-win32-x64.exe", testParts: 4 },
+  "darwin-arm64": { runner: "macos-15", binary: "azine-darwin-arm64", testParts: 1 },
+  "win32-arm64": { runner: "windows-11-arm", binary: "azine-win32-arm64.exe", testParts: 0 },
+  "darwin-x64": { runner: "macos-15-intel", binary: "azine-darwin-x64", testParts: 0 },
 };
 
 /** scripts/platform-tests.ts's checks, in the order it runs them. */
@@ -86,19 +88,22 @@ export type PlanInput =
    */
   | { event: "workflow_dispatch"; targets: string; tests: boolean; release: string };
 
-/** One runner of the binary or tests job, as the matrix's include lists it. */
+/** One runner of the binary job, as the matrix's include lists it. */
 export type PlatformRunner = { target: PlatformTarget; runner: string; binary: string };
+
+/** One runner of the tests job, and the part of the test files it runs, as `bun test --shard` takes it (`1/4`). */
+export type TestRunner = PlatformRunner & { part: string };
 
 /**
  * What the run does: the Linux job that hands the binaries over (`build`
  * from the commit, `draft` from a release's draft, `none`), each job's
  * runners, and, when the gate fails before anything runs, why.
  */
-export type Plan = { source: "build" | "draft" | "none"; release: string; binary: PlatformRunner[]; tests: PlatformRunner[]; refused: string | null; summary: string };
+export type Plan = { source: "build" | "draft" | "none"; release: string; binary: PlatformRunner[]; tests: TestRunner[]; refused: string | null; summary: string };
 
 /**
  * The run's plan, or an error naming the input it can't read. Without
- * `treeHasTests` (the clean public repository holds no tests), no tests
+ * `treeHasTests` (cemcevik/azine holds no tests), no tests
  * job is planned: the run is the binary checks alone.
  */
 export function planRun(input: PlanInput, treeHasTests = true): Plan {
@@ -138,7 +143,13 @@ function none(summary: string): Plan {
 function planned(source: "build" | "draft", release: string, targets: PlatformTarget[], tests: boolean, summary: string): Plan {
   const runners = targets.map((target) => ({ target, runner: platformRunners[target].runner, binary: platformRunners[target].binary }));
 
-  return { source, release, binary: runners, tests: tests ? runners.filter((each) => platformRunners[each.target].tests) : [], refused: null, summary };
+  const parts = runners.flatMap((each) => {
+    const { testParts } = platformRunners[each.target];
+
+    return Array.from({ length: testParts }, (_, index) => ({ ...each, part: `${String(index + 1)}/${String(testParts)}` }));
+  });
+
+  return { source, release, binary: runners, tests: tests ? parts : [], refused: null, summary };
 }
 
 function describe(targets: PlatformTarget[]): string {

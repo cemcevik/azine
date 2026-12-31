@@ -7,7 +7,7 @@
 
 import { z } from "zod";
 
-import { nameOf, registry, sameId, userAssignedIdentity } from "./arm/resources.ts";
+import { nameOf, registry, sameId, subscriptionOf, userAssignedIdentity } from "./arm/resources.ts";
 import { importBuildTools } from "./build-tools.ts";
 import { registryBody, stagingBody } from "./import.ts";
 import { grantPush, grantsLoginIn, reusesImages, usesRegistryCache } from "./registry-access.ts";
@@ -24,7 +24,7 @@ import { grantRefused } from "./role-refusal.ts";
 import { heldAssignment } from "./rights.ts";
 import { builtInRole } from "./roles.ts";
 import { apiVersions } from "./api-versions.ts";
-import { projectHash, stableGuid } from "./names.ts";
+import { stableGuid } from "./names.ts";
 import { deployTimed, withArm, trackSteps } from "./steps.ts";
 import { firstAppSettings, listFunctionAppSettings, readFunctionAppEnv } from "./functions-env.ts";
 import { applyHolder, envHolderId, envScopes, previewValues, readHolder } from "./env-holder.ts";
@@ -33,8 +33,10 @@ import { failedReason, itemBody, madeForApp, madeIdentityWrite, packedTagOnly, r
 import { isNotedReason, settingsWithDrift } from "./drift.ts";
 import { planDrift } from "./drift-plan.ts";
 import { mergeTags } from "./shared-tags.ts";
-import { maxStorage, previewResourceName, previewStorageName } from "./stage.ts";
+import { writeTags } from "./tag-writes.ts";
 import { settingsChangeReason, settingsChanges } from "./settings-changes.ts";
+import { functionAppChoices, settledName } from "./resource-names.ts";
+import { holdsName, nameIsFree, readOwnApp } from "./settled-names.ts";
 
 import type { ImageTarget } from "./apply.ts";
 import type { AppSettings, AppSettingsApplied } from "./app-settings.ts";
@@ -45,7 +47,8 @@ import type { EngineDeps } from "./deps.ts";
 import type { EnvValue } from "./env-files.ts";
 import type { HolderWrites } from "./env-holder.ts";
 import type { EnvWriter } from "./env-record.ts";
-import type { AppIdentity, Plan, PlanInput, PlanItem, PlanNotice } from "./plan.ts";
+import type { Plan, PlanInput, PlanItem, PlanNotice } from "./plan.ts";
+import type { NamedApp, Naming } from "./resource-names.ts";
 import type { DeployedApp } from "./env-apply.ts";
 import type { AppHealth, AppPlace, AppStatus, LoginRead, OwnAt, OwnResource, Target } from "./target.ts";
 import type { LoginConfig } from "./easy-auth.ts";
@@ -95,40 +98,6 @@ const deploymentRecord = z.object({ id: z.string(), status: z.number(), status_t
 const deployFailed = 3;
 const deploySucceeded = 4;
 
-/** The names of a Function App's own resources. */
-type FunctionAppNames = { site: string; plan: string; storage: string };
-
-/**
- * A Function App's own resources' names: the site `<app>-<hash8>` (the
- * App's name cut to 23), as its name is also its global host name
- * (`<site>.azurewebsites.net`); the plan `<site>-plan`, as a Flex
- * Consumption plan holds one app; the storage account the group's and the
- * App's names in letters and digits, cut to 16, then the same 8 hex digits
- * as the site, lowercase as Azure wants (3–24 letters and digits, unique
- * across Azure). Each hash is of the Project and the App, so the same App
- * always gets the same names.
- */
-export async function functionAppNames(project: AppIdentity, resourceGroup: string): Promise<FunctionAppNames> {
-  // A Preview's site and plan are named as its other own resources, `<app>-<branch-slug>-<hash4>`, its storage account cut to 24.
-  if (project.stage.kind === "preview") {
-    const name = previewResourceName(project.stage, project.app);
-
-    return { site: name, plan: name, storage: await previewStorageName(project.projectId, project.stage, project.app) };
-  }
-
-  const of = `${project.projectId}|${project.app}`;
-  const hash = await projectHash(of);
-  const prefix = `${resourceGroup}${project.app}`.toLowerCase().replaceAll(/[^a-z0-9]/g, "").slice(0, maxStorage - hash.length);
-
-  // The App's name cut to 23, so the site's fits the 32 characters `azine.json` keeps an App's own resource's name in.
-  const siteApp = project.app.slice(0, 23).replace(/-+$/, "");
-
-  const site = `${siteApp}-${hash}`;
-
-  // At most 37 characters: a plan's name is 1-60, unique in its group (Learn, "Naming rules and restrictions for Azure resources", Microsoft.Web serverfarms, read 2026-11-24).
-  return { site, plan: `${site}-plan`, storage: `${prefix}${hash}` };
-}
-
 /** The ID of the Function App named `name` in the group `groupId`. */
 function functionAppId(groupId: string, name: string): string {
   return `${groupId}/providers/Microsoft.Web/sites/${name}`;
@@ -142,11 +111,24 @@ function storageId(groupId: string, name: string): string {
   return `${groupId}/providers/Microsoft.Storage/storageAccounts/${name}`;
 }
 
-/** The IDs of a Function App's own resources in the group `groupId`. */
-async function functionAppIds(project: AppIdentity, groupId: string): Promise<{ site: string; plan: string; storage: string }> {
-  const names = await functionAppNames(project, nameOf(groupId));
+/**
+ * The IDs of a Function App's own resources in the group `groupId`, by the names that hold there. `making`: a deploy
+ * asks, so a name nothing in the group has must also be free across Azure, for the site and the storage account.
+ */
+async function functionAppIds(arm: ArmClient, project: NamedApp, groupId: string, exists: boolean, making = false): Promise<{ site: string; plan: string; storage: string }> {
+  const { projectId, naming } = project;
+  const names = await functionAppChoices(naming, project, nameOf(groupId));
+  const read = (idOf: (group: string, name: string) => string, apiVersion: string) => (name: string) => (exists ? arm.get(idOf(groupId, name), apiVersion, tagged) : Promise.resolve(null));
+  const held = (found: z.infer<typeof tagged>) => holdsName(projectId, found.tags);
+  const free = (kind: "function-app" | "storage-account") => (making ? (name: string) => nameIsFree(arm, subscriptionOf(groupId) ?? "", kind, name) : undefined);
 
-  return { site: functionAppId(groupId, names.site), plan: planId(groupId, names.plan), storage: storageId(groupId, names.storage) };
+  const [site, plan, storage] = await Promise.all([
+    settledName(names.site, read(functionAppId, apiVersions.web), held, free("function-app")),
+    settledName(names.plan, read(planId, apiVersions.web), held),
+    settledName(names.storage, read(storageId, apiVersions.storage), held, free("storage-account")),
+  ]);
+
+  return { site: functionAppId(groupId, site.name), plan: planId(groupId, plan.name), storage: storageId(groupId, storage.name) };
 }
 
 /** A read's tags, `failed` when Azure left it Failed: as the Plan wants them. */
@@ -159,15 +141,15 @@ function existingOf(resource: z.infer<typeof tagged> | Site | null): PlanInput["
 }
 
 /** Production's Function App as a Preview reads it: its region and the subnet it joined (`virtualNetworkSubnetId`, null on Azure's default network). */
-const productionSite = z.object({ id: z.string(), location: z.string(), properties: z.object({ virtualNetworkSubnetId: z.string().nullish() }).nullish() });
+const productionSite = z.object({ id: z.string(), location: z.string(), tags, properties: z.object({ virtualNetworkSubnetId: z.string().nullish() }).nullish() });
 
 /**
  * Production's Function App of the App, which a Preview of it follows: its region, and the Functions subnet it joined,
  * which the Preview's joins too. `name` is the Link's, else production's own name. Null when production's App isn't there.
  */
-export async function readProductionFunctionApp(arm: ArmClient, project: AppIdentity, at: { groupId: string; name: string | undefined }): Promise<{ id: string; location: string; subnet: string | null } | null> {
-  const name = at.name ?? (await functionAppNames({ ...project, stage: { kind: "production" } }, nameOf(at.groupId))).site;
-  const found = await arm.get(functionAppId(at.groupId, name), apiVersions.web, productionSite);
+export async function readProductionFunctionApp(arm: ArmClient, project: NamedApp, at: { groupId: string; name: string | undefined }): Promise<{ id: string; location: string; subnet: string | null } | null> {
+  const id = at.name === undefined ? (await functionAppIds(arm, { ...project, stage: { kind: "production" } }, at.groupId, true)).site : functionAppId(at.groupId, at.name);
+  const found = await readOwnApp(arm, { id, projectId: project.projectId }, apiVersions.web, productionSite);
 
   return found === null ? null : { id: found.id, location: found.location, subnet: found.properties?.virtualNetworkSubnetId ?? null };
 }
@@ -178,8 +160,8 @@ export async function readProductionFunctionApp(arm: ArmClient, project: AppIden
  * its Flex Consumption plan, and the Function App, each the App's own
  * (tagged `a=<app>`). Read only when the group exists.
  */
-export async function planFunctionApp(arm: ArmClient, project: AppIdentity, where: AppPlace): Promise<PlanInput[]> {
-  const named = await functionAppIds(project, where.groupId);
+export async function planFunctionApp(arm: ArmClient, project: NamedApp, where: AppPlace): Promise<PlanInput[]> {
+  const named = await functionAppIds(arm, project, where.groupId, where.groupExists, true);
   // The site `azine.json` names, once a deploy made it.
   const ids = where.linkedName === undefined ? named : { ...named, site: functionAppId(where.groupId, where.linkedName) };
   const read = <T>(id: string, apiVersion: string, schema: z.ZodType<T>) => (where.groupExists ? arm.get(id, apiVersion, schema) : Promise.resolve(null));
@@ -205,7 +187,10 @@ export async function planFunctionApp(arm: ArmClient, project: AppIdentity, wher
   if (notOwn(plan)) throw taken("Functions plan", ids.plan);
 
   if (notOwn(app)) {
-    throw sameId(ids.site, named.site)
+    // The name azine gives the site when azine.json saves none; any other one a person wrote there.
+    const { site: given } = await functionAppChoices({ ...project.naming, apps: project.naming.apps.map((entry) => ({ ...entry, saved: {} })) }, project, nameOf(where.groupId));
+
+    throw [given.name, given.taken].includes(nameOf(ids.site))
       ? taken("Function App", ids.site, { kind: "function-app-taken" })
       : taken("Function App", ids.site, { kind: "function-app-renamed" });
   }
@@ -233,8 +218,8 @@ export async function planFunctionApp(arm: ArmClient, project: AppIdentity, wher
  * which answers 409 while the site exists, then storage DELETE 200).
  * Nothing is read in a group that doesn't exist.
  */
-async function functionAppOwn(arm: ArmClient, project: AppIdentity, at: OwnAt): Promise<OwnResource[]> {
-  const ids = await functionAppIds(project, at.groupId);
+async function functionAppOwn(arm: ArmClient, project: NamedApp, at: OwnAt): Promise<OwnResource[]> {
+  const ids = await functionAppIds(arm, project, at.groupId, at.groupExists);
   const siteId = functionAppId(at.groupId, at.resourceName);
   const read = (id: string, apiVersion: string) => (at.groupExists ? arm.get(id, apiVersion, tagged) : Promise.resolve(null));
   const [app, plan, storage] = await Promise.all([read(siteId, apiVersions.web), read(ids.plan, apiVersions.web), read(ids.storage, apiVersions.storage)]);
@@ -247,14 +232,14 @@ async function functionAppOwn(arm: ArmClient, project: AppIdentity, at: OwnAt): 
   ];
 }
 
-/** The progress IDs of a Function App's steps that are no Plan item: a workspace package's build on this machine, its upload, its build (or deployment) on Azure, and the wait for its functions and URL. */
-export type FunctionSteps = { prebuild: string; upload: string; build: string; start: string; timers: string };
+/** The progress IDs of a Function App's steps that are no Plan item: a workspace package's build on this machine, its sign-in's approval, its upload, its build (or deployment) on Azure, and the wait for its functions and URL. */
+export type FunctionSteps = { prebuild: string; approval: string; upload: string; build: string; start: string; timers: string };
 
-/** A Function App's steps' progress IDs: `prebuild`, `upload`, `build`, `start`, `timers` (a Preview's alone); `<step>:<app>` for one App of several. */
+/** A Function App's steps' progress IDs: `prebuild`, `approval`, `upload`, `build`, `start`, `timers` (a Preview's alone); `<step>:<app>` for one App of several. */
 export function functionSteps(app?: string): FunctionSteps {
   const of = (step: string) => (app === undefined ? step : `${step}:${app}`);
 
-  return { prebuild: of("prebuild"), upload: of("upload"), build: of("build"), start: of("start"), timers: of("timers") };
+  return { prebuild: of("prebuild"), approval: of("approval"), upload: of("upload"), build: of("build"), start: of("start"), timers: of("timers") };
 }
 
 /**
@@ -267,6 +252,8 @@ export type FunctionPackage = { bytes: Uint8Array<ArrayBuffer>; remoteBuild: boo
 
 /** What a Function App's apply runs with besides the Plan. */
 export type FunctionsApplyRun = {
+  /** How the Project's resources are named: a new Preview's env comes from the env holder, which its Plan needn't hold. */
+  naming: Naming;
   cloud: CloudProfile;
   deployId: string;
   /** Makes the zip that goes up; called once the Function App exists. */
@@ -347,15 +334,23 @@ export function applyFunctionApp(plan: Plan, deps: EngineDeps, run: FunctionsApp
   return withArm(deps, run.cloud, run.signal, (arm) => deployTimed(deps, (timed) => applySteps(arm, plan, timed, run)));
 }
 
-async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun: FunctionsApplyRun): Promise<AppliedFunctionApp> {
+async function applySteps(arm: ArmClient, whole: Plan, deps: EngineDeps, applyRun: FunctionsApplyRun): Promise<AppliedFunctionApp> {
   const { done, run } = await trackSteps(deps, applyRun.deployId, applyRun.signal);
+
   const steps = applyRun.steps ?? functionSteps();
   const { prebuild } = applyRun;
   // A workspace package built in Azure runs in the Project's registry, which this App's part of the Plan holds until an App before it made it.
-  const registryItem = plan.registryBuilds?.includes(plan.app) === true ? plan.items.find((entry) => entry.kind === "registry") : undefined;
+  const inRegistry = whole.registryBuilds?.includes(whole.app) === true && whole.items.some((entry) => entry.kind === "registry");
 
   // A workspace package's flat folder, built on this machine first: a build that fails creates nothing in Azure.
-  if (prebuild !== undefined && registryItem === undefined) await run(steps.prebuild, () => prebuild(null), "build");
+  if (prebuild !== undefined && !inRegistry) await run(steps.prebuild, () => prebuild(null), "build");
+
+  // The tags of what is there, before anything is made or sent.
+  const plan = await writeTags(arm, whole, async (id, change) => {
+    if (!done(id)) await run(id, change, "deploy");
+  });
+
+  const registryItem = inRegistry ? plan.items.find((entry) => entry.kind === "registry") : undefined;
 
   const step = async (entry: PlanItem, change: () => Promise<void>) => {
     if (entry.action === "keep" || done(entry.id)) return;
@@ -470,8 +465,8 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
   if (found === null || host === null || scm === null) throw new AzineError("AZURE_OPERATION_FAILED", `The Function App ${app.name} has no host name yet`, { retryable: true });
 
   // The App's login, right after its site exists and before its code goes up: new code is never served without the login it
-  // was asked with; no progress row.
-  notices.push(...(await applyLogin(arm, graphClient(deps, applyRun.cloud, applyRun.signal), deps, functionsTarget, app, plan.app, plan.registrations ?? [], plan.stage)));
+  // was asked with; no progress row but its approval's.
+  notices.push(...(await applyLogin(arm, graphClient(deps, applyRun.cloud, applyRun.signal), deps, functionsTarget, app, plan.app, plan.registrations ?? [], plan.stage, (give) => (done(steps.approval) ? give() : run(steps.approval, give, "deploy")))));
 
   // Whether a version served before this one: Azure listed its functions before the upload. A
   // first deploy that crashed lists none, so a crashing deploy after it still says nothing was serving.
@@ -508,7 +503,7 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
 
   if (stage.kind === "preview") {
     const writer = app.action === "create" ? applyRun.env?.by : undefined;
-    const timers = await run(steps.timers, async () => previewTimersOff(arm, deps, applyRun.cloud, { app, name: plan.app, step: steps.timers }, writer === undefined ? null : { holderId: await envHolderIdOf(plan), projectId: plan.projectId, branch: stage.branch, by: writer }), "deploy");
+    const timers = await run(steps.timers, async () => previewTimersOff(arm, deps, applyRun.cloud, { app, name: plan.app, step: steps.timers }, writer === undefined ? null : { holderId: await envHolderId(arm, applyRun.naming, { subscription: plan.subscription, previewGroup: plan.resourceGroup }), projectId: plan.projectId, branch: stage.branch, by: writer }), "deploy");
 
     // The notice only when there were timers to turn off: the row still says `no timer functions`, but a notice about nothing is noise for an agent.
     if (timers.length > 0) notices.push({ kind: "timers-off", message: `Timers off in this Preview: ${timers.join(", ")}`, app: plan.app, functions: timers });
@@ -520,11 +515,6 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
     functionApp: { id: app.id, name: app.name, url, deployment, httpStatus, size: packed.size },
     notices,
   };
-}
-
-/** The env holder of a Preview Plan's Project, in its group: the Preview group. */
-function envHolderIdOf(plan: Plan): Promise<string> {
-  return envHolderId(plan.subscription, plan.resourceGroup, plan.projectId);
 }
 
 /**
@@ -745,7 +735,7 @@ type RefusedUpload = { kind: "refused"; status: number; text: string };
  * (<storage>.blob.core.windows.net:443)"}`, seen twice on real Azure in
  * swedencentral (2026-11-21), gone an hour later. The scm site itself
  * unavailable for a moment: `HTTP 503` `The service is unavailable.`,
- * seen on real Azure (2026-11-23), passed in other tests the same day. The
+ * seen on real Azure (2026-11-23), and gone the same day. The
  * storage refusing the App's
  * identity while the Storage Blob Data Owner this deploy gave it hasn't
  * taken effect yet: `HTTP 400 {"error":"BlobUploadFailedException: Failed
@@ -758,7 +748,7 @@ type RefusedUpload = { kind: "refused"; status: number; text: string };
  * its subnet is the
  * `subnet` cause, waited out longer: on real Azure in swedencentral it
  * lasted past the storage's 2 minutes, ~2.3 and ~2.5 minutes for two Apps
- * (2026-11-24), all of ~3 minutes' 5 tries in another run. Another refusal
+ * (2026-11-24), and once past ~3 minutes' 5 tries. Another refusal
  * Azure turns out to pass is one more entry. Each names its `cause`, which
  * picks the words of the progress row and of the final failure.
  */
@@ -783,11 +773,10 @@ const uploadTries = 5;
 
 /**
  * How many times an upload is sent while the storage role this deploy gave
- * isn't in effect yet: 21, 30 s apart on Azure, 10 minutes in all (the
- * user, 2026-11-24), the AcrPull wait's span (`pull-wait.ts`):
- * a role assignment "can take up to 10 minutes" to take effect (Learn,
- * "Troubleshoot Azure RBAC", Symptom - Role assignment changes are not
- * being detected; ms.date 2026-10-19, read 2026-11-16).
+ * isn't in effect yet: 21, 30 s apart on Azure, 10 minutes in all, the AcrPull
+ * wait's span (`pull-wait.ts`): a role assignment "can take up to 10 minutes"
+ * to take effect (Learn, "Troubleshoot Azure RBAC", Symptom - Role assignment
+ * changes are not being detected; ms.date 2026-10-19, read 2026-11-16).
  */
 const roleTries = 21;
 
@@ -1006,10 +995,10 @@ async function readFunctionApp(arm: ArmClient, id: string): Promise<AppStatus | 
 
   const host = found.properties?.defaultHostName ?? null;
 
-  return { id: found.id, name: found.name, url: host === null ? null : `https://${host}`, revision: null, image: null, provisioningState: found.properties?.state ?? null, latestRevision: null };
+  return { id: found.id, name: found.name, url: host === null ? null : `https://${host}`, internalUrl: null, host, revision: null, image: null, provisioningState: found.properties?.state ?? null, latestRevision: null, tags: found.tags ?? {} };
 }
 
-/** The scm site's deployments list: Kudu's records, newest first or not; only a succeeded one's `end_time` is read (the list's shape: guess, from one record seen). */
+/** The scm site's deployments list: Kudu's records, newest first or not; only a succeeded one's `end_time` is read (the list's shape is taken from one record observed). */
 const deploymentList = z.array(z.looseObject({ status: z.number(), end_time: z.string().nullish() }));
 
 /** The scm host of a Function App's URL: `<site>.scm.<the rest>` (`<app>.azurewebsites.net` and `<app>.scm.azurewebsites.net`). */
@@ -1070,9 +1059,9 @@ async function settingsServed(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "
 /** A site as `app set` reads its sizing: `functionAppConfig.scaleAndConcurrency`, whose other keys are kept (observed 2026-11-21). */
 const scaledSite = z.object({ tags: z.record(z.string(), z.string()).nullish(), properties: z.object({ functionAppConfig: z.object({ scaleAndConcurrency: z.record(z.string(), z.json()).nullish() }).nullish() }).nullish() });
 
-/** The Function App's sizing as Azure has it; null when it doesn't exist. */
+/** The Function App's sizing as Azure has it; null when it doesn't exist or isn't the Project's. */
 async function readSizing(arm: ArmClient, app: DeployedApp): Promise<{ sizing: AppSettings; tags: Record<string, string> } | null> {
-  const found = await arm.get(app.id, apiVersions.web, scaledSite);
+  const found = await readOwnApp(arm, app, apiVersions.web, scaledSite);
 
   return found === null ? null : { sizing: scaleSizing(found.properties?.functionAppConfig?.scaleAndConcurrency), tags: found.tags ?? {} };
 }
@@ -1125,13 +1114,13 @@ async function resizeSite(arm: ArmClient, item: PlanItem, settings: AppSettings)
  * nothing. A Function App that listed its functions before is waited for
  * until it lists them again and its URL answers, as after an env change;
  * one that listed none isn't (its code never loaded). The site's `h=`
- * moves with the fields sent. Null for an App that doesn't exist; no
- * revision.
+ * moves with the fields sent. Null for an App that doesn't exist or isn't
+ * the Project's; no revision.
  */
 async function writeSizing(arm: ArmClient, deps: Pick<EngineDeps, "clock" | "fetch" | "logger">, cloud: CloudProfile, app: DeployedApp, settings: AppSettings, check: (azure: AppSettings) => void): Promise<AppSettingsApplied | null> {
   const found = await arm.get(app.id, apiVersions.web, wholeSite);
 
-  if (found === null) return null;
+  if (found === null || holdsName(app.projectId, scaledSite.parse(found).tags)) return null;
 
   const azure = scaleSizing(scaledSite.parse(found).properties?.functionAppConfig?.scaleAndConcurrency);
 

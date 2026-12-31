@@ -1,6 +1,6 @@
 import { AzineError, envHolderId, previewValues, productionOnlyKeyNames, readHolder, targetOf } from "@azine/engine";
 
-import type { ArmClient, EnvValue, HeldValue, Link } from "@azine/engine";
+import type { ArmClient, HeldValue, Link, Naming, PreviewEnv } from "@azine/engine";
 import type { DeployNotice } from "./deploy-state.ts";
 
 // A Preview's env as its build takes it, and the production keys it goes
@@ -8,23 +8,23 @@ import type { DeployNotice } from "./deploy-state.ts";
 // env files and nothing remembered on the runner.
 
 /** Where a Preview's env holder is: the Preview group's, for the branch the deploy is of. */
-export type HolderAt = { subscription: string; previewGroup: string; projectId: string; branch: string };
+export type HolderAt = { subscription: string; previewGroup: string; naming: Naming; branch: string };
 
 /**
  * The values a new Preview of each App starts with, read from the env
  * holder once for every App: its
- * all-Previews values, the branch's own over them. Empty when there is no
- * holder.
+ * all-Previews values, the branch's own over them (`own` names these).
+ * Empty when there is no holder.
  */
-export function heldBuildEnv(arm: ArmClient, at: HolderAt): (app: string) => Promise<EnvValue[]> {
+export function heldBuildEnv(arm: ArmClient, at: HolderAt): (app: string) => Promise<PreviewEnv> {
   let held: Promise<HeldValue[] | null> | undefined;
 
   return async (app) => {
-    held ??= envHolderId(at.subscription, at.previewGroup, at.projectId).then((id) => readHolder(arm, id, at.projectId));
+    held ??= envHolderId(arm, at.naming, { subscription: at.subscription, previewGroup: at.previewGroup }).then((id) => readHolder(arm, id, at.naming.projectId));
 
     const values = await held;
 
-    return values === null ? [] : previewValues(values, app, at.branch).values;
+    return values === null ? { values: [], own: [] } : previewValues(values, app, at.branch);
   };
 }
 
@@ -49,7 +49,7 @@ export async function productionOnlyKeys(arm: ArmClient, link: Link, apps: Previ
       if (saved === undefined) return [];
 
       const scoped = productionOnlyKeyNames(saved.env);
-      const names = saved.containerApp === undefined ? scoped : ((await productionNames(arm, { target: saved.target, kind: saved.kind }, `/subscriptions/${subscription}/resourceGroups/${resourceGroup}`, saved.containerApp, app)) ?? scoped);
+      const names = saved.containerApp === undefined ? scoped : ((await productionNames(arm, { target: saved.target, kind: saved.kind }, `/subscriptions/${subscription}/resourceGroups/${resourceGroup}`, saved.containerApp, app, link.projectId)) ?? scoped);
 
       return names.filter((name) => !has.includes(name)).map((name) => ({ name, app }));
     }),
@@ -59,13 +59,13 @@ export async function productionOnlyKeys(arm: ArmClient, link: Link, apps: Previ
 }
 
 /** The key names production's App has, or null when the login may not read it, it isn't there, or reading would bring values: a Function App's settings come only by a POST that lists them with their values, and a Preview deploy reads nothing of production's that way. */
-async function productionNames(arm: ArmClient, on: Parameters<typeof targetOf>[0], group: string, name: string, app: string): Promise<string[] | null> {
+async function productionNames(arm: ArmClient, on: Parameters<typeof targetOf>[0], group: string, name: string, app: string, projectId: string): Promise<string[] | null> {
   const target = targetOf(on);
 
   if (!target.runsImage) return null;
 
   try {
-    return (await target.env.read(arm, { id: target.appId(group, name), name, app }))?.names ?? null;
+    return (await target.env.read(arm, { id: target.appId(group, name), name, app, projectId }))?.names ?? null;
   } catch (error) {
     if (error instanceof AzineError && error.code === "PERMISSION_DENIED") return null;
 

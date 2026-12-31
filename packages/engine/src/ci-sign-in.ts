@@ -1,8 +1,9 @@
 import { z } from "zod";
 
 import { AzineError, whenRefused } from "./errors.ts";
-import { apiVersions } from "./api-versions.ts";
-import { findRegistration, mergeRedirectNotices, redirectUriNeeded, wildcardCallback } from "./easy-auth.ts";
+
+import { directoryRoles, graphAppId } from "./directory-roles.ts";
+import { environmentDomain, findRegistration, mergeRedirectNotices, redirectUriNeeded, wildcardCallback } from "./easy-auth.ts";
 import { productionStage } from "./stage.ts";
 
 import type { ArmClient } from "./arm/client.ts";
@@ -24,9 +25,6 @@ import type { UntimedSteps } from "./steps.ts";
 /** Graph's `Application.ReadWrite.OwnedBy` app role (observed: granted to a user-assigned identity, 201). */
 export const ownedByRoleId = "18a4783c-866b-4cc7-a460-3d5e5662c884";
 
-/** Microsoft Graph's own app ID, whose service principal an app role assignment names as `resourceId` (Learn, "Grant an appRoleAssignment to a service principal"). */
-export const graphAppId = "00000003-0000-0000-c000-000000000000";
-
 /** The P1 custom directory role azine makes once per tenant and assigns at one registration. */
 export const redirectRoleName = "azine redirect URIs";
 
@@ -38,18 +36,11 @@ export const redirectRoleName = "azine redirect URIs";
  */
 const redirectRolePermissions = ["microsoft.directory/applications/authentication/update", "microsoft.directory/applications/standard/read"] as const;
 
-/** The built-in directory roles the grant reads the login for, by template ID (Learn, "Microsoft Entra built-in roles", read 2026-11-29). */
-export const directoryRoles = {
-  globalAdministrator: "62e90394-69f5-4237-9190-012177145e10",
-  privilegedRoleAdministrator: "e8611ab8-c189-46e8-94e1-60213ab1f814",
-  cloudApplicationAdministrator: "158c047a-c907-4556-b7ef-446551a6b5f7",
-  applicationAdministrator: "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3",
-} as const;
-
 /**
  * The service plans of Entra ID P1 and P2 (AAD_PREMIUM, AAD_PREMIUM_P2), as
- * `/organization`'s `assignedPlans` would name them: a guess (no P1 tenant
- * to read; a tenant without it showed only WindowsAzure, 2026-11-29).
+ * `/organization`'s `assignedPlans` would name them: assumed, not observed on a
+ * tenant with P1 (one without it showed only WindowsAzure, observed
+ * 2026-11-29).
  */
 export const premiumPlans = ["41781fb2-bc02-4b7c-bd55-b576c07bb09d", "eec0eb4f-6444-4f95-aba0-50c24d67f998"] as const;
 
@@ -97,7 +88,7 @@ async function readRegistrations(graph: GraphClient, wanted: { clientId: string;
 
 /**
  * Whether the tenant has Entra ID P1: an enabled AAD Premium plan in
- * `/organization`'s `assignedPlans` (a guess); a login that may not read it
+ * `/organization`'s `assignedPlans` (assumed, as `assignedPlans` names them above); a login that may not read it
  * reads as none.
  */
 async function hasP1(graph: GraphClient): Promise<boolean> {
@@ -199,9 +190,14 @@ function signInRow(kind: CiPlanItem["kind"], id: string, name: string, action: C
   return { kind, id, name, action, symbol: symbols[action], ...extra };
 }
 
+/** What a registration's rows are told apart by: its client ID, or its name while it isn't made yet. */
+function registrationKey(entry: SignInRead["registrations"][number]): string {
+  return entry.clientId === "" ? entry.name : entry.clientId;
+}
+
 /** The wildcard line's row per registration: kept when it holds the line, else added (one the login may not read too: its write says). */
 function wildcardRows(read: SignInRead, line: string): CiPlanItem[] {
-  return read.registrations.map((entry) => signInRow("redirect-uri", `entra:${entry.clientId}/redirectUris`, line, entry.redirectUris?.includes(line) === true ? "keep" : "create", { registration: entry.name }));
+  return read.registrations.map((entry) => signInRow("redirect-uri", `entra:${registrationKey(entry)}/redirectUris`, line, entry.redirectUris?.includes(line) === true ? "keep" : "create", { registration: entry.name }));
 }
 
 /** The grant's rows: OwnedBy once and an owner entry per registration, or the P1 role and its assignment per registration. */
@@ -218,14 +214,14 @@ function grantRows(read: SignInRead, identity: string): CiPlanItem[] {
       ...read.registrations.map((entry) => {
         const id = entry.objectId === null ? undefined : read.grant.roleAssignments[entry.objectId];
 
-        return signInRow("role-assignment", id ?? `entra:${entry.clientId}/roleAssignments/${identity}`, identity, id === undefined ? "create" : "keep", { registration: entry.name, stage });
+        return signInRow("role-assignment", id ?? `entra:${registrationKey(entry)}/roleAssignments/${identity}`, identity, id === undefined ? "create" : "keep", { registration: entry.name, stage });
       }),
     ];
   }
 
   return [
     signInRow("graph-permission", `entra:${identity}/appRoleAssignments/${ownedByRoleId}`, identity, read.grant.ownedBy === null ? "create" : "keep", { stage }),
-    ...read.registrations.map((entry) => signInRow("registration-owner", `entra:${entry.clientId}/owners/${identity}`, identity, entry.owners.includes(pid) && pid !== "" ? "keep" : "create", { registration: entry.name, stage })),
+    ...read.registrations.map((entry) => signInRow("registration-owner", `entra:${registrationKey(entry)}/owners/${identity}`, identity, entry.owners.includes(pid) && pid !== "" ? "keep" : "create", { registration: entry.name, stage })),
   ];
 }
 
@@ -299,7 +295,7 @@ async function addWildcard(graph: GraphClient, read: SignInRead, rows: CiPlanIte
   const notices: PlanNotice[] = [];
 
   for (const row of rows.filter((entry) => entry.kind === "redirect-uri" && entry.action === "create")) {
-    const registration = read.registrations.find((entry) => row.id === `entra:${entry.clientId}/redirectUris`);
+    const registration = read.registrations.find((entry) => row.id === `entra:${registrationKey(entry)}/redirectUris`);
 
     if (registration === undefined) continue;
 
@@ -333,7 +329,8 @@ async function makeGrant(graph: GraphClient, read: SignInRead, rows: CiPlanItem[
   let roleId = read.grant.role;
 
   for (const row of rows.filter((entry) => entry.action === "create")) {
-    const registration = read.registrations.find((entry) => entry.name === row.registration);
+    // By the client ID in the row's ID: two registrations can have one name.
+    const registration = read.registrations.find((entry) => row.id.startsWith(`entra:${registrationKey(entry)}/`));
 
     if (row.kind === "graph-permission") {
       // Graph's own service principal, the assignment's resource (observed: POST …/appRoleAssignments, 201).
@@ -351,7 +348,7 @@ async function makeGrant(graph: GraphClient, read: SignInRead, rows: CiPlanItem[
       await graph.post(`/v1.0/applications/${objectId}/owners/$ref`, { "@odata.id": graph.directoryObjectUrl(principalId) }, z.unknown());
       made.push(`/v1.0/applications/${objectId}/owners/${pid}/$ref`);
     } else if (row.kind === "directory-role") {
-      // The custom role (Learn, "Create unifiedRoleDefinition"; P1 only): a guess, no P1 tenant to try it on.
+      // The custom role (Learn, "Create unifiedRoleDefinition"; P1 only); not observed on a tenant with P1.
       const role = await graph.post(
         "/v1.0/roleManagement/directory/roleDefinitions",
         { displayName: redirectRoleName, description: "Adds and removes an app registration's redirect URIs (azine's per-preview sign-in)", isEnabled: true, rolePermissions: [{ allowedResourceActions: [...redirectRolePermissions] }] },
@@ -360,7 +357,7 @@ async function makeGrant(graph: GraphClient, read: SignInRead, rows: CiPlanItem[
 
       roleId = role.id;
     } else if (row.kind === "role-assignment" && registration?.objectId != null && roleId !== null) {
-      // At one registration's scope, `directoryScopeId: "/<object ID>"` (on P1 a guess).
+      // At one registration's scope, `directoryScopeId: "/<object ID>"` (assumed, not observed on a tenant with P1).
       const assignment = await graph.post("/v1.0/roleManagement/directory/roleAssignments", { principalId, roleDefinitionId: roleId, directoryScopeId: `/${registration.objectId}` }, idOnly);
 
       made.push(`/v1.0/roleManagement/directory/roleAssignments/${encodeURIComponent(assignment.id)}`);
@@ -416,6 +413,46 @@ export async function removeGrant(graph: GraphClient, rows: CiPlanItem[], identi
   return kept.length === 0 ? [] : [{ kind: "sign-in-grant-kept", message: `Entra refused to take ${identity}'s per-preview sign-in grant off (${kept.join(", ")}); a Global Administrator can remove it in the Entra admin center` }];
 }
 
+/**
+ * Sign-in on registrations the Previews gained after CI was set up, by
+ * `ci.signIn` (`mode`), leaving every other registration as it is: the
+ * wildcard line for `wildcard`, the Previews' CI identity's grant for
+ * `per-preview`, nothing for `production`. A grant the login can't give, or
+ * Graph refuses, puts the wildcard line on these registrations alone, with
+ * notice `sign-in-grant-refused`, whose message ends with who can give it:
+ * how is the front end's to say. No `line` (no Environment yet) adds none.
+ */
+export async function signInOnAdded(graph: GraphClient, mode: SignIn, read: SignInRead, line: string | null, identity: string): Promise<({ kind: string; message: string } | PlanNotice)[]> {
+  if (mode === "production") return [];
+
+  const wildcard = async () => (line === null ? [] : addWildcard(graph, read, wildcardRows(read, line)));
+
+  if (mode === "wildcard") return wildcard();
+
+  const rows = grantRows(read, identity);
+
+  if (!rows.some((row) => row.action === "create")) return [];
+
+  const made: string[] = [];
+
+  if (read.offer && read.principalId !== null) {
+    try {
+      await makeGrant(graph, read, rows, read.principalId, made);
+
+      return [];
+    } catch (error) {
+      if (!(error instanceof Error) || !refused(error)) throw error;
+
+      for (const path of made.toReversed()) await whenRefused(graph.delete(path), undefined);
+    }
+  }
+
+  const names = read.registrations.map((entry) => entry.name).join(", ");
+  const who = read.path === "p1-role" ? "a Privileged Role Administrator" : "a Global Administrator";
+
+  return [{ kind: "sign-in-grant-refused", message: `This login can't give ${identity} the right to add each Preview's redirect URI on ${names}, so Previews sign in there through the wildcard line; ${who} can give it` }, ...(await wildcard())];
+}
+
 /** The kinds of the grant's rows `grantRemovalRows` makes. */
 const grantKinds = new Set<CiPlanItem["kind"]>(["graph-permission", "registration-owner", "role-assignment"]);
 
@@ -434,7 +471,7 @@ export function grantDestroyRows(read: SignInRead, identity: string): SignInGran
 /**
  * Removes the grant before the CI identities go, each row a step of the
  * destroy's; a refusal doesn't stop the destroy (deleting the identity
- * deletes its service principal, and the grant with it: a guess).
+ * deletes its service principal, and, it is assumed, the grant with it).
  */
 export async function applyGrantDestroy(graph: GraphClient, rows: SignInGrantDestroy[], steps: UntimedSteps): Promise<void> {
   for (const row of rows) {
@@ -444,13 +481,10 @@ export async function applyGrantDestroy(graph: GraphClient, rows: SignInGrantDes
   }
 }
 
-const environmentDomain = z.object({ properties: z.object({ defaultDomain: z.string().nullish() }).nullish() });
 
 /** The wildcard line for production's Environment (`https://*.<default domain>/.auth/login/aad/callback`); null without one, or while ARM shows no domain. */
 export async function environmentWildcard(arm: ArmClient, environmentId: string | null): Promise<string | null> {
-  if (environmentId === null) return null;
+  const domain = await environmentDomain(arm, environmentId);
 
-  const domain = (await arm.get(environmentId, apiVersions.environment, environmentDomain))?.properties?.defaultDomain;
-
-  return domain == null ? null : wildcardCallback(domain);
+  return domain === null ? null : wildcardCallback(domain);
 }

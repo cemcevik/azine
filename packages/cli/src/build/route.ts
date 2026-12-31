@@ -146,7 +146,7 @@ export function commandsFor(given: { buildCommand: string | undefined; startComm
 export function buildMethodOf(app: AppRoute, commands: RailpackCommands, inWorkspace: WorkspaceBuild | null = null): BuildMethod {
   const { build, run } = app.framework;
   // Any package is built from its workspace's root: with azine's commands, or (Nx, Rush) with those named for it, refused before it is built without them (WORKSPACE_APP_UNSUPPORTED).
-  // An App at the workspace's root is built in its own folder, as before, with azine's build command alone.
+  // An App at the workspace's root is built in its own folder, with azine's build command alone.
   const workspace = atWorkspaceRoot(inWorkspace) ? null : inWorkspace;
 
   // A Function App is built on Azure by Flex's own build, a Hono or Express App's with the entry file azine adds;

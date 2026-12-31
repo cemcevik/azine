@@ -2,7 +2,7 @@ name: azine deploy
 description: Install azine in a GitHub Actions job to deploy your app to Azure.
 inputs:
   version:
-    description: azine's version, exactly (as 0.10.0); `ci init` writes the one it was run with.
+    description: azine's version, exactly (as 0.1.3); `ci init` writes the one it was run with.
     required: true
   client-id:
     description: The client ID of the CI identity this job signs in as (`azine ci init` writes it).

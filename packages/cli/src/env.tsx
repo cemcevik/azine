@@ -1,21 +1,24 @@
 import { printJson } from "./json-print.ts";
-import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { stat, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
-import { ArmClient, AzineError, appObject, askedScopesFor, applyScopedEdit, askedPushRows, checkPullKeys, envDiff, envEditChange, envHolderId, envPull as pullDiff, envPullDiff, envPush as pushDiff, heldByScope, heldEnv, heldListing, heldPushWrites, heldWrites, heldScopes, holderMissing, holderState, isOnProduction, keyScopesFor, linkedPreviewGroup, parseEnvFiles, parseEnvLines, portIsAzines, previewResources, previewStage, productionStage, projectOf, pulledValues, reachesPreviews, readHolder, readDeployedEnv, readDeployedListing, readDeployedValues, readDeployedView, refuseMissingScope, refuseMissingScopes, refusePushedPort, sameScopes, scopeNames, scopesAfter, shellNameNotices, stagePlace, targetNamed, targetOf, tickedPushChoices, withFields, writeEnvChange, writeHolder, nameOf } from "@azine/engine";
+import { ArmClient, AzineError, appObject, askedScopesFor, applyScopedEdit, askedPushRows, checkPullKeys, envDiff, envEditChange, envHolderId, envPull as pullDiff, envPullDiff, envPush as pushDiff, heldByScope, heldEnv, heldListing, heldPushWrites, heldWrites, heldScopes, holderMissing, holderState, isOnProduction, keyScopesFor, linkedPreviewGroup, parseEnvFiles, parseEnvLines, portIsAzines, previewResources, previewStage, productionStage, previewValues, projectOf, pulledValues, reachesPreviews, readHolder, readDeployedEnv, readDeployedNames, readDeployedListing, readDeployedValues, readDeployedView, refuseMissingScope, refuseMissingScopes, refuseOffProduction, refuseOtherScopes, refusePushedPort, sameScopes, scopeNames, scopesAfter, scopesOf, shellNameNotices, targetNamed, targetOf, tickedPushChoices, withFields, writeEnvChange, writeHolder, nameOf, namingOf } from "@azine/engine";
 import { z } from "zod";
 
 import { oneApp } from "./app-choice.tsx";
 import { checkCiPin, writeBump } from "./ci-pin.tsx";
 import { inProgress, runningDeploy } from "./deploy-state.ts";
 import { armDeps } from "./deps.ts";
-import { addToGitignore, appEnvFiles, appPulledEnvFile, gitIgnores, pullFlagsOf, pushChoicesOf, pushFlagsOf, pullKeysOf, readIfThere, readNamedEnvFiles } from "./env-files.ts";
+import { appEnvFiles, appPulledEnvFile, pullFlagsOf, pushChoicesOf, pushFlagsOf, pullKeysOf, readIfThere, readNamedEnvFiles } from "./env-files.ts";
 import { askExistingFile, askNewFile, askPullKeys, askPushFiles, askPushKeys, pullRows, pushRows } from "./env-questions.tsx";
 import { askEnvEdit } from "./env-view.tsx";
 import { stringValues, tookPositional } from "./flag-values.ts";
+import { addressEndedNotice, addressFlag, addressScopeProblem, addressSetNotice, changedAddresses, isAddress, noAddressChange, refuseAddressScope, refuseAddressSet, refuseNamedAddress, withAddressRows, withAddressScopes, withoutAddresses, workedOut } from "./env-addresses.ts";
+import { addToGitignore, gitIgnores } from "./gitignore.ts";
 import { envPlaceOf, noHolderNotice, scopeDefaultNotice, scopeFlag } from "./env-scopes.ts";
-import { deployedAppOf, findLink, groupIdAt, writeLink } from "./link.ts";
-import { askScopes } from "./tui/scope-grid.tsx";
+import { deployedAppOf, findLink, writeLink } from "./link.ts";
+import { linkNotices } from "./link-notices.ts";
+import { askScopes, leftOutLine, withoutLeftOut } from "./tui/scope-grid.tsx";
 import { loginForSubscription } from "./login/project.ts";
 import { loginWriter } from "./login/token.ts";
 import { holdProject } from "./project-lock.ts";
@@ -26,8 +29,12 @@ import { ago } from "./tui/time.ts";
 
 import type { Invocation, Io } from "./cli.ts";
 import type { PullFlags, PullScope } from "./env-files.ts";
-import type { AppEntry, ArmDeps, AzureEnv, EnvApplied, EnvChangeSummary, EnvEdit, EnvFileText, EnvKey, EnvPlace, EnvPullDiff, EnvPushChoices, EnvScope, EnvStore, DeployedApp, EnvValue, EnvView, EnvWriter, Formats, HeldByScope, HeldPlace, HeldValue, HeldWrite, KeyScopes, Link, PreviewStage, PullSource, RunningPreview, ScopedApplied, ScopesChange, Stage, Written } from "@azine/engine";
+import type { AppAddress, AppEntry, ArmDeps, AzureEnv, EnvApplied, EnvChangeSummary, EnvEdit, EnvFileText, EnvKey, EnvListed, EnvPlace, EnvPullDiff, EnvPushChoices, EnvScope, EnvStore, DeployedApp, EnvValue, EnvView, EnvWriter, HeldByScope, HeldPlace, HeldValue, HeldWrite, KeyScopes, Link, PreviewStage, PullSource, RunningPreview, ScopedApplied, ScopesChange, Stage, Written } from "@azine/engine";
+import type { AddressChange } from "./env-addresses.ts";
 import type { ScopeDefaultNotice } from "./env-scopes.ts";
+import type { LinkHost } from "./link.ts";
+import type { LinkNotice } from "./link-notices.ts";
+import type { SettledScopes } from "./tui/scope-grid.tsx";
 
 // The env commands: `env list`, `env set`, `env rm`
 // and `env push` for scripts, CI and agents; at a terminal, `env`'s menu,
@@ -50,7 +57,13 @@ const buildNotice = "Anything your build reads takes effect at the next deploy."
 export const envNotice = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("env-scope-default"), message: z.string(), keys: z.array(z.object({ name: z.string() })) }),
   z.object({ kind: z.literal("env-not-shell-name"), message: z.string(), keys: z.array(z.object({ name: z.string() })) }),
+  /** Keys that now stand for the address of `app`. */
+  z.object({ kind: z.literal("address-set"), message: z.string(), app: z.string(), keys: z.array(z.object({ name: z.string() })) }),
+  /** Keys that no longer stand for an App's address, with the App each stood for. */
+  z.object({ kind: z.literal("address-ended"), message: z.string(), keys: z.array(z.object({ name: z.string(), app: z.string() })) }),
   z.object({ kind: z.literal("build-env-next-deploy"), message: z.literal(buildNotice) }),
+  /** A Template's local file changed by this command, or tracked by git. */
+  ...linkNotices,
 ]);
 
 export type EnvNotice = z.infer<typeof envNotice>;
@@ -66,7 +79,7 @@ function appliedNotices(applied: EnvApplied): EnvNotice[] {
 type EnvCommand = "env" | "env list" | "env set" | "env rm" | "env push" | "env edit" | "env pull";
 
 /** The Project an env command works in, the folder its azine.json is in, and the App it acts on (none once `destroy --app` removed the last). */
-type EnvProject = { link: Link; root: string; app: AppEntry | undefined; formats: Formats };
+type EnvProject = { link: Link; root: string; app: AppEntry | undefined; host: LinkHost };
 
 /**
  * The scope columns a terminal's grid asks for the App's new keys: its
@@ -85,8 +98,8 @@ function askedColumns(project: EnvProject): readonly EnvScope[] {
  */
 type GridColumns = { columns: readonly EnvScope[]; noHolder: readonly EnvScope[]; why: "missing" | "denied" };
 
-/** New keys' scopes as a terminal settled them, and the notice when they went to Production alone for want of the env holder. */
-type NewKeyScopes = { scopes: KeyScopes; notice: ScopeDefaultNotice | null };
+/** New keys' scopes as a terminal settled them, those left out with no scope ticked, and the notice when they went to Production alone for want of the env holder. */
+type NewKeyScopes = SettledScopes & { notice: ScopeDefaultNotice | null };
 
 /**
  * `askedColumns`, read against Azure: without the env holder, which env
@@ -101,7 +114,7 @@ async function gridColumns(arm: ArmClient, project: EnvProject): Promise<GridCol
 
   if (!columns.some((scope) => heldScopes.includes(scope))) return { columns, noHolder: [], why: "missing" };
 
-  const state = await holderState(arm, await holderIdOf(project.link));
+  const state = await holderState(arm, await holderIdOf(arm, project.link));
 
   if (state === "there") return { columns, noHolder: [], why: "missing" };
 
@@ -116,11 +129,21 @@ async function gridColumns(arm: ArmClient, project: EnvProject): Promise<GridCol
  * was asked.
  */
 async function askNewKeys(io: Io, keys: readonly string[], grid: GridColumns, at: { confirm: string; app?: string | undefined }, cancelled: Cancelled): Promise<NewKeyScopes> {
-  if (keys.length === 0) return { scopes: {}, notice: null };
+  if (keys.length === 0) return { scopes: {}, leftOut: [], notice: null };
 
-  if (grid.noHolder.length > 0) return { scopes: sameScopes(keys, ["production"]), notice: noHolderNotice(keys, grid.noHolder, grid.why) };
+  if (grid.noHolder.length > 0) return { scopes: sameScopes(keys, ["production"]), leftOut: [], notice: noHolderNotice(keys, grid.noHolder, grid.why) };
 
-  return { scopes: await askScopes(io, keys, { confirm: at.confirm, escape: false, app: at.app, columns: grid.columns }, cancelled), notice: null };
+  return { ...withoutLeftOut(await askScopes(io, keys, { confirm: at.confirm, escape: false, app: at.app, columns: grid.columns }, cancelled)), notice: null };
+}
+
+/** An edit without the keys left out in the grid: whatever Azure holds under their names stays. */
+function editWithout(edit: EnvEdit, leftOut: readonly string[]): EnvEdit {
+  return { ...edit, set: edit.set.filter((key) => !leftOut.includes(key.name)) };
+}
+
+/** What an env command says when every key it had was left out. */
+function printLeftOut(io: Io, leftOut: readonly string[]): void {
+  io.stdout(inMargin(`${plain(leftOutLine(leftOut))}; nothing was written.\n`));
 }
 
 /** The App's folder from the Project's root: the root's for a Project whose last App is gone. */
@@ -148,7 +171,7 @@ async function linkedProject(invocation: Invocation, command: EnvCommand): Promi
 
   if (found === null) throw new AzineError("NOT_LINKED", "No azine.json in this folder: azine env works on the App of the Project a folder is linked to");
 
-  return { link: found.link, root: found.root, app: await oneApp(invocation, found.link, found.root, command), formats: invocation.io.formats };
+  return { link: found.link, root: found.root, app: await oneApp(invocation, found.link, found.root, command), host: invocation.io };
 }
 
 /** The linked Project and its App, for a command on the place a scope flag names: refused when the App takes no such scope. */
@@ -175,6 +198,9 @@ async function pullTarget(invocation: Invocation, flags: PullFlags): Promise<{ p
   const project = await linkedProject(invocation, "env pull");
 
   refusePullScope(project, flags.scope);
+
+  // Development's value, or a branch's own, is no address.
+  if (flags.scope.scope === "production" || flags.scope.scope === "preview") refuseNamedAddress(project, flags.keys, "pull");
 
   const pullFile = pulledInto(invocation.io.cwd, flags, project);
 
@@ -230,12 +256,12 @@ function appJson(target: DeployedApp) {
 
 /** Runs `work` on the App's own resource (its Container App or Function App), signed in for its subscription; holds nothing. */
 async function withApp<T>(invocation: Invocation, { link, app }: EnvProject, work: OnAppWork<T>): Promise<T> {
-  const stage = stagePlace(link, productionStage);
+  const stage = link.stages.production;
   const appName = app?.name ?? link.name;
   const login = await loginForSubscription(invocation, projectOf(link), stage.subscription);
   const deps = armDeps(invocation, login.credential);
   const arm = new ArmClient(deps, invocation.cloud);
-  const target = deployedAppOf(app ?? { name: appName }, groupIdAt(stage));
+  const target = await deployedAppOf(arm, link, app ?? { name: appName });
 
   return work(arm, target, deps, await loginWriter(invocation.cloud, login.credential));
 }
@@ -314,24 +340,31 @@ export async function envEdit(invocation: Invocation): Promise<void> {
 
   // The Project stays held while the person edits; the change is worked out on the App as Azure has it when applied.
   const outcome = await onApp(invocation, project, "env edit", async (arm, target, deps, by) => {
-    const view = held === null ? await whileWorking(io, `Reading ${target.name}'s env in Azure…`, readDeployedView(arm, target)) : await heldView(io, arm, project.link, target.app, held);
+    const view = held === null ? await appView(io, arm, project, target) : await heldView(io, arm, project.link, target.app, held);
     const written = { at: new Date(deps.clock.now()).toISOString(), by };
     const label = held === null ? target.name : `${target.name} · ${placeHeading(held)}`;
-    const edit = await askEnvEdit(io, label, view, (asked) => editRefusal(view, asked, written), cancelled);
+    const wanted = await askEnvEdit(io, label, view, async (asked) => addressScopeProblem(project, editedNames(asked), place) ?? (await editRefusal(view, asked, written)), cancelled);
 
-    if (edit.set.length + edit.remove.length === 0) return { kind: "none" as const, read: view.azure !== null };
+    if (wanted.set.length + wanted.remove.length === 0) return { kind: "none" as const, read: view.azure !== null };
 
     // A key the view adds with no scopes yet gets them as an upload does: the grid for it, or Production alone without the env holder.
     const recorded = recordedScopes(project);
-    const fresh = place.kind === "all" ? edit.set.map((key) => key.name).filter((name) => recorded[name] === undefined && !view.keys.some((key) => key.name === name)) : [];
-    const asked = fresh.length === 0 ? { scopes: {}, notice: null } : await askNewKeys(io, fresh, await gridColumns(arm, project), { confirm: "set", app: project.app?.name }, cancelled);
-    const chosen: KeyScopes = asked.scopes;
-    const scopes: KeyScopes = { ...recorded, ...chosen };
-    const previews = reachesPreviews(edit, place, scopes) ? await runningPreviews(arm, project.link, target.app) : [];
-    const holder = await holderIdOf(project.link);
-    const applied = await whileWorking(io, applyingText(target), applyScopedEdit(arm, deps, invocation.cloud, { production: target, holder, projectId: project.link.projectId, previews, scopes }, edit, place, by));
+    const fresh = place.kind === "all" ? wanted.set.map((key) => key.name).filter((name) => recorded[name] === undefined && !view.keys.some((key) => key.name === name)) : [];
+    const asked = fresh.length === 0 ? { scopes: {}, leftOut: [], notice: null } : await askNewKeys(io, fresh, await gridColumns(arm, project), { confirm: "set", app: project.app?.name }, cancelled);
+    const edit = editWithout(wanted, asked.leftOut);
 
-    return { kind: "scoped" as const, target, applied, notice: asked.notice, after: scopesAfter(edit, place, scopes, chosen) };
+    if (edit.set.length + edit.remove.length === 0) return { kind: "left-out" as const, leftOut: asked.leftOut };
+
+    const ending = await endingAddresses(arm, project, edit, place);
+    const chosen: KeyScopes = { ...asked.scopes, ...ending.scopes };
+    const standing = place.kind === "preview" || place.kind === "development" ? await standingScopes(arm, target, edit.set.map((key) => key.name), recorded) : {};
+    const scopes: KeyScopes = { ...recorded, ...standing, ...chosen };
+    const previews = reachesPreviews(edit, place, scopes) ? await runningPreviews(arm, project.link, target.app) : [];
+    const holder = await holderIdOf(arm, project.link);
+    const { addressIn } = await workedOut(project, project.app?.addresses, previews);
+    const applied = await whileWorking(io, applyingText(target), applyScopedEdit(arm, deps, invocation.cloud, { production: target, holder, projectId: project.link.projectId, previews, scopes, addressIn }, edit, place, by));
+
+    return { kind: "scoped" as const, target, applied, notices: [...(asked.notice === null ? [] : [asked.notice]), ...ending.notices], addresses: ending.change, after: scopesAfter(edit, place, scopes, chosen) };
   });
 
   if (outcome.kind === "none") {
@@ -340,8 +373,22 @@ export async function envEdit(invocation: Invocation): Promise<void> {
     return;
   }
 
-  await recordScopes(project, outcome.after);
-  await printScoped(invocation, project, { target: outcome.target, applied: outcome.applied, notice: outcome.notice }, place);
+  if (outcome.kind === "left-out") {
+    printLeftOut(io, outcome.leftOut);
+
+    return;
+  }
+
+  const saved = await recordScopes(project, outcome.after, outcome.addresses);
+
+  await printScoped(invocation, project, { target: outcome.target, applied: outcome.applied, notices: [...outcome.notices, ...saved] }, place);
+}
+
+/** What the Azure env view shows of production's App, each key that stands for another App's address marked. */
+async function appView(io: Io, arm: ArmClient, project: EnvProject, target: DeployedApp): Promise<EnvView> {
+  const view = await whileWorking(io, `Reading ${target.name}'s env in Azure…`, readDeployedView(arm, target));
+
+  return { ...view, keys: withAddressRows(project, view.keys, null, unwrittenRow) };
 }
 
 /** What the Azure env view shows of a place the env holder keeps: its keys and values, as written there; NOT_DEPLOYED when the holder isn't there. */
@@ -360,6 +407,20 @@ export async function envList(invocation: Invocation): Promise<void> {
   await listKeys(invocation, "env list");
 }
 
+/** A key as listed before anything is known of it: one the env holder doesn't keep. */
+function unwrittenRow(name: string): EnvListed {
+  return { name, writtenAt: null, writtenBy: null, changedInAzure: null };
+}
+
+/** What a listing says after a key's name: the App whose address it is, else who wrote it and when; and that Azure changed it since. */
+function saidOf(key: EnvListed, now: number): string {
+  const changed = key.changedInAzure === true ? "changed in Azure" : null;
+
+  if (key.addressOf !== undefined) return [`${plain(key.addressOf)}'s address`, changed].filter((part) => part !== null).join(", ");
+
+  return changed ?? (key.writtenAt === null ? "" : `written by ${plain(key.writtenBy?.name ?? "")} ${ago(key.writtenAt, now)}`);
+}
+
 async function listKeys(invocation: Invocation, command: EnvCommand): Promise<void> {
   const { io } = invocation;
   const place = envPlaceOf(invocation.values);
@@ -372,7 +433,8 @@ async function listKeys(invocation: Invocation, command: EnvCommand): Promise<vo
     return;
   }
 
-  const { target, keys, secretsReadable, valuesAction } = await onApp(invocation, project, command, async (arm, found) => ({ target: found, ...(await readDeployedListing(arm, found)) }));
+  const { target, keys: listed, secretsReadable, valuesAction } = await onApp(invocation, project, command, async (arm, found) => ({ target: found, ...(await readDeployedListing(arm, found)) }));
+  const keys = withAddressRows(project, listed, null, unwrittenRow);
 
   if (invocation.json) {
     printJson(io, "env list", { ...appJson(target), stage: productionStage, scope: "production", keys, secretsReadable, notices: buildNotices });
@@ -384,7 +446,7 @@ async function listKeys(invocation: Invocation, command: EnvCommand): Promise<vo
   const width = Math.max(0, ...keys.map((key) => key.name.length)) + 2;
 
   const rows = keys.map((key) => {
-    const said = key.changedInAzure === true ? "changed in Azure" : key.writtenAt === null ? "" : `written by ${plain(key.writtenBy?.name ?? "")} ${ago(key.writtenAt, now)}`;
+    const said = saidOf(key, now);
 
     return `  ${plain(key.name).padEnd(width)}${said}`.trimEnd();
   });
@@ -419,7 +481,7 @@ async function listHeld(invocation: Invocation, project: EnvProject, command: En
 
     if (held.scope === "branch") await refuseUnknownBranch(arm, project.link, values, held.branch);
 
-    return { target: found, keys: await heldListing(values, found.app, held) };
+    return { target: found, keys: withAddressRows(project, await heldListing(values, found.app, held), held, (name) => ({ ...unwrittenRow(name), own: false })) };
   });
 
   if (invocation.json) {
@@ -432,11 +494,11 @@ async function listHeld(invocation: Invocation, project: EnvProject, command: En
 
   const now = io.clock.now();
   const width = Math.max(0, ...keys.map((key) => key.name.length)) + 2;
-  const sources = keys.map((key) => (held.scope !== "branch" ? "" : key.own ? `${plain(held.branch)}'s own` : "all Previews"));
+  const sources = keys.map((key) => (held.scope !== "branch" || key.addressOf !== undefined ? "" : key.own ? `${plain(held.branch)}'s own` : "all Previews"));
   const sourceWidth = Math.max(0, ...sources.map((source) => source.length)) + 2;
 
   const rows = keys.map((key, index) => {
-    const said = key.changedInAzure === true ? "changed in Azure" : key.writtenAt === null ? "" : `written by ${plain(key.writtenBy?.name ?? "")} ${ago(key.writtenAt, now)}`;
+    const said = saidOf(key, now);
     const source = held.scope === "branch" ? (sources[index] ?? "").padEnd(sourceWidth) : "";
 
     return `  ${plain(key.name).padEnd(width)}${source}${said}`.trimEnd();
@@ -464,6 +526,14 @@ export async function envSet(invocation: Invocation): Promise<void> {
     throw new AzineError("INVALID_ARGUMENTS", `azine env set takes no value as an argument: ${inline.split("=")[0] ?? ""}=… would land in shell history and the process list; nothing was written`, { hint: stdinHint });
   }
 
+  const address = addressFlag(invocation.values);
+
+  if (address !== undefined) {
+    await setAddress(invocation, named, address);
+
+    return;
+  }
+
   if (named.length > 0 && !invocation.interactive) {
     throw new AzineError("INVALID_ARGUMENTS", "azine env set asks for the keys named only at a terminal; off one it reads KEY=VALUE lines on stdin; nothing was written", { hint: stdinHint });
   }
@@ -481,14 +551,77 @@ export async function envSet(invocation: Invocation): Promise<void> {
   const project = await projectAt(invocation, "env set", place);
 
   refuseScopeFlag(invocation, project);
+  refuseAddressScope(project, named, place);
+  // Before a value is asked: a key named with other scopes than --scope's.
+  refuseRecordedScopes(invocation, project, named);
 
   const set = named.length > 0 ? await askValues(invocation, named) : parseEnvLines(await invocation.io.stdin());
 
   if (set.length === 0) throw new AzineError("INVALID_ARGUMENTS", "No KEY=VALUE lines on stdin; nothing was written", { hint: stdinHint });
 
+  refuseRecordedScopes(invocation, project, set.map((key) => key.name));
+  refuseAddressScope(project, set.map((key) => key.name), place);
+
   if (place.kind === "branch" && !invocation.interactive && set.some((key) => key.name === place.branch)) throw branchIsAKey(place.branch, "key");
 
   await applyScoped(invocation, project, "env set", { set, remove: [] }, place);
+}
+
+/**
+ * `azine env set KEY --address-of <app>`: the key holds the App's address,
+ * on production's App and on each running Preview, whose own App of that
+ * name it is; azine.json records which App, and every deploy keeps it so.
+ */
+async function setAddress(invocation: Invocation, keys: readonly string[], address: AppAddress): Promise<void> {
+  const place = envPlaceOf(invocation.values);
+  const project = await linkedProject(invocation, "env set");
+
+  refuseAddressSet(project, keys, address, place, invocation.values);
+
+  const set = Object.fromEntries(keys.map((key) => [key, address]));
+  const recorded = recordedScopes({ ...project, app: project.app === undefined ? undefined : { ...project.app, addresses: { ...project.app.addresses, ...set } } });
+
+  const outcome = await onApp(invocation, project, "env set", async (arm, target, deps, by) => {
+    const edit = { set: keys.map((name) => ({ name, value: "", plain: true as const })), remove: [] };
+    const previews = reachesPreviews(edit, place, recorded) ? await runningPreviews(arm, project.link, target.app) : [];
+    const { production, addressIn } = await workedOut(project, set, previews);
+    const values = production.map(({ name, address: value }) => ({ name, value, plain: true as const }));
+    const holder = await holderIdOf(arm, project.link);
+    const applying = applyScopedEdit(arm, deps, invocation.cloud, { production: target, holder, projectId: project.link.projectId, previews, scopes: recorded, addressIn }, { set: values, remove: [] }, place, by);
+
+    return { target, applied: await whileWorkingIf(invocation, applyingText(target), applying) };
+  });
+
+  const saved = await recordScopes(project, new Map(keys.map((key) => [key, recorded[key]])), { set, ended: [] });
+
+  await printScoped(invocation, project, { ...outcome, notices: [addressSetNotice(keys, address), ...saved] }, place);
+}
+
+/** The keys an edit names. */
+function editedNames(edit: EnvEdit): string[] {
+  return [...edit.set.map((key) => key.name), ...edit.remove];
+}
+
+/**
+ * The addresses a change with no scope flag ends, and the notice: a value
+ * given to such a key goes to production and Previews as any key's of
+ * these scopes; without the env holder, which keeps the Previews' value,
+ * to Production alone, with the notice saying so.
+ */
+async function endingAddresses(arm: ArmClient, project: EnvProject, edit: EnvEdit, place: EnvPlace): Promise<{ change: AddressChange; scopes: KeyScopes; notices: EnvNotice[] }> {
+  const ended = place.kind === "all" ? editedNames(edit).filter((name) => isAddress(project, name)) : [];
+
+  if (ended.length === 0) return { change: noAddressChange, scopes: {}, notices: [] };
+
+  const change = { set: {}, ended };
+  const notice = addressEndedNotice(project, ended);
+  const state = await holderState(arm, await holderIdOf(arm, project.link));
+
+  if (state !== "missing") return { change, scopes: Object.fromEntries(ended.map((name) => [name, [...scopesOf(recordedScopes(project), name)]])), notices: [notice] };
+
+  const set = ended.filter((name) => edit.set.some((key) => key.name === name));
+
+  return { change, scopes: sameScopes(ended, ["production"]), notices: [notice, ...(set.length === 0 || !keyScopesFor(project.app ?? {}).includes("preview") ? [] : [noHolderNotice(set, ["preview"])])] };
 }
 
 /** Each key's value, asked at the terminal and typed hidden. */
@@ -508,6 +641,8 @@ async function askValues(invocation: Invocation, keys: string[]): Promise<EnvVal
 export async function envRm(invocation: Invocation): Promise<void> {
   const place = envPlaceOf(invocation.values);
   const project = await projectAt(invocation, "env rm", place);
+
+  refuseAddressScope(project, invocation.positionals, place);
 
   await applyScoped(invocation, project, "env rm", { set: [], remove: invocation.positionals }, place);
 }
@@ -553,11 +688,14 @@ export async function envPush(invocation: Invocation): Promise<void> {
     return;
   }
 
-  const keys = pushedKeys(project, ticked);
+  refuseNamedAddress(project, flags.keys, "push");
+
+  // A key that stands for another App's address is every deploy's to set: neither the file's value nor Azure's is compared.
+  const keys = withoutAddresses(project, pushedKeys(project, ticked));
   const files = keys.map(({ name, value }) => ({ name, value }));
 
   const outcome = await onApp(invocation, project, "env push", async (arm, target, deps, by) => {
-    const azure = await whileWorking(io, `Reading ${target.name}'s env in Azure…`, readDeployedEnv(arm, target));
+    const azure = comparedEnv(project, await whileWorking(io, `Reading ${target.name}'s env in Azure…`, readDeployedEnv(arm, target)));
     // A key azine.json keeps off Production isn't production's to differ.
     const diff = await envDiff(azure, files.filter((key) => isOnProduction(recordedScopes(project), key.name)));
 
@@ -570,30 +708,35 @@ export async function envPush(invocation: Invocation): Promise<void> {
     const given = scopeFlag(invocation.values) ?? null;
     const grid = diff.add.length > 0 && given === null ? await gridColumns(arm, project) : { columns: askedColumns(project), noHolder: [], why: "missing" as const };
     const scopes = grid.noHolder.length > 0 ? { columns: [], recorded: recordedScopes(project), added: diff.add, given: ["production" as const] } : { columns: grid.columns, recorded: recordedScopes(project), added: diff.add, given };
-    const chosen = rows.length === 0 ? { ticked: [], scopes: {} } : await askPushKeys(invocation, rows, cancelled, scopes);
+    const chosen = rows.length === 0 ? { ticked: [], scopes: {}, leftOut: [] } : await askPushKeys(invocation, rows, cancelled, scopes);
 
     // A key added by --keys or --all isn't in the checklist: the scope grid asks it alone. Kept on purpose:
     // no other screen asks these keys where they apply, and a person at a terminal is asked rather than defaulted.
+    const leftOut = [...chosen.leftOut];
+
     const ask = async (added: string[]): Promise<NewKeyScopes> => {
       const alone = await askNewKeys(io, added.filter((name) => chosen.scopes[name] === undefined), grid, { confirm: "push" }, cancelled);
 
-      return { scopes: { ...chosen.scopes, ...alone.scopes }, notice: alone.notice };
+      leftOut.push(...alone.leftOut);
+
+      return { ...alone, scopes: { ...chosen.scopes, ...alone.scopes } };
     };
 
     const pushed = await pushScoped(invocation, project, { arm, target, deps, by, azure }, files, tickedPushChoices(diff, flags, asked, chosen.ticked), ask);
 
-    if (pushed === null) return { target, applied: "nothing ticked" as const };
+    if (pushed === null) return { target, applied: "nothing ticked" as const, leftOut };
 
     return { target, applied: pushed };
   });
 
   if (outcome.applied === null) io.stdout(inMargin("✓ Your files match Azure; nothing was sent.\n"));
+  else if (outcome.applied === "nothing ticked" && outcome.leftOut.length > 0) printLeftOut(io, outcome.leftOut);
   else if (outcome.applied === "nothing ticked") io.stdout(inMargin("Nothing ticked; nothing was written.\n"));
   else io.stdout(inMargin(describePush(outcome.applied, outcome.target.name)));
 }
 
-/** What a push wrote: production's App's change (null when the push changed nothing there), the values put on the env holder, and the notice of keys gone to Production alone. */
-type ScopedPush = { applied: EnvApplied | null; held: HeldWrite[]; notice: ReturnType<typeof scopeDefaultNotice> | null };
+/** What a push wrote: production's App's change (null when the push changed nothing there), the values put on the env holder, the notice of keys gone to Production alone, and what saving the keys' scopes has to say. */
+type ScopedPush = { applied: EnvApplied | null; held: HeldWrite[]; notice: ReturnType<typeof scopeDefaultNotice> | null; saved: LinkNotice[] };
 
 /** Where a push reads and writes: the ARM client, production's App, its deps, who writes, and the App's env as read. */
 type PushAt = { arm: ArmClient; target: DeployedApp; deps: ArmDeps; by: EnvWriter; azure: AzureEnv };
@@ -601,8 +744,11 @@ type PushAt = { arm: ArmClient; target: DeployedApp; deps: ArmDeps; by: EnvWrite
 /**
  * A push with each key's scopes: a key azine.json records
  * off Production stays off production's App; a new key gets its scopes
- * from `--scope`, else `ask` (a terminal's grid), else Production alone
- * with the notice, and azine.json records them; the values a key has for
+ * from `--scope`, else `ask` (a terminal's grid; one it gives none is
+ * left out: neither written nor recorded), else those azine.json records
+ * for it, else Production alone with the notice, and azine.json records
+ * them; a key selected with other scopes than `--scope`'s, or named and
+ * kept off Production, is refused before anything is written; the values a key has for
  * Preview or Development go on the env holder, which must be there:
  * NOT_DEPLOYED before anything is written when it isn't. A Function App's
  * keys take scopes too, a job's all but Preview. Null when nothing changes anywhere.
@@ -614,12 +760,28 @@ async function pushScoped(invocation: Invocation, project: EnvProject, at: PushA
   const onProduction = (name: string) => isOnProduction(recorded, name);
   // A key named with --keys that azine.json keeps off Production is left out, as the files' other such keys.
   const narrowed = (keys: EnvPushChoices["keys"], off: readonly string[]) => (keys === "all" && off.length === 0 ? keys : (keys === "all" ? files.map((key) => key.name) : keys).filter((name) => onProduction(name) && !off.includes(name)));
+  const flag = scopeFlag(invocation.values);
+  const selected = files.flatMap(({ name }) => (choices.keys === "all" || choices.keys.includes(name) ? [name] : []));
+  const appName = scopedApp(project).name;
+
+  // Named by --keys, or by --all with --scope: it would be left out without a word.
+  if (choices.keys !== "all" || flag !== undefined) refuseOffProduction(appName, selected, recorded);
+
   const first = await pushDiff(azure, files.filter((key) => onProduction(key.name)), { ...choices, keys: narrowed(choices.keys, []) }, written);
   const added = first.summary.add;
-  const flag = scopeFlag(invocation.values);
+
+  if (flag !== undefined) {
+    // --all takes the differences; a key named counts unchanged too, as --scope asks for it where it may have no value.
+    const taken = choices.keys === "all" ? [...added, ...first.summary.change] : selected;
+
+    refuseOtherScopes(appName, "push", taken.filter((name) => recorded[name] !== undefined || !added.includes(name)), recorded, flag);
+  }
+
   const answered = added.length === 0 || flag !== undefined || ask === null ? null : await ask(added);
-  const scopes: KeyScopes = added.length === 0 ? {} : flag !== undefined ? sameScopes(added, flag) : answered !== null ? answered.scopes : sameScopes(added, ["production"]);
-  const notice = added.length > 0 && flag === undefined && ask === null ? scopeDefaultNotice(added, "no-terminal", keyScopesFor(project.app ?? {})) : (answered?.notice ?? null);
+  const scopes: KeyScopes = added.length === 0 ? {} : flag !== undefined ? sameScopes(added, flag) : answered !== null ? answered.scopes : Object.fromEntries(added.map((name) => [name, [...scopesOf(recorded, name)]]));
+  const defaulted = flag === undefined && ask === null ? added.filter((name) => recorded[name] === undefined) : [];
+  const notice = defaulted.length > 0 ? scopeDefaultNotice(defaulted, "no-terminal", keyScopesFor(project.app ?? {})) : (answered?.notice ?? null);
+  // A key left out has no scopes here, so it is off Production too, and none of its values goes on the env holder.
   const off = added.filter((name) => !(scopes[name] ?? []).includes("production"));
   const push = off.length === 0 ? first : await pushDiff(azure, files.filter((key) => onProduction(key.name)), { ...choices, keys: narrowed(choices.keys, off) }, written);
   const values = (names: readonly string[]) => files.filter((key) => names.includes(key.name));
@@ -635,26 +797,31 @@ async function pushScoped(invocation: Invocation, project: EnvProject, at: PushA
 
   if (holder !== null && held.length > 0) await writeHolder(arm, holder.id, { set: held }, written, null);
 
-  if (added.length > 0) await recordScopes(project, new Map(Object.entries(scopes)));
+  const saved = added.length === 0 ? [] : await recordScopes(project, new Map(Object.entries(scopes)));
 
-  return { applied, held, notice };
+  return { applied, held, notice, saved };
+}
+
+/** The App's env as a push compares it with the files: without the keys that stand for another App's address, which its change leaves as they are. */
+function comparedEnv(project: EnvProject, azure: AzureEnv): AzureEnv {
+  return { ...azure, keys: withoutAddresses(project, azure.keys) };
 }
 
 /** Each key's scopes azine.json records for the App (`apps[].env`). */
 function recordedScopes(project: EnvProject): KeyScopes {
-  return project.app?.env ?? {};
+  return withAddressScopes(project, project.app?.env ?? {});
 }
 
 /** The env holder's ID in the Link's Preview group. */
-async function holderIdOf(link: Link): Promise<string> {
-  const group = linkedPreviewGroup(link);
+async function holderIdOf(arm: ArmClient, link: Link): Promise<string> {
+  const group = await linkedPreviewGroup(arm, link);
 
-  return envHolderId(group.subscription, group.name, link.projectId);
+  return envHolderId(arm, namingOf(link), { subscription: group.subscription, previewGroup: group.name });
 }
 
 /** The env holder's ID and values, once its GET finds it; NOT_DEPLOYED when it or the Preview group isn't there, nothing written (env commands never make them). */
 async function holderOf(arm: ArmClient, link: Link): Promise<{ id: string; held: HeldValue[] }> {
-  const id = await holderIdOf(link);
+  const id = await holderIdOf(arm, link);
   const held = await readHolder(arm, id, link.projectId);
 
   if (held === null) throw holderMissing(id);
@@ -662,11 +829,11 @@ async function holderOf(arm: ArmClient, link: Link): Promise<{ id: string; held:
   return { id, held };
 }
 
-/** azine.json with the App's keys' scopes recorded anew (`apps[].env`). */
-async function recordScopes(project: EnvProject, scopes: ScopesChange): Promise<void> {
+/** azine.json with the App's keys' scopes recorded anew (`apps[].env`), and the addresses that began or ended (`apps[].addresses`); what the write has to say. */
+async function recordScopes(project: EnvProject, scopes: ScopesChange, addresses: AddressChange = noAddressChange): Promise<LinkNotice[]> {
   const app = project.app;
 
-  if (app === undefined || scopes.size === 0) return;
+  if (app === undefined || (scopes.size === 0 && Object.keys(addresses.set).length + addresses.ended.length === 0)) return [];
 
   const env = (current: KeyScopes | undefined): KeyScopes | undefined => {
     const next: KeyScopes = { ...current };
@@ -679,9 +846,11 @@ async function recordScopes(project: EnvProject, scopes: ScopesChange): Promise<
     return Object.keys(next).length === 0 ? undefined : next;
   };
 
-  const apps = project.link.apps.map((entry) => (entry.name === app.name ? withFields(entry, { env: env(entry.env) }) : entry));
+  const apps = project.link.apps.map((entry) => (entry.name === app.name ? withFields(entry, { env: env(entry.env), addresses: changedAddresses(entry.addresses, addresses) }) : entry));
 
-  await writeLink(project.root, { ...project.link, apps }, project.formats);
+  const { notices } = await writeLink(project.root, { ...project.link, apps }, project.host);
+
+  return notices;
 }
 
 /** The App as a scope refusal names it. */
@@ -703,6 +872,29 @@ function refuseScopeFlag(invocation: Invocation, project: EnvProject): void {
   if (flag !== undefined) refuseMissingScopes(scopedApp(project), flag);
 }
 
+/** `env set --scope` for keys azine.json records with other scopes (refuseOtherScopes). */
+function refuseRecordedScopes(invocation: Invocation, project: EnvProject, names: readonly string[]): void {
+  const flag = scopeFlag(invocation.values);
+  const recorded = recordedScopes(project);
+
+  if (flag !== undefined) refuseOtherScopes(scopedApp(project).name, "set", names.filter((name) => recorded[name] !== undefined), recorded, flag);
+}
+
+/**
+ * The keys set at one scope that production's App has and azine.json
+ * doesn't name, a key made in the portal: Production's, so that recording
+ * the scope just written keeps Production beside it.
+ */
+async function standingScopes(arm: ArmClient, target: DeployedApp, names: readonly string[], recorded: KeyScopes): Promise<KeyScopes> {
+  const unrecorded = names.filter((name) => recorded[name] === undefined);
+
+  if (unrecorded.length === 0) return {};
+
+  const deployed = await readDeployedNames(arm, target);
+
+  return sameScopes(unrecorded.filter((name) => deployed.includes(name)), ["production"]);
+}
+
 /** `stage` in an env command's `--json`: production for production's App, the branch's Preview for one branch, null for the all-Previews and Development values, which no one Stage has. */
 async function stageJson(link: Link, place: EnvPlace): Promise<Stage | null> {
   if (place.kind === "all" || place.kind === "production") return productionStage;
@@ -717,16 +909,16 @@ function scopeJson(place: EnvPlace): "all" | EnvScope {
 
 /** The App's running Previews, as env writes them. */
 async function runningPreviews(arm: ArmClient, link: Link, app: string): Promise<RunningPreview[]> {
-  const found = await previewResources(arm, { projectId: link.projectId, groupId: linkedPreviewGroup(link).id }, app);
+  const found = await previewResources(arm, { projectId: link.projectId, groupId: (await linkedPreviewGroup(arm, link)).id }, app);
 
-  return found.map((resource) => ({ stage: resource.stage, target: { target: resource.target, id: resource.id, name: nameOf(resource.id), app } }));
+  return found.map((resource) => ({ stage: resource.stage, target: { target: resource.target, id: resource.id, name: nameOf(resource.id), app, projectId: link.projectId } }));
 }
 
 /** Whether a branch has values of its own on the holder or a Preview (of any App) in the Preview group: what a branch named with `--preview <branch>` needs. */
 async function branchKnown(arm: ArmClient, link: Link, held: readonly HeldValue[], branch: string): Promise<boolean> {
   if (held.some((value) => value.place.scope === "branch" && value.place.branch === branch)) return true;
 
-  const previews = await previewResources(arm, { projectId: link.projectId, groupId: linkedPreviewGroup(link).id }, null);
+  const previews = await previewResources(arm, { projectId: link.projectId, groupId: (await linkedPreviewGroup(arm, link)).id }, null);
 
   return previews.some((resource) => resource.stage.branch === branch);
 }
@@ -766,27 +958,28 @@ function branchIsAKey(branch: string, why: "key" | "no-preview"): AzineError {
       });
 }
 
-/** What a scoped `env set` or `env rm` did, and the notice of keys gone to Production alone. */
-type ScopedOutcome = { target: DeployedApp; applied: ScopedApplied; notice: ScopeDefaultNotice | null };
+/** What a scoped `env set` or `env rm` did, and its notices: keys gone to Production alone, an address begun or ended. */
+type ScopedOutcome = { target: DeployedApp; applied: ScopedApplied; notices: EnvNotice[] };
 
 /**
  * `env set` and `env rm` on the App's keys (a Container App's secrets, a
  * Function App's app settings), by scope: with no scope
  * flag every place each key applies, else the one scope. A key `env set` gives with no scopes yet gets them as an upload
  * does: `--scope`'s for every key azine.json has none for; at a terminal
- * the grid for those production's App doesn't have either; else
+ * the grid for those production's App doesn't have either, a key left with
+ * no scope there left out; else
  * Production alone, with the notice naming the keys the write added.
  * azine.json records the scopes once written.
  */
-async function applyScoped(invocation: Invocation, project: EnvProject, command: "env set" | "env rm", edit: EnvEdit, place: EnvPlace): Promise<void> {
+async function applyScoped(invocation: Invocation, project: EnvProject, command: "env set" | "env rm", wanted: EnvEdit, place: EnvPlace): Promise<void> {
   const { io } = invocation;
   const recorded = recordedScopes(project);
-  const unrecorded = command === "env set" && place.kind === "all" ? edit.set.map((key) => key.name).filter((name) => recorded[name] === undefined) : [];
+  const unrecorded = command === "env set" && place.kind === "all" ? wanted.set.map((key) => key.name).filter((name) => recorded[name] === undefined) : [];
   const flag = scopeFlag(invocation.values);
   const cancelled = new Cancelled("Cancelled.", "Nothing was written.");
 
   const outcome = await onApp(invocation, project, command, async (arm, target, deps, by) => {
-    const holder = await holderIdOf(project.link);
+    const holder = await holderIdOf(arm, project.link);
 
     // env rm needs a branch azine knows; off a terminal env set does too, so a key taken as the branch writes nothing.
     if (place.kind === "branch" && (command === "env rm" || !invocation.interactive)) {
@@ -805,19 +998,40 @@ async function applyScoped(invocation: Invocation, project: EnvProject, command:
     const [onProduction, grid] = asking ? await whileWorking(io, `Reading ${target.name}'s env in Azure…`, Promise.all([readDeployedEnv(arm, target).then((env) => env.keys.map((key) => key.name)), gridColumns(arm, project)])) : unread;
     const fresh = unrecorded.filter((name) => !onProduction.includes(name));
     const asked = grid !== null && fresh.length > 0 ? await askNewKeys(io, fresh, grid, { confirm: "set", app: project.app?.name }, cancelled) : null;
-    const chosen: KeyScopes = flag !== undefined ? sameScopes(unrecorded, flag) : (asked?.scopes ?? {});
-    const scopes: KeyScopes = { ...recorded, ...chosen };
+    const edit = editWithout(wanted, asked?.leftOut ?? []);
+
+    if (asked !== null && edit.set.length + edit.remove.length === 0) return { leftOut: asked.leftOut };
+
+    // Preview's or Development's value alone, by a scope flag or a --scope without prod: what production's App has already is Production's too.
+    const offProduction = place.kind === "preview" || place.kind === "development" || (flag !== undefined && !flag.includes("production"));
+    const standing = offProduction ? await standingScopes(arm, target, edit.set.map((key) => key.name), recorded) : {};
+
+    if (flag !== undefined) refuseOtherScopes(scopedApp(project).name, "set", Object.keys(standing), standing, flag);
+
+    const ending = await endingAddresses(arm, project, edit, place);
+    const chosen: KeyScopes = { ...(flag !== undefined ? sameScopes(unrecorded, flag) : asked?.scopes), ...ending.scopes };
+    const scopes: KeyScopes = { ...recorded, ...standing, ...chosen };
     const previews = reachesPreviews(edit, place, scopes) ? await runningPreviews(arm, project.link, target.app) : [];
-    const applying = applyScopedEdit(arm, deps, invocation.cloud, { production: target, holder, projectId: project.link.projectId, previews, scopes }, edit, place, by);
+    const { addressIn } = await workedOut(project, project.app?.addresses, previews);
+    const applying = applyScopedEdit(arm, deps, invocation.cloud, { production: target, holder, projectId: project.link.projectId, previews, scopes, addressIn }, edit, place, by);
     const applied = await whileWorkingIf(invocation, applyingText(target), applying);
     // Off a terminal with no --scope: the keys the write added anywhere went to Production alone.
     const defaulted = flag === undefined && !invocation.interactive ? unrecorded.filter((name) => applied.keys.add.includes(name)) : [];
 
-    return { target, applied, notice: defaulted.length === 0 ? (asked?.notice ?? null) : scopeDefaultNotice(defaulted, "no-terminal", keyScopesFor(project.app ?? {})), after: scopesAfter(edit, place, scopes, { ...chosen, ...sameScopes(defaulted, ["production"]) }) };
+    const notice = defaulted.length === 0 ? (asked?.notice ?? null) : scopeDefaultNotice(defaulted, "no-terminal", keyScopesFor(project.app ?? {}));
+
+    return { target, applied, notices: [...(notice === null ? [] : [notice]), ...ending.notices], addresses: ending.change, after: scopesAfter(edit, place, scopes, { ...chosen, ...sameScopes(defaulted, ["production"]) }) };
   });
 
-  await recordScopes(project, outcome.after);
-  await printScoped(invocation, project, outcome, place);
+  if ("leftOut" in outcome) {
+    printLeftOut(io, outcome.leftOut);
+
+    return;
+  }
+
+  const saved = await recordScopes(project, outcome.after, outcome.addresses);
+
+  await printScoped(invocation, project, { ...outcome, notices: [...outcome.notices, ...saved] }, place);
 }
 
 /** What a scoped `env set` or `env rm` prints with `--json`: the App, its Stage and scope, the keys by name, production's App's change, the env holder's keys by scope when there are any, each running Preview changed, and the notices. */
@@ -833,11 +1047,11 @@ type ScopedJson = ReturnType<typeof appJson> & EnvChangeSummary & {
 };
 
 /** Prints what a scoped change did, as `--json` or as a person reads it. */
-async function printScoped(invocation: Invocation, project: EnvProject, { target, applied, notice }: ScopedOutcome, place: EnvPlace): Promise<void> {
+async function printScoped(invocation: Invocation, project: EnvProject, { target, applied, notices: said }: ScopedOutcome, place: EnvPlace): Promise<void> {
   const { io } = invocation;
   const production = applied.production ?? nothingApplied;
   const written = applied.keys;
-  const notices: EnvNotice[] = [...(notice === null ? [] : [notice]), ...shellNameNotices([...written.add, ...written.change]), ...buildNotices];
+  const notices: EnvNotice[] = [...said, ...shellNameNotices([...written.add, ...written.change]), ...buildNotices];
 
   if (invocation.json) {
     const output: ScopedJson = { ...appJson(target), stage: await stageJson(project.link, place), scope: scopeJson(place), ...written, applied: production.applied, revision: production.revision, previews: [], notices: [] };
@@ -903,11 +1117,11 @@ function whileWorkingIf<T>(invocation: Invocation, text: string, work: Promise<T
   return invocation.interactive ? whileWorking(invocation.io, text, work) : work;
 }
 
-/** What a push did, as a person reads it: production's change, then the env holder's values, then the notice. */
+/** What a push did, as a person reads it: production's change, then the env holder's values, then the notices. */
 function describePush(pushed: ScopedPush, app: string): string {
   const heldNames = [...new Set(pushed.held.map((value) => value.name))];
   const heldLines = heldNames.length === 0 ? [] : [`✓ ${plural(heldNames.length, "key")} on the env holder · ${heldScopesText(pushed.held)}`, ...heldNames.map((name) => `    ${plain(name)}`)];
-  const notice = pushed.notice === null ? [] : [`  ! ${plain(pushed.notice.message)}`];
+  const notice = [...(pushed.notice === null ? [] : [pushed.notice]), ...pushed.saved].map(({ message }) => `  ! ${plain(message)}`);
 
   if (pushed.applied === null) return `${[...heldLines, ...notice].join("\n")}\n`;
 
@@ -945,8 +1159,10 @@ async function pushNamed(invocation: Invocation): Promise<void> {
 
   refuseScopeFlag(invocation, project);
 
-  const files = pushedKeys(project, read).map(({ name, value }) => ({ name, value }));
-  const { target, pushed } = await onApp(invocation, project, "env push", async (arm, found, deps, by) => ({ target: found, pushed: await pushScoped(invocation, project, { arm, target: found, deps, by, azure: await readDeployedEnv(arm, found) }, files, choices, null) }));
+  refuseNamedAddress(project, choices.keys, "push");
+
+  const files = withoutAddresses(project, pushedKeys(project, read)).map(({ name, value }) => ({ name, value }));
+  const { target, pushed } = await onApp(invocation, project, "env push", async (arm, found, deps, by) => ({ target: found, pushed: await pushScoped(invocation, project, { arm, target: found, deps, by, azure: comparedEnv(project, await readDeployedEnv(arm, found)) }, files, choices, null) }));
   const applied = pushed?.applied ?? nothingApplied;
   const held = pushed?.held ?? [];
   const notice = pushed?.notice ?? null;
@@ -955,7 +1171,7 @@ async function pushNamed(invocation: Invocation): Promise<void> {
     // held: the keys put on the env holder, by scope, there only when there are any.
     const heldJson = held.length === 0 ? {} : { held: { preview: held.flatMap((value) => (value.place.scope === "preview" ? [value.name] : [])), development: held.flatMap((value) => (value.place.scope === "development" ? [value.name] : [])) } };
 
-    const notices: EnvNotice[] = [...(notice === null ? [] : [notice]), ...appliedNotices(applied)];
+    const notices: EnvNotice[] = [...(notice === null ? [] : [notice]), ...(pushed?.saved ?? []), ...appliedNotices(applied)];
 
     printJson(invocation.io, "env push", { ...appJson(target), stage: productionStage, ...applied, ...heldJson, notices });
 
@@ -1009,9 +1225,13 @@ function pullScopeWords(scope: PullScope): string {
  */
 async function readPullSource(invocation: Invocation, project: EnvProject, scope: PullScope): Promise<{ target: DeployedApp; source: PullSource }> {
   return withApp(invocation, project, async (arm, target) => {
-    if (scope.scope === "production") return { target, source: await whileWorkingIf(invocation, `Reading ${target.name}'s env in Azure…`, readDeployedValues(arm, target)) };
+    if (scope.scope === "production") {
+      const source = await whileWorkingIf(invocation, `Reading ${target.name}'s env in Azure…`, readDeployedValues(arm, target));
 
-    const id = await holderIdOf(project.link);
+      return { target, source: { ...source, keys: withoutAddresses(project, source.keys) } };
+    }
+
+    const id = await holderIdOf(arm, project.link);
     const held = await whileWorkingIf(invocation, `Reading the ${pullScopeWords(scope)} values in Azure…`, readHolder(arm, id, project.link.projectId));
     const holder = nameOf(id);
 
@@ -1029,13 +1249,23 @@ async function readPullSource(invocation: Invocation, project: EnvProject, scope
       });
     }
 
-    return { target, source: { store: targetNamed(target.target).env.store, keys: pulledValues(held, target.app, scope).map((value) => ({ ...value, secret: null })) } };
+    // An address is no value for a file; a Development value, or a branch's own over the address, is.
+    const branchs = scope.scope === "branch" ? previewValues(held, target.app, scope.branch).own : [];
+    const values = pulledValues(held, target.app, scope).filter((value) => scope.scope === "development" || branchs.includes(value.name) || !isAddress(project, value.name));
+
+    return { target, source: { store: targetNamed(target.target).env.store, keys: values.map((value) => ({ ...value, secret: null })) } };
   });
 }
 
-/** Whether a file exists at `path`, relative to the folder. */
-async function fileExists(folder: string, path: string): Promise<boolean> {
-  return (await readIfThere(folder, path)) !== null;
+/** Why a pull can't make the file `path` typed for it: something is there already, or its folder isn't. Null when it can. */
+async function newFileProblem(cwd: string, path: string): Promise<string | null> {
+  const there = await stat(resolve(cwd, path)).catch(() => null);
+
+  if (there !== null) return there.isDirectory() ? `${plain(path)} is a folder; name a file` : `${plain(path)} exists too; name a file that doesn't`;
+
+  const folder = await stat(dirname(resolve(cwd, path))).catch(() => null);
+
+  return folder?.isDirectory() === true ? null : `There is no folder ${plain(dirname(path))}; name a file in one that is there`;
 }
 
 /** ENV_FILE_NOT_IGNORED for `file`: a value pulled would be one `git add` away from a commit. */
@@ -1100,7 +1330,7 @@ export async function envPull(invocation: Invocation): Promise<void> {
 
   // Where before what: the checklist compares with the file written into, a new one lacking every key.
   const update = local === null || flags.update ? "update" : await askExistingFile(invocation, pullFile, flags.keys === null, cancelled);
-  const file = update === "update" ? pullFile : await askNewFile(invocation, (path) => fileExists(io.cwd, path), cancelled);
+  const file = update === "update" ? pullFile : await askNewFile(invocation, (path) => newFileProblem(io.cwd, path), cancelled);
   const into = update === "update" ? local : null;
   const intoValues = into === null ? [] : parseEnvFiles([into]).keys;
   const chosen = flags.keys ?? (await askPullKeys(invocation, pullScopeWords(flags.scope), file, pullRows(envPullDiff(azure, into), intoValues, azure), cancelled));

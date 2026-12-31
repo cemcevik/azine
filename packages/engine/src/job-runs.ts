@@ -2,7 +2,7 @@
 // and reads its execution until it ends; `status` reads the last ones.
 // Executions are read at api-version 2026-07-01, the one whose `reason`
 // and `detailedStatus` say why a run ended (observed; at 2024-03-01 to
-// 2026-01-01 both are null). The engine function the dashboard calls too.
+// 2026-01-01 both are null).
 
 import { z } from "zod";
 
@@ -10,9 +10,11 @@ import { appObject } from "./app-object.ts";
 import { jobApiVersion } from "./arm/resources.ts";
 import { AzineError, whenRefused } from "./errors.ts";
 import { defaultJobTimeout } from "./job-spec.ts";
+import { readOwnApp } from "./settled-names.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { Clock } from "./deps.ts";
+import type { DeployedApp } from "./env-apply.ts";
 
 /** A run as azine reports it: Azure's seven execution states folded into three. */
 export const jobRunStates = ["Running", "Succeeded", "Failed"] as const;
@@ -113,6 +115,7 @@ export type JobToRun = { id: string; app: string; timeoutSeconds: number; contai
 
 /** A Job as `job run` reads it before starting it: paused or not (2026-07-01 only: observed), and its timeout. */
 const jobRead = z.object({
+  tags: z.record(z.string(), z.string()).nullish(),
   properties: z
     .object({
       runningState: z.string().nullish(),
@@ -138,11 +141,12 @@ function paused(app: string, id: string): AzineError {
 
 /**
  * Reads the job before its run: NOT_DEPLOYED when its Job doesn't exist
- * (azine.json has it, no deploy made it yet), the paused refusal when
+ * (azine.json has it, no deploy made it yet) or isn't the Project's, the paused refusal when
  * someone paused it in the portal; otherwise its timeout.
  */
-export async function jobToRun(arm: ArmClient, id: string, app: string): Promise<JobToRun> {
-  const found = await arm.get(id, jobApiVersion, jobRead);
+export async function jobToRun(arm: ArmClient, job: Pick<DeployedApp, "id" | "app" | "projectId">): Promise<JobToRun> {
+  const { id, app } = job;
+  const found = await readOwnApp(arm, job, jobApiVersion, jobRead);
 
   if (found === null) {
     throw new AzineError("NOT_DEPLOYED", `The Container Apps job ${app} doesn't exist yet: there is nothing to run until the job is deployed`, {

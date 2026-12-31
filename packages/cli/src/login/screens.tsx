@@ -5,8 +5,8 @@ import { Box, Text, useInput } from "ink";
 
 import { findCommand } from "../command.ts";
 import { hyperlink, showsLinks } from "../tui/links.ts";
-import { answerLabelWidth } from "../tui/questions.tsx";
-import { ask, ChoiceRows, Dim, Hints, Line, Pick, printLines, Styled, Type, useCancel, useHighlight, Waiting } from "../tui/look.tsx";
+import { answerLabelWidth, confirmOrBack } from "../tui/questions.tsx";
+import { ask, Cancelled, ChoiceRows, Dim, Hints, Line, Pick, printLines, Styled, Type, useCancel, useHighlight, Waiting } from "../tui/look.tsx";
 import { azSource } from "./az.ts";
 import { azdSource } from "./azd.ts";
 import { checkLogins, isTool, keep, listLogins, signIn, signOut, toolCommands, useLogin } from "./logins.ts";
@@ -494,6 +494,15 @@ async function toolState(invocation: Invocation, tool: "az" | "azd"): Promise<Lo
  * compute; the browser. azine never runs another tool's login.
  */
 async function signInPicker(invocation: Invocation, signInFor = machineWide): Promise<Login> {
+  for (;;) {
+    const login = await pickedSignIn(invocation, signInFor);
+
+    if (login !== null) return login;
+  }
+}
+
+/** One asking of the sign-in picker; null for az or azd picked while signed out, said on the screen, to be asked again with what they hold then. */
+async function pickedSignIn(invocation: Invocation, signInFor: SignInFor): Promise<Login | null> {
   const { io } = invocation;
   const [az, azd, azure] = await Promise.all([toolState(invocation, "az"), toolState(invocation, "azd"), onAzureCompute(io)]);
 
@@ -514,7 +523,9 @@ async function signInPicker(invocation: Invocation, signInFor = machineWide): Pr
     const state = way === "az" ? az : azd;
 
     if (state === null || state === "absent") {
-      throw new AzineError("AUTH_REQUIRED", `${way} is not signed in`, { hint: `run ${toolCommands[way].login}, then azine login again` });
+      printLines(io, <Line mark="failed">{`${way} is not signed in: run ${toolCommands[way].login} in another terminal, then pick it again`}</Line>);
+
+      return null;
     }
 
     if (signInFor.becomesInUse) await useLogin(invocation, state);
@@ -537,8 +548,18 @@ async function signInPicker(invocation: Invocation, signInFor = machineWide): Pr
   return login;
 }
 
-function question(invocation: Invocation, label: string, options: { secret?: boolean; hint?: string } = {}): Promise<string> {
+function question(invocation: Invocation, label: string, options: { secret?: boolean; hint?: string; initial?: string } = {}): Promise<string> {
   return ask<string>(invocation.io, (finish) => <Type label={label} finish={finish} {...options} />);
+}
+
+/** What the answers typed into a sign-in can get wrong: a file that can't be used, or an ID or credential that is turned down. Anything else ends the command. */
+const turnedDown = new Set(["INVALID_ARGUMENTS", "AUTH_FAILED", "AUTH_REQUIRED"]);
+
+/** Says why a sign-in with what was typed failed, so it is asked again; what no other answer puts right is thrown. */
+function sayTurnedDown(invocation: Invocation, cause: unknown): void {
+  if (!(cause instanceof AzineError) || !turnedDown.has(cause.code)) throw cause;
+
+  printLines(invocation.io, <Line mark="failed">{cause.message}</Line>);
 }
 
 /**
@@ -577,12 +598,33 @@ function checkServicePrincipal(invocation: Invocation, principal: { tenant: stri
   return signIn(invocation, servicePrincipalSource(invocation, principal));
 }
 
-/** Tenant, client ID, then the credential. */
+/** Tenant, client ID, then the credential; turned down, they are asked again, the IDs filled in. */
 async function servicePrincipalForm(invocation: Invocation): Promise<Login> {
-  const tenant = await question(invocation, "Tenant ID");
-  const clientId = await question(invocation, "Client ID");
+  let typed = { tenant: "", clientId: "" };
 
-  return checkServicePrincipal(invocation, { tenant, clientId, credential: await credentialQuestion(invocation) });
+  for (;;) {
+    const tenant = await question(invocation, "Tenant ID", { initial: typed.tenant });
+    const clientId = await question(invocation, "Client ID", { initial: typed.clientId });
+
+    typed = { tenant, clientId };
+
+    try {
+      return await checkServicePrincipal(invocation, { ...typed, credential: await credentialQuestion(invocation) });
+    } catch (cause) {
+      sayTurnedDown(invocation, cause);
+    }
+  }
+}
+
+/** A saved service principal's new credential, asked again until Entra takes one. */
+async function newCredential(invocation: Invocation, principal: { tenant: string; clientId: string }): Promise<Login> {
+  for (;;) {
+    try {
+      return await checkServicePrincipal(invocation, { ...principal, credential: await credentialQuestion(invocation) });
+    } catch (cause) {
+      sayTurnedDown(invocation, cause);
+    }
+  }
 }
 
 /**
@@ -597,8 +639,7 @@ async function replaceCredential(invocation: Invocation, entry: Listed): Promise
 
   printLines(invocation.io, <Line mark="step">{`New credential for ${saved.clientId}`}</Line>);
 
-  const credential = await credentialQuestion(invocation);
-  const login = await checkServicePrincipal(invocation, { tenant: saved.tenant, clientId: saved.clientId, credential });
+  const login = await newCredential(invocation, { tenant: saved.tenant, clientId: saved.clientId });
 
   printLines(
     invocation.io,
@@ -622,9 +663,20 @@ async function managedIdentityForm(invocation: Invocation): Promise<Login> {
     />
   ));
 
-  const clientId = which === "user" ? await question(invocation, "Client ID") : undefined;
+  if (which === "system") return signIn(invocation, managedIdentitySource(invocation.cloud, undefined, invocation.io));
 
-  return signIn(invocation, managedIdentitySource(invocation.cloud, clientId, invocation.io));
+  let typed = "";
+
+  // An identity this machine doesn't have is asked for again.
+  for (;;) {
+    typed = await question(invocation, "Client ID", { initial: typed });
+
+    try {
+      return await signIn(invocation, managedIdentitySource(invocation.cloud, typed, invocation.io));
+    } catch (cause) {
+      sayTurnedDown(invocation, cause);
+    }
+  }
 }
 
 /** Why a Project's login can't go on: shown before the logins that can. */
@@ -637,6 +689,24 @@ export function explainTurnedDown(invocation: Invocation, why: string, others: b
       <Line> </Line>
     </Box>,
   );
+}
+
+/**
+ * Whether to make `login`, another of az's sign-ins, az's default with
+ * `command`: asked each time, since every tool that uses az follows it.
+ * No and esc go back to the logins.
+ */
+export async function askToSwitchAz(invocation: Invocation, login: Login, command: string): Promise<boolean> {
+  printLines(
+    invocation.io,
+    <Box flexDirection="column">
+      <Line mark="notice">{`${login.account} isn't the sign-in az uses by default. azine can switch az to it:`}</Line>
+      <Line>{<Dim>{command}</Dim>}</Line>
+      <Line>{<Dim>Everything on this machine that uses az then runs as this sign-in.</Dim>}</Line>
+    </Box>,
+  );
+
+  return confirmOrBack(invocation.io, `Switch az to ${login.account}?`, new Cancelled("Cancelled.", "az wasn't switched."));
 }
 
 /** `azine login --device-code` on a terminal: straight to a code on another device, without asking first. */

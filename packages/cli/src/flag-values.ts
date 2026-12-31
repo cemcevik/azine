@@ -21,7 +21,7 @@ export function stringValues(values: FlagValues, name: string): string[] {
  * For a command line that names none of the command's positionals, when a
  * flag whose value may follow it spaced (`--preview [branch]`) took a word:
  * that it took it, and the line that works, as INVALID_ARGUMENTS says it
- * (`env set --preview KEY` once read KEY as the branch). azine
+ * (`env set --preview KEY` reads KEY as the branch). azine
  * never guesses the word was meant as a positional. Undefined otherwise.
  */
 export function tookPositional(command: CommandDefinition, values: FlagValues): string | undefined {

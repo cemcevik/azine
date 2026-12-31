@@ -6,7 +6,7 @@ import { nameOf, roleAssignment, within } from "./arm/resources.ts";
 import { AzineError } from "./errors.ts";
 import { isLoginGrant } from "./plan.ts";
 import { assignmentScope, grantRefused } from "./role-refusal.ts";
-import { builtInRole, builtInRoleById, repositoryAction, repositoryReadActions, repositoryWriteAndDeleteActions, shortRoleName } from "./roles.ts";
+import { builtInRole, builtInRoleById, repositoryAction, repositoryReadActions, repositoryWriteAndDeleteActions } from "./roles.ts";
 
 import type { ArmClient, LoginPrincipal } from "./arm/client.ts";
 import type { RoleAssignmentBody } from "./arm/resources.ts";
@@ -19,7 +19,7 @@ import type { Operation } from "./next-step.ts";
 // makes starts in ABAC mode, where only repository roles give pulls, pushes
 // and deletes, each narrowed by a condition to the repositories under one
 // prefix; a registry someone else made keeps whichever mode it is in, and
-// in the classic one today's registry-wide roles still apply. Which roles a
+// in the classic one the registry-wide roles apply. Which roles a
 // principal needs is decided here by the registry's mode as Azure answers
 // it, never by who made it. Every answer was observed on Azure on
 // 2026-11-29. Data and functions, and the writes giving those roles.
@@ -196,11 +196,6 @@ export async function grantId(scope: string, principal: string, grant: RegistryG
   return `${scope}/providers/Microsoft.Authorization/roleAssignments/${await stableGuid(`${scope}|${principal}|${grant.role.id}`.toLowerCase())}`;
 }
 
-/** A grant's row in a Plan: its role's short name (`shortRoleName`). */
-export function grantRowName(grant: RegistryGrant): string {
-  return shortRoleName(grant.role.name);
-}
-
 /** A repository condition's fields on an assignment's body. */
 export function conditionOf(assignment: PlanItem): { condition?: string; conditionVersion?: string } {
   const condition = assignment.grant?.condition;
@@ -213,7 +208,7 @@ export async function putGrant(arm: ArmClient, assignment: PlanItem, properties:
   await arm.put(assignment.id, apiVersions.roleAssignment, { properties }, roleAssignment).catch((error: Error) => {
     if (error instanceof AzineError && error.details?.azureCode === "RoleAssignmentExists") return;
 
-    // The role's full name, as the portal and needed[] show it; a row named by it shortens it (grantRowName).
+    // The role's full name, as the portal, a Plan's rows and needed[] show it.
     const role = builtInRoleById(assignment.grant?.role ?? "")?.name ?? assignment.name;
 
     throw grantRefused(error, { role, principal, scope: assignmentScope(assignment.id), operation: "deploy" });

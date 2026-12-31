@@ -1,8 +1,9 @@
 import {
-  ArmClient,
-  AzineError,
   apiVersions,
   appAmong,
+  ArmClient,
+  awaitsRegion,
+  AzineError,
   canCreateResourceGroups,
   cantMakeGroups,
   checkAddressRange,
@@ -16,7 +17,13 @@ import {
   madeByAzine,
   managedEnvironment,
   nameRules,
+  networkApiVersion,
+  olderWorkspaceName,
+  previewGroupChoice,
   proposedAddressRange,
+  proposedNameChoice,
+  readEnvironmentById,
+  readNamedRegistry,
   readRegistryById,
   regionOptions,
   registry,
@@ -24,14 +31,13 @@ import {
   registryName,
   registryZoneName,
   resourceGroup,
+  sameId,
   stagedFor,
   stagingRegistryId,
-  networkApiVersion,
-  projectVnetId,
-  sameId,
   virtualNetwork,
-  vnetIdFor,
+  vnetIds,
   vnetOfSubnet,
+  workspaceChoice,
   zoneClash,
 } from "@azine/engine";
 import { z } from "zod";
@@ -41,15 +47,15 @@ import { armDeps } from "./deps.ts";
 import { lastUsed } from "./machine-state.ts";
 import { visibleSubscriptions } from "./login/project.ts";
 import { Dim } from "./tui/look.tsx";
-import { environmentIdOf, environmentIdParts, plural, previewGroup, nameOf } from "@azine/engine";
+import { environmentIdOf, environmentIdParts, plural, nameOf } from "@azine/engine";
 import { AnswerLine } from "./tui/questions.tsx";
 import { sources, someContainerApp, someFunctionApp, regionNames } from "./deploy-screens.tsx";
 
 import type { Invocation } from "./cli.ts";
 import type { NameCheck, NamePrompt, PickRow, Prompt, Question, Settled } from "./tui/questions.tsx";
-import type { Tags, ZoneClash } from "@azine/engine";
+import type { Tags, ZoneClash, Naming } from "@azine/engine";
 import type { ReactNode } from "react";
-import type { FirstDeployAnswers, NetworkAsked, FirstDeployStart } from "./deploy-screens.tsx";
+import type { FirstDeployAnswers, NetworkAsked, FirstDeployStart, ProjectAnswers } from "./deploy-screens.tsx";
 
 // The first deploy's Azure questions: the account,
 // subscription, resource group, Environment, region, registry, private
@@ -96,6 +102,15 @@ function ruleProblem(choice: "resource-group" | "environment" | "registry", name
 
 const exists = "already exists here: pick it from the list instead";
 
+/** The name a new resource's prompt starts with: azine's proposal, or the one with the hash when `taken` says something has it; none in an older Project. */
+async function prefilled(naming: Naming, choice: "resource-group" | "environment" | "registry", taken: (name: string) => boolean | Promise<boolean>): Promise<Pick<NamePrompt<FirstDeployAnswers>, "initial" | "replaceOnType">> {
+  const proposed = await proposedNameChoice(naming, choice);
+
+  if (proposed === null) return {};
+
+  return { initial: proposed.taken !== null && (await taken(proposed.name)) ? proposed.taken : proposed.name, replaceOnType: true };
+}
+
 /** `existing groups: a, b, c, d, e, and 5 more`, the names to match the house style to. */
 function existingHint(label: string, names: string[]): string | undefined {
   if (names.length === 0) return undefined;
@@ -141,19 +156,26 @@ export function accountQuestion(invocation: Invocation, start: FirstDeployStart)
       const seen = await Promise.all(start.logins.map((login) => visibleSubscriptions(invocation, login).then((ids) => ids.length, () => null)));
       const ordered = start.logins.map((login, index) => ({ login, seen: seen[index] ?? null })).toSorted((a, b) => Number(b.login.id === start.inUse) - Number(a.login.id === start.inUse));
 
-      const rows = ordered.map(({ login, seen: count }): PickRow<FirstDeployAnswers> => ({
-        key: login.id,
-        label: login.account,
-        detail: `${sources[login.source]} · ${count === null ? "can't list its subscriptions" : `sees ${plural(count, "subscription")}`}`,
-        tag: login.id === start.inUse ? "in use" : undefined,
-        tagHue: "green",
-        choose: () => ({
-          answers: { ...answers, login, arm: new ArmClient(armDeps(invocation, login.credential), invocation.cloud) },
-          line: <AnswerLine label="Account" value={login.account} note={`${sources[login.source]} · remembered for this Project`} />,
-        }),
-      }));
+      const someSee = ordered.some((entry) => entry.seen !== 0);
 
-      return { pick: { title: "Which login should this Project use?", subtitle: `${start.logins.length} logins on this machine · what you see next depends on it`, rows } };
+      const rows = ordered.map(({ login, seen: count }): PickRow<FirstDeployAnswers> => {
+        const look = { key: login.id, label: login.account, tag: login.id === start.inUse ? "in use" : undefined, tagHue: "green" as const };
+
+        // A login that sees no subscription has nothing to deploy to: only its row is greyed out, while another one has.
+        if (count === 0 && someSee) return { ...look, detail: sources[login.source], refused: "sees no subscription" };
+
+        return {
+          ...look,
+          detail: sources[login.source],
+          count: count === null ? "can't list its subscriptions" : `sees ${plural(count, "subscription")}`,
+          choose: () => ({
+            answers: { ...answers, login, arm: new ArmClient(armDeps(invocation, login.credential), invocation.cloud) },
+            line: <AnswerLine label="Account" value={login.account} note={`${sources[login.source]} · remembered for this Project`} />,
+          }),
+        };
+      });
+
+      return { pick: { title: "Which login should this Project use?", subtitle: `${start.logins.length} logins on this machine${start.choices.subscription === undefined ? "" : " see the subscription"} · what you see next depends on it`, rows } };
     },
   };
 }
@@ -216,8 +238,10 @@ export function groupQuestion(start: FirstDeployStart): Question<FirstDeployAnsw
         canCreateResourceGroups(answers.arm, subscription),
       ]);
 
-      // `<group>-preview` beside `<group>` is the Previews' group (`previewGroup`), as a platform team hands the two out: never offered for production (left out, not greyed out).
-      const previewGroups = new Set(groups.map((group) => previewGroup({ subscription, resourceGroup: group.name }).name.toLowerCase()));
+      // `<group>-preview` beside `<group>` is the Previews' group, as a platform team hands the two out, and so is the one azine names after the Project: never offered for production (left out, not greyed out).
+      const named = start.naming(answers);
+      const own = awaitsRegion(named, "resourceGroup") ? [] : [(await previewGroupChoice(named, "")).name.toLowerCase()];
+      const previewGroups = new Set([...own, ...groups.map((group) => `${group.name}-preview`.toLowerCase())]);
       const sorted = groups.toSorted((a, b) => a.name.localeCompare(b.name, "en"));
       const offered = sorted.filter((group) => !previewGroups.has(group.name.toLowerCase()));
 
@@ -240,12 +264,15 @@ export function groupQuestion(start: FirstDeployStart): Question<FirstDeployAnsw
         return { auto: settle(given, existing, `${existing ? "existing" : "new"} · ${fromFlag("resource-group")}`) };
       }
 
+      const groupThere = (name: string) => sorted.some((group) => group.name.toLowerCase() === name.toLowerCase());
+
       const prompt: NamePrompt<FirstDeployAnswers> = {
+        ...(await prefilled(start.naming(answers), "resource-group", groupThere)),
         title: "Name for the new resource group",
         subtitle: `in ${answers.subscriptionName ?? subscription}`,
         hint: existingHint("existing groups", sorted.map((group) => group.name)),
         check: (name) => {
-          const problem = ruleProblem("resource-group", name) ?? (sorted.some((group) => group.name.toLowerCase() === name.toLowerCase()) ? exists : null);
+          const problem = ruleProblem("resource-group", name) ?? (groupThere(name) ? exists : null);
 
           return Promise.resolve(problem === null ? { ok: true, message: "✓ free in this subscription" } : { ok: false, message: problem });
         },
@@ -295,6 +322,62 @@ export function groupQuestion(start: FirstDeployStart): Question<FirstDeployAnsw
   };
 }
 
+/** An Environment or registry a flag names by its ID, as read; or why it can't be used, beside its question asked again. */
+type GivenById<T> = { found: T; why?: undefined } | { found: null; why: string };
+
+/** `read`, the resource `what` at `id`: refused for the ID itself, why, where the question is asked again; any other refusal, and each without that, throws. */
+async function givenById<T>(start: Pick<FirstDeployStart, "asksAgain">, what: "Environment" | "registry", id: string, read: Promise<T>): Promise<GivenById<T>> {
+  try {
+    return { found: await read };
+  } catch (error) {
+    const why = start.asksAgain && error instanceof AzineError ? unusable(what, id, error) : null;
+
+    if (why === null) throw error;
+
+    return { found: null, why };
+  }
+}
+
+/** Why the ID a flag gave can't be used, short enough to stand beside the question; null for an error that isn't about the ID. */
+function unusable(what: "Environment" | "registry", id: string, error: AzineError): string | null {
+  const named = `${nameOf(id)} in ${groupNameOf(id)}`;
+
+  if (error.code === "ENVIRONMENT_NOT_FOUND") return `there is no ${what} ${named}`;
+
+  // Azure answers the same for a registry that isn't there and for one in a subscription the login has no role in.
+  if (error.code === "REGISTRY_NOT_FOUND") return `there is no ${what} ${named} that this login can see`;
+
+  if (error.code === "PERMISSION_DENIED") return `this login can't read ${named}`;
+
+  if (error.code === "RESOURCE_GROUP_DELETING") return `${named} is being deleted with its resource group`;
+
+  if (error.code === "INVALID_ARGUMENTS") return `${named} is in another subscription`;
+
+  return null;
+}
+
+/** The Environment `--environment` names by its ID, read; null for a name, or no flag. */
+async function environmentGiven(start: Pick<FirstDeployStart, "asksAgain" | "choices">, arm: ArmClient, subscription: string): Promise<GivenById<z.infer<typeof managedEnvironment>> | null> {
+  const id = start.choices.environment;
+
+  return id === undefined || environmentIdParts(id) === null ? null : givenById(start, "Environment", id, readEnvironmentById(arm, id, subscription));
+}
+
+/** The registry `--registry` names by its ID, read; null for a name, or no flag. */
+async function registryGiven(start: Pick<FirstDeployStart, "asksAgain" | "choices">, arm: ArmClient): Promise<GivenById<z.infer<typeof registry>> | null> {
+  const id = start.choices.registry;
+
+  return id === undefined || registryIdParts(id) === null ? null : givenById(start, "registry", id, readNamedRegistry(arm, id));
+}
+
+/** Whether the Environment and registry the flags name by ID can be used: with one that can't, flags that answer everything still leave its question to ask. */
+export async function givenIdsHold(choices: FirstDeployStart["choices"], arm: ArmClient): Promise<boolean> {
+  const start = { asksAgain: true, choices };
+  const given = await Promise.all([environmentGiven(start, arm, choices.subscription ?? ""), registryGiven(start, arm)]);
+
+  return given.every((entry) => entry?.why === undefined);
+}
+
 const access = { public: "reachable from the internet", private: "only inside its virtual network" } as const;
 
 export function environmentQuestion(start: FirstDeployStart): Question<FirstDeployAnswers> {
@@ -306,13 +389,15 @@ export function environmentQuestion(start: FirstDeployStart): Question<FirstDepl
       const group = answers.choices["resource-group"] ?? "";
       const scope = `/subscriptions/${subscription}/resourceGroups/${group}`;
 
-      const [environments, apps] =
-        answers.groupExists === true
-          ? await Promise.all([
-              answers.arm.list(`${scope}/providers/Microsoft.App/managedEnvironments`, apiVersions.environment, managedEnvironment),
-              answers.arm.list(`/subscriptions/${subscription}/providers/Microsoft.App/containerApps`, apiVersions.containerApp, containerApp),
-            ])
-          : [[], []];
+      // By its full ID it is an existing one, in this group or another: read where the ID says, whether or not the deploy's group exists yet.
+      const read = await environmentGiven(start, answers.arm, subscription);
+      const byId = read?.found ?? null;
+      const given = read?.why === undefined ? start.choices.environment : undefined;
+
+      const [environments, apps] = await Promise.all([
+        answers.groupExists === true ? answers.arm.list(`${scope}/providers/Microsoft.App/managedEnvironments`, apiVersions.environment, managedEnvironment) : [],
+        answers.groupExists === true || byId !== null ? answers.arm.list(`/subscriptions/${subscription}/providers/Microsoft.App/containerApps`, apiVersions.containerApp, containerApp) : [],
+      ]);
 
       const sorted = environments.toSorted((a, b) => a.name.localeCompare(b.name, "en"));
       const regionOf = (name: string) => answers.regionNames.get(name) ?? name;
@@ -338,26 +423,32 @@ export function environmentQuestion(start: FirstDeployStart): Question<FirstDepl
         return { answers: next, line: <AnswerLine label="Environment" value={name} note={note} /> };
       };
 
-      const given = start.choices.environment;
-      const found = given === undefined ? undefined : sorted.find((entry) => entry.name.toLowerCase() === given.toLowerCase());
+      const found = given === undefined ? undefined : byId ?? sorted.find((entry) => entry.name.toLowerCase() === given.toLowerCase());
 
       if (given !== undefined) return { auto: settle(given, `${found === undefined ? "new" : "existing"} · ${fromFlag("environment")}`, madeFor(found?.tags, apps), found) };
 
+      const naming = start.naming(answers);
+      const workspace = naming.older ? null : (await workspaceChoice(naming, "")).name;
+      const workspaceOf = (name: string) => workspace ?? olderWorkspaceName(name);
+
+      const environmentThere = (name: string) => sorted.some((entry) => entry.name === name);
+
       const prompt: NamePrompt<FirstDeployAnswers> = {
+        ...(await prefilled(naming, "environment", environmentThere)),
         title: "Name for the new Container Apps Environment",
         subtitle: `public · in ${group}`,
         rule: nameRules.environment.description,
         lowercase: true,
         hint: existingHint("existing Environments", sorted.map((entry) => entry.name)),
         check: (name) => {
-          const problem = ruleProblem("environment", name) ?? (sorted.some((entry) => entry.name === name) ? exists : null);
+          const problem = ruleProblem("environment", name) ?? (environmentThere(name) ? exists : null);
 
-          return Promise.resolve(problem === null ? { ok: true, message: `✓ free · Log Analytics will be ${name}-logs` } : { ok: false, message: problem });
+          return Promise.resolve(problem === null ? { ok: true, message: `✓ free · Log Analytics will be ${workspaceOf(name)}` } : { ok: false, message: problem });
         },
-        answer: (name) => settle(name, `new · public · Log Analytics ${name}-logs`, null),
+        answer: (name) => settle(name, `new · public · Log Analytics ${workspaceOf(name)}`, null),
       };
 
-      if (sorted.length === 0) return { name: prompt };
+      if (sorted.length === 0) return { name: read?.why === undefined ? prompt : { ...prompt, subtitle: read.why } };
 
       const appCount = (id: string) => apps.filter((app) => (app.properties?.environmentId ?? app.properties?.managedEnvironmentId ?? "").toLowerCase() === id.toLowerCase()).length;
 
@@ -380,7 +471,8 @@ export function environmentQuestion(start: FirstDeployStart): Question<FirstDepl
           return {
             key: entry.id,
             label: entry.name,
-            detail: `${regionOf(entry.location)} · ${kind} · ${plural(appCount(entry.id), "app")}`,
+            detail: `${regionOf(entry.location)} · ${kind}`,
+            count: plural(appCount(entry.id), "app"),
             tag: ownerTag(maker),
             aside: (
               <>
@@ -394,16 +486,16 @@ export function environmentQuestion(start: FirstDeployStart): Question<FirstDepl
         }),
       ];
 
-      return { pick: { title: "Container Apps Environment", subtitle: `in ${group}`, rows } };
+      return { pick: { title: "Container Apps Environment", subtitle: read?.why ?? `in ${group}`, rows } };
     },
   };
 }
 
-/** The VNet a linked Functions-only Project got (`vnet-<hash8>`), or null when it has none. */
+/** The VNet a linked Functions-only Project got, or null when it has none. */
 async function linkedFunctionsVnet(start: FirstDeployStart, answers: FirstDeployAnswers, scope: string): Promise<{ id: string; name: string } | null> {
   if (start.linkedNetwork !== "vnet" || start.projectId === undefined || answers.groupExists !== true) return null;
 
-  const found = await answers.arm.get(await projectVnetId(scope, start.projectId), networkApiVersion, virtualNetwork);
+  const found = await answers.arm.get((await vnetIds(answers.arm, start.naming(answers), { groupId: scope, environmentId: null })).project, networkApiVersion, virtualNetwork);
 
   return found === null ? null : { id: found.id, name: found.name };
 }
@@ -429,51 +521,77 @@ export function regionQuestion(invocation: Invocation, start: FirstDeployStart):
     readingFor: (answers) => (someFunctionApp(start, answers) ? "Reading where Azure Functions runs…" : "Reading where Container Apps runs…"),
     async ask(answers) {
       const subscription = answers.choices.subscription ?? "";
-      const withFunctions = someFunctionApp(start, answers);
       const regionOf = (name: string) => answers.regionNames.get(name) ?? name;
       const line = (name: string, note?: string) => <AnswerLine label="Region" value={regionOf(name)} note={note} />;
 
       // An existing Environment, else an existing group, decides the region.
       const fixed = await environmentRegion(answers);
 
-      if (fixed !== null) return { auto: { answers, line: line(fixed, `from ${answers.choices.environment ?? ""}`) } };
+      if (fixed !== null) {
+        // One asked before the resource group gives way: an Environment is where it is.
+        const { region: _asked, ...others } = answers;
+
+        return { auto: { answers: { ...others, namesRegion: fixed }, line: line(fixed, `from ${nameOf(answers.choices.environment ?? "")}`) } };
+      }
+
+      if (answers.region !== undefined) return { auto: { answers, line: null } };
 
       if (answers.groupExists === true) {
         const group = await answers.arm.get(`/subscriptions/${subscription}/resourceGroups/${answers.choices["resource-group"] ?? ""}`, apiVersions.resourceGroup, resourceGroup);
 
-        if (group !== null) return { auto: { answers, line: line(group.location.toLowerCase().replaceAll(" ", ""), `from ${group.name}`) } };
+        if (group !== null) {
+          const region = group.location.toLowerCase().replaceAll(" ", "");
+
+          return { auto: { answers: { ...answers, namesRegion: region }, line: line(region, `from ${group.name}`) } };
+        }
       }
 
       // --region stays the flag's answer: the Plan reports it as one.
       if (start.regionFlag !== undefined) return { auto: { answers, line: line(start.regionFlag, fromFlag("region")) } };
 
-      const { regions, restricted } = await regionOptions(answers.arm, subscription, withFunctions);
-      const last = (await lastUsed(invocation.io.configFolder, answers.login.account)).region;
-      const near = start.timeZone.region;
-      const top = [last, near].filter((name, index, all): name is string => name !== undefined && all.indexOf(name) === index && regions.some((region) => region.name === name));
-      const ordered = [...top.flatMap((name) => regions.filter((region) => region.name === name)), ...regions.filter((region) => !top.includes(region.name))];
-      const nearTag = `nearest to your time zone (${start.timeZone.name})`;
-      const tagOf = (name: string) => [...(name === last ? ["last used"] : []), ...(name === near ? [nearTag] : [])].join(" · ");
-
-      const rows = ordered.map((region): PickRow<FirstDeployAnswers> => {
-        const tag = tagOf(region.name);
-
-        return {
-          key: region.name,
-          label: region.displayName,
-          detail: region.name,
-          tag: tag === "" ? undefined : tag,
-          tagHue: "green",
-          choose: () => ({ answers: { ...answers, region: region.name }, line: <AnswerLine label="Region" value={region.displayName} /> }),
-        };
-      });
-
-      const services = withFunctions ? "Azure Functions (Flex Consumption) and Container Apps" : "Container Apps";
-      const count = restricted ? `${plural(regions.length, "region")} allowed by your subscription's policy that run ${services}` : `${plural(regions.length, "region")} where ${services} ${withFunctions ? "run" : "runs"}`;
-
-      return { pick: { title: "Region", subtitle: count, rows } };
+      return pickRegion(invocation, start, answers);
     },
   };
+}
+
+/**
+ * The region question ahead of the resource group's, for a new Project
+ * whose resource group's or Environment's name has the region in it. Asked
+ * in full: nothing there decides it yet.
+ */
+export function firstRegionQuestion(invocation: Invocation, start: FirstDeployStart): Question<FirstDeployAnswers> {
+  return { ...regionQuestion(invocation, start), id: "region-first", ask: (answers) => pickRegion(invocation, start, answers) };
+}
+
+/** The regions to pick from: the last used and the one nearest the time zone first. */
+async function pickRegion(invocation: Invocation, start: FirstDeployStart, answers: FirstDeployAnswers): Promise<Prompt<FirstDeployAnswers>> {
+  const subscription = answers.choices.subscription ?? "";
+  const withFunctions = someFunctionApp(start, answers);
+  const { regions, restricted } = await regionOptions(answers.arm, subscription, withFunctions);
+  const last = (await lastUsed(invocation.io.configFolder, answers.login.account)).region;
+  const near = start.timeZone.region;
+  const top = [last, near].filter((name, index, all): name is string => name !== undefined && all.indexOf(name) === index && regions.some((region) => region.name === name));
+  const ordered = [...top.flatMap((name) => regions.filter((region) => region.name === name)), ...regions.filter((region) => !top.includes(region.name))];
+  const nearTag = `nearest to your time zone (${start.timeZone.name})`;
+  const tagOf = (name: string) => [...(name === last ? ["last used"] : []), ...(name === near ? [nearTag] : [])].join(" · ");
+
+  const rows = ordered.map((region): PickRow<FirstDeployAnswers> => {
+    const tag = tagOf(region.name);
+
+    return {
+      key: region.name,
+      label: region.displayName,
+      detail: region.name,
+      tag: tag === "" ? undefined : tag,
+      tagHue: "green",
+      choose: () => ({ answers: { ...answers, region: region.name, namesRegion: region.name }, line: <AnswerLine label="Region" value={region.displayName} /> }),
+    };
+  });
+
+  const services = withFunctions ? "Azure Functions (Flex Consumption) and Container Apps" : "Container Apps";
+  const count = restricted ? `${plural(regions.length, "region")} allowed by your subscription's policy that run ${services}` : `${plural(regions.length, "region")} where ${services} ${withFunctions ? "run" : "runs"}`;
+
+  return { pick: { title: "Region", subtitle: count, rows } };
 }
 
 /** Whether a registry may refuse this machine: public access off, or a firewall whose default is Deny. */
@@ -489,7 +607,7 @@ const unreachable = "may not be reachable from here";
  * a new one) and the zone in its resource group. Empty when the
  * Environment has no VNet.
  */
-async function registryClashes(answers: FirstDeployAnswers, privates: z.infer<typeof registry>[]): Promise<Map<string, ZoneClash>> {
+async function registryClashes(naming: Naming, answers: FirstDeployAnswers, privates: z.infer<typeof registry>[]): Promise<Map<string, ZoneClash>> {
   const subscription = answers.choices.subscription ?? "";
   const group = answers.choices["resource-group"] ?? "";
   const environmentName = answers.choices.environment;
@@ -499,7 +617,7 @@ async function registryClashes(answers: FirstDeployAnswers, privates: z.infer<ty
   const environmentId = environmentIdOf(subscription, group, environmentName);
   const environment = answers.groupExists === true || environmentIdParts(environmentName) !== null ? await answers.arm.get(environmentId, apiVersions.environment, managedEnvironment) : null;
   const subnet = environment?.properties?.vnetConfiguration?.infrastructureSubnetId ?? null;
-  const vnetId = environment === null ? vnetIdFor(environmentId) : subnet === null ? null : vnetOfSubnet(subnet);
+  const vnetId = environment === null ? (await vnetIds(answers.arm, naming, { groupId: `/subscriptions/${subscription}/resourceGroups/${group}`, environmentId, exists: answers.groupExists === true })).beside : subnet === null ? null : vnetOfSubnet(subnet);
 
   if (vnetId === null) return new Map();
 
@@ -546,21 +664,20 @@ export function registryQuestion(start: FirstDeployStart): Question<FirstDeployA
         return { maker, note: ["existing", `in ${groupNameOf(entry.id)}`, keptAs(maker), ...reachNote(entry)].join(" · ") };
       };
 
-      const given = start.choices.registry;
+      // One in a group the login can't list is read where its ID says.
+      const read = await registryGiven(start, answers.arm);
+      const given = read?.why === undefined ? start.choices.registry : undefined;
 
       if (given !== undefined) {
         // By name, or by its full ID (one in another group): an ID stays the answer, as azine.json keeps it.
         const byId = registryIdParts(given) !== null;
-        const listed = registries.find((entry) => (byId ? entry.id : entry.name).toLowerCase() === given.toLowerCase());
-        // One in a group the login can't list is read where its ID says.
-        const found = listed ?? (byId ? await answers.arm.get(given, apiVersions.registry, registry).catch(() => null) : null);
-        const name = byId ? given : (found?.name ?? given);
+        const named = read?.found ?? found.find((entry) => entry.name.toLowerCase() === given.toLowerCase());
 
-        if (found === null && !byId) return { auto: settleNew(name, <AnswerLine label="Registry" value={name} note={`new · ${fromFlag("registry")}`} />) };
+        if (named === undefined) return { auto: settleNew(given, <AnswerLine label="Registry" value={given} note={`new · ${fromFlag("registry")}`} />) };
 
-        const described = found === null ? { maker: null, note: "existing" } : describe(found);
+        const described = describe(named);
 
-        return { auto: settle(name, `${described.note} · ${fromFlag("registry")}`, described.maker, found) };
+        return { auto: settle(byId ? given : named.name, `${described.note} · ${fromFlag("registry")}`, described.maker, named) };
       }
 
       // What a new registry is, when known now: the Plan's row says the same. Unknown while the private registry question is still to come, which says it.
@@ -570,7 +687,7 @@ export function registryQuestion(start: FirstDeployStart): Question<FirstDeployA
       const byId = new Map<string, z.infer<typeof registry>>();
 
       const checkId = async (id: string, signal: AbortSignal): Promise<NameCheck> => {
-        // The engine decides what the read means (a dashboard reads the same); the picker shows it.
+        // The engine decides what the read means; the picker shows it.
         const read = await readRegistryById(answers.arm.withSignal(signal), id);
 
         if (read.found === null) return { ok: false, message: `✗ ${read.why}` };
@@ -596,7 +713,23 @@ export function registryQuestion(start: FirstDeployStart): Question<FirstDeployA
         answer: settleId,
       };
 
+      const registryThere = (name: string) => registries.some((entry) => entry.name.toLowerCase() === name);
+      // What Azure said of a name before the prompt opened: not asked again while it is put there or typed.
+      const said = new Map<string, NameCheck>();
+
+      // A name Azure doesn't say is free counts as taken, as everywhere azine names a registry itself.
+      const registryTaken = async (name: string) => {
+        if (registryThere(name)) return true;
+
+        const check = await registryNameFree(answers.arm, subscription, name);
+
+        if (check.unanswered === undefined) said.set(name, check);
+
+        return !check.ok || check.unanswered === true;
+      };
+
       const prompt: NamePrompt<FirstDeployAnswers> = {
+        ...(await prefilled(start.naming(answers), "registry", registryTaken)),
         title: "Name for the new container registry",
         subtitle: sku === null ? `in ${group}` : `${sku} · in ${group}`,
         rule: "lowercase letters and digits, 5–50, unique across Azure",
@@ -605,18 +738,18 @@ export function registryQuestion(start: FirstDeployStart): Question<FirstDeployA
         check: (name, signal) => {
           if (name.startsWith("/")) return checkId(name, signal);
 
-          const problem = ruleProblem("registry", name) ?? (registries.some((entry) => entry.name.toLowerCase() === name) ? exists : null);
+          const problem = ruleProblem("registry", name) ?? (registryThere(name) ? exists : null);
 
-          return problem === null ? registryNameFree(answers.arm.withSignal(signal), subscription, name) : Promise.resolve({ ok: false, message: problem });
+          return problem === null ? Promise.resolve(said.get(name) ?? registryNameFree(answers.arm.withSignal(signal), subscription, name)) : Promise.resolve({ ok: false, message: problem });
         },
         answer: (name) => (name.startsWith("/") ? settleId(name) : settleNew(name, <AnswerLine label="Registry" value={sku === null ? name : `${name} (${sku})`} note="new" />)),
       };
 
-      if (registries.length === 0) return { name: prompt };
+      if (registries.length === 0) return { name: read?.why === undefined ? prompt : { ...prompt, subtitle: read.why } };
 
-      const clashes = await registryClashes(answers, registries.filter(isPrivateRegistry));
+      const clashes = await registryClashes(start.naming(answers), answers, registries.filter(isPrivateRegistry));
 
-      const environment = answers.choices.environment ?? "";
+      const environment = nameOf(answers.choices.environment ?? "");
 
       const rows: PickRow<FirstDeployAnswers>[] = [
         { key: "+new", label: "+ New registry", ...(sku !== null && { detail: sku }), choose: () => ({ name: prompt }) },
@@ -682,7 +815,7 @@ export function registryQuestion(start: FirstDeployStart): Question<FirstDeployA
         }),
       ];
 
-      return { pick: { title: "Container registry", subtitle: `in ${answers.subscriptionName ?? subscription}`, rows } };
+      return { pick: { title: "Container registry", subtitle: read?.why ?? `in ${answers.subscriptionName ?? subscription}`, rows } };
     },
   };
 }
@@ -723,7 +856,7 @@ export function privateRegistryQuestion(start: FirstDeployStart): Question<First
       // --network default: the VNet question's line says so.
       if (start.network.flag === "default") return Promise.resolve(settled({}, null));
 
-      if (answers.environmentVnet === false) return Promise.resolve(settled({}, line("no", `${answers.choices.environment ?? ""} has no VNet, and only a VNet reaches one`)));
+      if (answers.environmentVnet === false) return Promise.resolve(settled({}, line("no", `${nameOf(answers.choices.environment ?? "")} has no VNet, and only a VNet reaches one`)));
 
       // An existing private registry brings the VNet: shown once, when azine makes it for a new Environment.
       if (answers.registryPrivate === true) {
@@ -731,6 +864,9 @@ export function privateRegistryQuestion(start: FirstDeployStart): Question<First
       }
 
       if (answers.registryPrivate === false) return Promise.resolve(settled({}, line("no", `${named} is public, and stays so`)));
+
+      // A copy: azine.json doesn't say what registry the original has, so it gets azine's default, and the Plan says so.
+      if (start.network.copied === true) return Promise.resolve(settled({ privateRegistry: false }, null));
 
       return Promise.resolve({
         choose: {
@@ -757,19 +893,19 @@ export function privateRegistryQuestion(start: FirstDeployStart): Question<First
  * an existing Environment and when the registry brings the VNet; a flag
  * answers it.
  */
-export function vnetQuestion(start: FirstDeployStart): Question<FirstDeployAnswers> {
+export function vnetQuestion<T extends ProjectAnswers>(start: Pick<FirstDeployStart, "network" | "routes" | "functionsOnly">, title = "Put the Environment in a VNet anyway?"): Question<T> {
   return {
     id: "vnet",
     reading: "Reading the network…",
     ask(answers) {
       const line = (value: "yes" | "no", note: string) => <AnswerLine label="VNet" value={value} note={note} />;
-      const settled = (vnet: boolean | undefined, shown: ReactNode): Prompt<FirstDeployAnswers> => ({ auto: { answers: { ...answers, network: { ...answers.network, ...(vnet !== undefined && { vnet }) } }, line: shown } });
+      const settled = (vnet: boolean | undefined, shown: ReactNode): Prompt<T> => ({ auto: { answers: { ...answers, network: { ...answers.network, ...(vnet !== undefined && { vnet }) } }, line: shown } });
 
       if (answers.environmentVnet !== undefined || answers.network?.privateRegistry === true || answers.registryPrivate === true) return Promise.resolve(settled(undefined, null));
 
       if (start.network.subnet) return Promise.resolve(settled(true, line("yes", "the subnet from --subnet, in a VNet someone else made")));
 
-      if (start.network.flag !== undefined) return Promise.resolve(settled(start.network.flag === "vnet", line(start.network.flag === "vnet" ? "yes" : "no", `${fromFlag("network")} ${start.network.flag}`)));
+      if (start.network.flag !== undefined) return Promise.resolve(settled(start.network.flag === "vnet", line(start.network.flag === "vnet" ? "yes" : "no", start.network.inherited === true ? "from azine.json" : `${fromFlag("network")} ${start.network.flag}`)));
 
       // Function Apps alone: the Project's network question. No `$` on Yes: a VNet and its subnets are free, and the storage stays public.
       if (!someContainerApp(start, answers)) {
@@ -787,7 +923,7 @@ export function vnetQuestion(start: FirstDeployStart): Question<FirstDeployAnswe
 
       return Promise.resolve({
         choose: {
-          title: "Put the Environment in a VNet anyway?",
+          title,
           options: [
             { key: "no", label: "No", detail: "Azure's default network", answer: () => ({ answers: { ...answers, network: { ...answers.network, vnet: false } }, line: line("no", "Azure's default network") }) },
             { key: "yes", label: "Yes", cost: "$$", detail: "a VNet of its own", answer: () => ({ answers: { ...answers, network: { ...answers.network, vnet: true } }, line: line("yes", "a VNet of its own") }) },
@@ -825,22 +961,26 @@ export function rangeQuestion(start: FirstDeployStart): Question<FirstDeployAnsw
 
       if (start.network.addressRange !== undefined) return { auto: settled(undefined, line(start.network.addressRange, fromFlag("address-range"))) };
 
+      // A copy's is picked with its Plan, which shows it.
+      if (start.network.copied === true) return { auto: settled(undefined, null) };
+
       const subscription = answers.choices.subscription ?? "";
       const group = answers.choices["resource-group"] ?? "";
       const groupId = `/subscriptions/${subscription}/resourceGroups/${group}`;
       const environmentId = environmentIdOf(subscription, group, answers.choices.environment ?? "");
-      // Function Apps alone: the Project's `vnet-<hash8>`, named once the Project has an ID.
-      const functionsVnet = !someContainerApp(start, answers) ? (start.projectId === undefined ? null : await projectVnetId(groupId, start.projectId)) : undefined;
-      const vnet = functionsVnet === undefined ? nameOf(vnetIdFor(environmentId)) : functionsVnet === null ? null : nameOf(functionsVnet);
-      const proposed = await proposedAddressRange(answers.arm, { subscription, resourceGroup: { name: group, id: groupId, exists: answers.groupExists === true }, environmentId, takenRanges: start.network.takenRanges, ...(functionsVnet !== undefined && { vnetId: functionsVnet }) });
+      const forEnvironment = someContainerApp(start, answers);
+      const exists = answers.groupExists === true;
+      const vnetId = (await vnetIds(answers.arm, start.naming(answers), { groupId, environmentId: forEnvironment ? environmentId : null, exists })).beside;
+      const vnet = nameOf(vnetId);
+      const proposed = await proposedAddressRange(answers.arm, { subscription, resourceGroup: { name: group, id: groupId, exists }, takenRanges: start.network.takenRanges, vnetId });
 
       // A VNet a deploy cut short left behind keeps its range.
-      if (proposed.made) return { auto: settled(undefined, line(proposed.range, `${vnet ?? "the Project's VNet"}'s, made by an earlier deploy`)) };
+      if (proposed.made) return { auto: settled(undefined, line(proposed.range, `${vnet}'s, made by an earlier deploy`)) };
 
       return {
         name: {
           title: "Address range",
-          subtitle: functionsVnet === undefined ? `for ${vnet ?? ""}: the Environment's subnet and its private endpoints` : `for ${vnet ?? "the Project's VNet"}: the Function Apps' subnet`,
+          subtitle: forEnvironment ? `for ${vnet}: the Environment's subnet and its private endpoints` : `for ${vnet}: the Function Apps' subnet`,
           initial: proposed.range,
           replaceOnType: true,
           enter: "use",

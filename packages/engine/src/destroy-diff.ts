@@ -70,12 +70,18 @@ export function serves(pulling: { id: string; name: string }[]): string {
   return counted("still serves images to", noun, pulling.map((entry) => entry.name));
 }
 
+/** The reason the Project's images are kept: its Apps that azine.json doesn't list, which this destroy leaves and which run them: without the images, each would fail at its next start. */
+function runImages(running: { name: string }[]): string {
+  return `still run by ${shownOf(running.map((entry) => entry.name).toSorted())} · not in azine.json`;
+}
+
 /** `<what> N <noun>s: a, b, c, …`, at most three names shown. */
 function counted(what: string, noun: string, names: string[]): string {
-  const shown = names.length > 3 ? [...names.slice(0, 3), "…"] : names;
-
-  return `${what} ${plural(names.length, noun)}: ${shown.join(", ")}`;
+  return `${what} ${plural(names.length, noun)}: ${shownOf(names)}`;
 }
+
+/** `a, b, c, …`: at most three names. */
+const shownOf = (names: string[]): string => (names.length > 3 ? [...names.slice(0, 3), "…"] : names).join(", ");
 
 /** Why `destroy --app` keeps a resource the Project's Apps share: the Apps still using it; with none left, the Project's next App reuses it. */
 function sharedByAppsReason(apps: string[]): string {
@@ -266,7 +272,11 @@ export function diffDestroy(project: ProjectIdentity, inputs: DestroyInput[], sc
           entry = kept(input, ownership, "borrowed");
         }
 
-        if (input.kind === "registry" && entry.action !== "delete") for (const images of survivingImages(input, projectRepositories(project.projectId))) add(images);
+        if (input.kind === "registry" && entry.action !== "delete") {
+          const running = (input.runsImages ?? []).filter((user) => !deleted.has(user.id.toLowerCase()));
+
+          for (const images of survivingImages(input, projectRepositories(project.projectId))) add(running.length === 0 ? images : keptImages(images, running));
+        }
 
         add(entry);
 
@@ -601,6 +611,11 @@ function survivingImages(input: DestroyInput, prefix: string): DestroyItem[] {
   if (input.private === undefined) return wiped;
 
   return [...wiped, privateImagesItem(input, input.private.purge, prefix)];
+}
+
+/** The images' row when Apps this destroy leaves run them: kept whole, the removed Apps' among them, until a destroy that takes those Apps too. */
+function keptImages({ kind, id, name, ownership }: DestroyItem, running: { name: string }[]): DestroyItem {
+  return { kind, id, name, ownership, action: "keep", symbol: "=", reason: runImages(running) };
 }
 
 /**

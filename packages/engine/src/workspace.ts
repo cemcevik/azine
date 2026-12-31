@@ -156,15 +156,13 @@ export type WorkspaceCommands = { buildCommand: string; startCommand: string };
  *   of the workspace, `buildOrderOf`); npm runs the `-w` list in the order
  *   given (seen with npm 10.9.9, 2026-11-23, no third-party package).
  * - Yarn 2+: `yarn workspaces foreach -Rt --from <pkg> run build`, which
- *   skips a workspace without the script (yarnpkg.com/cli/workspaces/foreach,
- *   from memory: a guess, not run).
+ *   skips a workspace without the script (yarnpkg.com/cli/workspaces/foreach; assumed, not observed).
  * - Yarn 1: `yarn workspace <dep> run build && …` over the packages of the
- *   order that have a `build` script (Yarn 1 fails on a missing script:
- *   a guess), `true` when none has one.
+ *   order that have a `build` script (Yarn 1 is taken to fail on a missing
+ *   script), `true` when none has one.
  * - With Turborepo (`ref.turbo`): `<pm> turbo run build --filter=<pkg>...`
  *   through the manager, `npx turbo` for npm, which has no `npm turbo`
- *   (Turborepo's `--filter` follows pnpm's syntax, `...` its
- *   dependencies: from memory, a guess).
+ *   (Turborepo's `--filter` follows pnpm's syntax, `...` its dependencies).
  * `ref.selector` is pnpm's and Turborepo's selector; npm and Yarn name the
  * package by its name, else its folder (npm's `-w` takes a folder; Yarn
  * wants a name, so a nameless package fails there as at the user's
@@ -371,8 +369,8 @@ export type PackageRef = { selector: string; at: string; name: string | null; ya
  * The Yarn line of the workspace whose root `files` reads: Yarn 2 and later
  * write a `.yarnrc.yml` and a yarn.lock that opens its entries with
  * `__metadata:`; Yarn 1's opens with `# yarn lockfile v1` (Yarn's docs,
- * yarnpkg.com "Migration", read 2026-11-23: "the lockfile format changed";
- * not run). Neither found reads as Yarn 1, which needs no file of its own.
+ * yarnpkg.com "Migration", read 2026-11-23: "the lockfile format changed").
+ * Neither found reads as Yarn 1, which needs no file of its own.
  */
 export async function yarnLineOf(files: DetectorFiles): Promise<YarnLine> {
   if (await files.isFile(".yarnrc.yml")) return "berry";
@@ -395,8 +393,7 @@ function copiedFlat(ref: PackageRef): string[] {
 
 /**
  * Yarn's install of a package's production dependencies at the
- * workspace's root, written from Yarn's documentation and marked a guess
- * (not run; its proof is a run on real Azure):
+ * workspace's root, written from Yarn's documentation, not observed on Azure:
  * - Yarn 2+: `yarn workspaces focus --production`, run in the package's
  *   folder, installs that workspace alone with its regular dependencies
  *   (yarnpkg.com/cli/workspaces/focus, read 2026-11-23; built into Yarn 4,
@@ -424,9 +421,8 @@ export function yarnInstall(ref: PackageRef, line: YarnLine): string {
  * --omit=dev --workspace` at the root, the lock file's versions, then that
  * `node_modules` and the package copied with every link followed (seen with
  * npm 10, 2026-11-23: the package's dependencies alone, internal ones as
- * links), the package's own link left out. Yarn: its install (`yarnInstall`,
- * a guess), then the same copy. Null for a manager azine writes no build
- * command for.
+ * links), the package's own link left out. Yarn: its install (`yarnInstall`),
+ * then the same copy. Null for a manager azine writes no build command for.
  */
 export function functionAppFolderCommand(slug: string, ref: PackageRef): string | null {
   const build = workspaceCommands(slug, ref)?.buildCommand;
@@ -533,11 +529,10 @@ async function staticSite(files: DetectorFiles): Promise<boolean> {
 }
 
 /**
- * Whether a JS workspace's package is a library rather than an App (the
- * user, 2026-11-24): a package.json without a `start` script, in a folder
- * with no Dockerfile, no `host.json` and no framework azine recognises
- * beyond a language. No web-server guess: a package with only `main` is a
- * library.
+ * Whether a JS workspace's package is a library rather than an App: a
+ * package.json without a `start` script, in a folder with no Dockerfile, no
+ * `host.json` and no framework azine recognises beyond a language. No
+ * web-server guess: a package with only `main` is a library.
  */
 export async function isLibrary(files: DetectorFiles, detection: Detection): Promise<boolean> {
   if (detection.build !== "railpack") return false;

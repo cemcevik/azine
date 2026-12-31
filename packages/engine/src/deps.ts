@@ -1,5 +1,5 @@
 // What the engine receives from its caller. The CLI passes real ones; the
-// background driver and later hosts pass their own. The engine never reads
+// background driver and any other host pass their own. The engine never reads
 // files, env vars, ~/.azine or the TTY itself.
 
 import type { TelemetrySink } from "./telemetry.ts";

@@ -14,6 +14,7 @@ import type { Invocation } from "./cli.ts";
 import type { FlagValues } from "./flag-values.ts";
 import type { CommandsGiven } from "./change-app.tsx";
 import type { ChosenApp } from "./deploy-apps.ts";
+import type { EarlyQuestions } from "./deploy-early.ts";
 import type { FoundEnvFiles } from "./env-files.ts";
 import type { DeployNotice } from "./deploy-state.ts";
 import type { AppEntry, Link, TargetName } from "@azine/engine";
@@ -37,7 +38,7 @@ export type SettledRoute = { route: AppRoute; commands: RailpackCommands; rewrit
  * entry stays. Returns the new App, with `movedFrom` its old entry;
  * `kept` for No; null when the App isn't moved.
  */
-export async function settleMove(invocation: Invocation, app: ChosenApp, routed: SettledRoute, link: Link | null, newName: string | undefined): Promise<ChosenApp | "kept" | null> {
+export async function settleMove(invocation: Invocation, app: ChosenApp, routed: SettledRoute, link: Link | null, newName: string | undefined, early: EarlyQuestions): Promise<ChosenApp | "kept" | null> {
   const saved = app.linked;
   const from = saved?.target ?? defaultTarget;
   const to = routed.route.target;
@@ -56,7 +57,7 @@ export async function settleMove(invocation: Invocation, app: ChosenApp, routed:
   const suggested = newName ?? movedName(saved.name, to);
 
   if (invocation.interactive && invocation.values.yes !== true) {
-    const name = await askTargetChange(invocation, { app: saved.name, framework: routed.route.framework, from, to, suggested, problem });
+    const name = await early.turns.ask(early.moves.of(saved.name), (turn) => askTargetChange(invocation, { app: saved.name, framework: routed.route.framework, from, to, suggested, problem }, turn));
 
     return name === null ? "kept" : { ...app, name, linked: undefined, movedFrom: saved };
   }
@@ -75,7 +76,7 @@ export async function settleMove(invocation: Invocation, app: ChosenApp, routed:
 /** INVALID_ARGUMENTS for `--name` on a deploy that moves no App to another Target. */
 export function nameWithoutMove(): AzineError {
   return new AzineError("INVALID_ARGUMENTS", "--name names the new App when --target moves an App to another Target, and this deploy moves none", {
-    hint: "run azine deploy again without --name; a first deploy names its App with --app",
+    hint: "run azine deploy again without --name; it otherwise names the one App of a first deploy",
   });
 }
 
@@ -91,8 +92,8 @@ export function givenCommands(values: FlagValues, changed: CommandsGiven = {}): 
  * Settles the App's Route: detection's on a first deploy or with
  * `--redetect`; the saved one while detection agrees; otherwise, at a
  * terminal, the question whether to keep it (Keep first), and
- * elsewhere (or with `--yes`) the saved one with a notice naming
- * `--redetect`. A saved Dockerfile Route whose Dockerfile is gone can't
+ * elsewhere (or with `--yes`, or in a `copy`, whose azine.json answers it)
+ * the saved one with a notice naming `--redetect`. A saved Dockerfile Route whose Dockerfile is gone can't
  * be kept: DETECT_NONE. `--build-command` and `--start-command` set
  * Railpack's commands; a Dockerfile App refuses them. The Route goes to
  * `target` when one is asked for (`--target`, or the Hosted on row's
@@ -100,7 +101,7 @@ export function givenCommands(values: FlagValues, changed: CommandsGiven = {}): 
  * `targetRefusal` before any write, a deployed App's other
  * Target is a Target change.
  */
-export async function settleRoute(invocation: Invocation, app: string, found: FolderRoute, saved: AppEntry | undefined, envFound: FoundEnvFiles, changed: CommandsGiven, target: TargetName | undefined): Promise<SettledRoute> {
+export async function settleRoute(invocation: Invocation, app: string, found: FolderRoute, saved: AppEntry | undefined, envFound: FoundEnvFiles, changed: CommandsGiven, target: TargetName | undefined, copy: boolean, early: EarlyQuestions): Promise<SettledRoute> {
   const { values } = invocation;
   const given = givenCommands(values, changed);
   const decision = decideRoute(found, values.redetect === true);
@@ -116,15 +117,17 @@ export async function settleRoute(invocation: Invocation, app: string, found: Fo
 
     if (refused !== null) throw refused;
 
-    if (!invocation.interactive || values.yes === true) return { route: decision.saved, rewrite: false, fresh: false, notice: keptRouteNotice(app, decision.saved, decision.detected) };
+    if (!invocation.interactive || values.yes === true || copy) return { route: decision.saved, rewrite: false, fresh: false, notice: keptRouteNotice(app, decision.saved, decision.detected) };
 
-    const answer = await askSavedRoute(invocation, {
+    const disagreement = {
       app,
       saved: decision.saved,
       detected: decision.detected,
       commands: { saved: commandsFor({ buildCommand: undefined, startCommand: undefined }, saved, false), switched: commandsFor(given, saved, true) },
       envFiles: listEnvFiles(envFound).map((entry) => `/${entry.file}`),
-    });
+    };
+
+    const answer = await early.turns.ask(early.routes.of(app), (turn) => askSavedRoute(invocation, disagreement, turn));
 
     return answer === "switch" ? { route: decision.detected, rewrite: true, fresh: true, notice: null } : { route: decision.saved, rewrite: false, fresh: false, notice: null };
   };
@@ -176,7 +179,7 @@ export async function lockfileToAsk(invocation: Invocation, app: ChosenApp, fold
  * its Detected block above the question (`shown`). Anywhere else it stays
  * on Functions, built with npm, and the Build line and a notice say so.
  */
-export async function askedLockfileTarget(invocation: Invocation, app: ChosenApp, folder: string, routed: SettledRoute, alone: boolean): Promise<{ routed: SettledRoute; shown: boolean }> {
+export async function askedLockfileTarget(invocation: Invocation, app: ChosenApp, folder: string, routed: SettledRoute, alone: boolean, early: EarlyQuestions): Promise<{ routed: SettledRoute; shown: boolean }> {
   const { route } = routed;
   const lockfile = await lockfileToAsk(invocation, app, folder, route);
 
@@ -188,7 +191,7 @@ export async function askedLockfileTarget(invocation: Invocation, app: ChosenApp
     printDetected(invocation, { app: app.name, docker: await invocation.io.findDocker(), location: "remote", recipe, route, ...(app.path !== "." && { path: app.path }) });
   }
 
-  const target = await askLockfileTarget(invocation, app.name, lockfile);
+  const target = await early.turns.ask(early.lockfiles.of(app.path), (turn) => askLockfileTarget(invocation, app.name, lockfile, turn));
 
   return { routed: target === route.target ? routed : { ...routed, route: routeTo(route, target), commands: {} }, shown: alone };
 }

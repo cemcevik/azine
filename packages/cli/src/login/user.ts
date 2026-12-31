@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { CryptoProvider, InteractionRequiredAuthError, PublicClientApplication } from "@azure/msal-node";
 import { AzineError } from "@azine/engine";
 
-import { startedAs, windowsProgram } from "../command.ts";
+import { childEnv, startedAs, windowsProgram } from "../command.ts";
 import { writeAtomically } from "../files.ts";
 import { aadstsOf, needsInteraction, withoutTrace } from "./entra.ts";
 import { userTokenCacheFile } from "./saved.ts";
@@ -198,7 +198,7 @@ export function openBrowser(url: string, env: Env): void {
 
   try {
     // Nothing waits on it: the URL is printed too, for when no browser opens.
-    Bun.spawn(started.cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore", env, windowsHide: true, windowsVerbatimArguments: started.windowsVerbatimArguments });
+    Bun.spawn(started.cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore", env: childEnv(env), windowsHide: true, windowsVerbatimArguments: started.windowsVerbatimArguments });
   } catch {
     // It couldn't start: the printed URL is the way in.
   }

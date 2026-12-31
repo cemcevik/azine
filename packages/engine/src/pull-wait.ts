@@ -87,7 +87,7 @@ export async function sendUntilPullable(deps: Pick<EngineDeps, "clock" | "logger
 
           throw new AzineError(
             "AZURE_OPERATION_FAILED",
-            `Azure still can't pull ${pull.name}'s image from ${pull.loginServer} with the identity ${identity}, ${acrPullTakesEffectMs / 60_000} min after it was given its pull right (AcrPull, or Repository Reader on a registry in ABAC mode): the right hasn't taken effect yet`,
+            `Azure still can't pull ${pull.name}'s image from ${pull.loginServer} with the identity ${identity}, ${acrPullTakesEffectMs / 60_000} min after it was given its pull right (AcrPull, or Container Registry Repository Reader on a registry in ABAC mode): the right hasn't taken effect yet`,
             {
               next: { kind: "pull-right-settling" },
               retryable: true,
@@ -136,11 +136,11 @@ async function pullRightDeadline(granted: PullGrant, started: number, now: numbe
 
 /**
  * The log entries of a wait to pull (`sendUntilPullable`), one schema for the
- * engine that writes them and for every reader: the CLI's progress row and
- * the dashboard. `pull.waiting` as a wait starts: the progress step, the App,
- * what it waits for (`cause`: the identity's pull right to take effect, or
- * the registry's name to resolve inside Azure), when it tries next and
- * Azure's refusal; `pull.trying` as the write is sent again.
+ * engine that writes them and for every reader, as the CLI's progress row.
+ * `pull.waiting` as a wait starts: the progress step, the App, what it waits
+ * for (`cause`: the identity's pull right to take effect, or the registry's
+ * name to resolve inside Azure), when it tries next and Azure's refusal;
+ * `pull.trying` as the write is sent again.
  */
 export const pullWaitEvent = z.discriminatedUnion("event", [
   z.object({ event: z.literal("pull.waiting"), step: z.string(), app: z.string(), cause: z.enum(["pull-right", "registry-name"]), retryAt: z.string(), message: z.string() }),

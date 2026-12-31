@@ -1,7 +1,6 @@
 // The secret store: a Container App's secrets, read with their values and
-// written back with the whole App. Its rules are Azure's, as observed on
-// real Azure (2026-11-04). A named module with no interface until Key
-// Vault is its second implementation.
+// written back with the whole App. Its rules are Azure's, as observed on real
+// Azure (2026-11-04).
 
 import { containerAppSecrets, microsoftAppApiVersion } from "./arm/resources.ts";
 import { AzineError } from "./errors.ts";

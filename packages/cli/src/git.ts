@@ -1,6 +1,9 @@
 // The CLI's one reading of git: the engine never reads git, it takes the
 // branch name this hands it.
 
+import { access } from "node:fs/promises";
+import { join, resolve } from "node:path";
+
 import { firstLine, runCommand } from "./build/run.ts";
 
 import type { GitHubRepoName } from "@azine/engine";
@@ -35,7 +38,8 @@ export function noBranchReason(reason: "no-git" | "detached"): string {
 /**
  * The repository's default branch:
  * the one `origin/HEAD` names, else `main`, else `master`, whichever
- * exists here; null when none does, or outside a repository.
+ * exists here; in a repository without any commit, where no branch exists
+ * yet, the one checked out. Null when there is none, or outside a repository.
  */
 export async function defaultBranch(folder: string, env: Record<string, string | undefined>): Promise<string | null> {
   const git = (args: string[]) => runCommand(["git", ...args], { cwd: folder, env });
@@ -47,7 +51,18 @@ export async function defaultBranch(folder: string, env: Record<string, string |
   const fallbacks = ["main", "master"];
   const found = await Promise.all(fallbacks.map((branch) => git(["rev-parse", "--verify", "-q", `refs/heads/${branch}`])));
 
-  return fallbacks.find((_branch, index) => found[index]?.exitCode === 0) ?? null;
+  const existing = fallbacks.find((_branch, index) => found[index]?.exitCode === 0);
+
+  if (existing !== undefined) return existing;
+
+  // A new branch without a commit beside others that have one isn't the default.
+  const commits = await git(["rev-list", "--all", "--max-count=1"]);
+
+  if (commits === null || commits.exitCode !== 0 || commits.stdout.trim() !== "") return null;
+
+  const current = await currentBranch(folder, env);
+
+  return "branch" in current ? current.branch : null;
 }
 
 /** The branches on the remote named `origin`, or why git gives none: no such remote (or no repository, or no git), or `ls-remote` failing, with its first line. */
@@ -173,4 +188,36 @@ export async function repositoryRoot(folder: string, env: Record<string, string 
   const read = await runCommand(["git", "rev-parse", "--show-toplevel"], { cwd: folder, env });
 
   return read === null || read.exitCode !== 0 || read.stdout.trim() === "" ? null : read.stdout.trim();
+}
+
+/**
+ * The folder of the repository's main checkout that corresponds to
+ * `folder`, one in a linked worktree: a worktree has the files git tracks
+ * and none it ignores, so those are in the main checkout. Null in the main
+ * checkout itself, outside git, and where the repository is bare and has no
+ * main checkout.
+ */
+export async function inMainCheckout(folder: string, env: Record<string, string | undefined>): Promise<string | null> {
+  const git = async (args: string[]) => {
+    const ran = await runCommand(["git", ...args], { cwd: folder, env });
+
+    return ran?.exitCode === 0 ? ran.stdout : "";
+  };
+
+  const [own = "", common = "", prefix = ""] = (await git(["rev-parse", "--git-dir", "--git-common-dir", "--show-prefix"])).split(/\r?\n/);
+
+  // A linked worktree has a git folder of its own beside the one all share (https://git-scm.com/docs/gitrepository-layout, commondir); a submodule has one.
+  if (own === "" || common === "" || resolve(folder, own) === resolve(folder, common)) return null;
+
+  // The main worktree is listed first, with a line that says bare when it has no files (https://git-scm.com/docs/git-worktree, Porcelain Format).
+  const [main = ""] = (await git(["worktree", "list", "--porcelain"])).split(/\r?\n\r?\n/);
+  const lines = main.split(/\r?\n/);
+  const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
+
+  if (path === undefined || lines.includes("bare")) return null;
+
+  // A submodule's worktree lists the submodule's git folder there, which holds no files of the Project.
+  const isCheckout = await access(join(path, ".git")).then(() => true, () => false);
+
+  return isCheckout ? join(path, prefix) : null;
 }

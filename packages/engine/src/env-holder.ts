@@ -16,15 +16,18 @@ import { apiVersions } from "./api-versions.ts";
 import { AzineError } from "./errors.ts";
 import { byName } from "./env-change.ts";
 import { envRecordSecret, oversized, recordedKey, recordOf, recordOver, secretsBytes, secretValue } from "./env-record.ts";
-import { projectHash, shortHash } from "./names.ts";
+import { shortHash } from "./names.ts";
 import { refuseTaken } from "./plan.ts";
 import { bytesOf, maxSecretBytes, maxSecretsBytes, readSecrets } from "./secret-store.ts";
+import { envHolderChoice, holderEnvironmentChoice } from "./resource-names.ts";
+import { settledId } from "./settled-names.ts";
 
 import type { ArmClient } from "./arm/client.ts";
 import type { ContainerAppSecret } from "./arm/resources.ts";
 import type { EnvValue } from "./env-files.ts";
 import type { EnvRecord, RecordedKey, Written } from "./env-record.ts";
 import type { PlanItem } from "./plan.ts";
+import type { Naming } from "./resource-names.ts";
 import type { SecretsAt } from "./secret-store.ts";
 import type { Json } from "./http/send.ts";
 
@@ -48,19 +51,18 @@ export type HeldWrite = EnvValue & { app: string; place: HeldPlace };
 /** A new Preview's env from the holder: its values, and the keys whose value is the branch's own. */
 export type PreviewEnv = { values: EnvValue[]; own: string[] };
 
-/** The env holder's Job name: `azine-env-<hash8>` of the Project ID, one per Project. */
-export async function envHolderName(projectId: string): Promise<string> {
-  return `azine-env-${await projectHash(projectId)}`;
+/** The env holder's resource ID, in the Preview group, by the name that holds there (`settledId`). `exists`: whether that group is there. */
+export async function envHolderId(arm: ArmClient, naming: Naming, at: { subscription: string; previewGroup: string; exists?: boolean }): Promise<string> {
+  const idOf = (name: string) => `/subscriptions/${at.subscription}/resourceGroups/${at.previewGroup}/providers/Microsoft.App/jobs/${name}`;
+
+  return settledId(arm, await envHolderChoice(naming), { idOf, apiVersion: apiVersions.job, projectId: naming.projectId, ...(at.exists !== undefined && { exists: at.exists }) });
 }
 
-/** The env holder's resource ID, in the Preview group; async as its name hashes the Project ID with SHA-256 (crypto.subtle, the dashboard's too, has no synchronous digest). */
-export async function envHolderId(subscription: string, previewGroup: string, projectId: string): Promise<string> {
-  return `/subscriptions/${subscription}/resourceGroups/${previewGroup}/providers/Microsoft.App/jobs/${await envHolderName(projectId)}`;
-}
+/** The holder Environment's resource ID: in the Preview group, by the name that holds there, made only when the Project has no Environment of its own, its Apps all on Functions. */
+export async function holderEnvironmentId(arm: ArmClient, naming: Naming, at: { subscription: string; previewGroup: string; exists?: boolean }): Promise<string> {
+  const idOf = (name: string) => `/subscriptions/${at.subscription}/resourceGroups/${at.previewGroup}/providers/Microsoft.App/managedEnvironments/${name}`;
 
-/** The holder Environment's resource ID: in the Preview group, named as the holder, made only when the Project has no Environment of its own, its Apps all on Functions. */
-export async function holderEnvironmentId(subscription: string, previewGroup: string, projectId: string): Promise<string> {
-  return `/subscriptions/${subscription}/resourceGroups/${previewGroup}/providers/Microsoft.App/managedEnvironments/${await envHolderName(projectId)}`;
+  return settledId(arm, await holderEnvironmentChoice(naming), { idOf, apiVersion: apiVersions.environment, projectId: naming.projectId, ...(at.exists !== undefined && { exists: at.exists }) });
 }
 
 /**
@@ -68,8 +70,7 @@ export async function holderEnvironmentId(subscription: string, previewGroup: st
  * profile alone, which has no fixed charge (Learn, "Billing in Azure
  * Container Apps", read 2026-11-26: Dedicated plan management is charged
  * only with a Dedicated profile, private endpoints or planned maintenance),
- * and no logs, as nothing in it ever runs. Built against floci: a run on
- * real Azure proves it.
+ * and no logs, as nothing in it ever runs.
  */
 function holderEnvironmentBody(at: { location: string; tags: Record<string, string> }): Json {
   return {

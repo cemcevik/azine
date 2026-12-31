@@ -2,17 +2,19 @@ import { parseArgs } from "node:util";
 
 import { AzineError } from "@azine/engine";
 
+import { hiddenNote, hidingHost } from "./ci-hiding.ts";
 import { withUpdateHint } from "./ci-version.ts";
 import { cloudProfile } from "./cloud.ts";
 import { commands, globalFlags, isCommandName, sendsEvent } from "./commands.ts";
 import { forgetUnstartedLogs, keepRefusedLogs } from "./deploy-log.ts";
 import { driverCommand } from "./deploy-state.ts";
 import { drive } from "./driver.ts";
-import { describeEnvelope, envelopeFor, exitCodeFor, offTerminal, toAzineError } from "./envelope.ts";
+import { asSentence, describeEnvelope, envelopeFor, exitCodeFor, offTerminal, toAzineError } from "./envelope.ts";
 import { handlers } from "./handlers.ts";
 import { stringValue, tookPositional } from "./flag-values.ts";
 import { commandHelp, topHelp } from "./help.ts";
 import { checkLoginFlags } from "./login/login.ts";
+import { offeringLostFile } from "./restore-local-file.tsx";
 import { telemetryRun } from "./telemetry.tsx";
 import { factFields } from "./telemetry-facts.ts";
 import { eventOf, sendEvent } from "./telemetry-send.ts";
@@ -20,6 +22,7 @@ import { Cancelled, printCancelled } from "./tui/look.tsx";
 import { azineVersion } from "./version.ts";
 
 import type { DockerLookup } from "./build/docker.ts";
+import type { CiHiding } from "./ci-hiding.ts";
 import type { CommandDefinition } from "./command-definition.ts";
 import type { FlagValues } from "./flag-values.ts";
 import type { CommandFact, CommandSink } from "./telemetry-facts.ts";
@@ -35,6 +38,10 @@ export type Invocation = {
   interactive: boolean;
   cloud: CloudProfile;
   io: Io;
+  /** A deploy after a no to restoring the folder's lost azine.local.json (`offeringLostFile`): it sets up a new copy, and its first question goes back to that one. */
+  declinedRestore?: true;
+  /** Something was asked before the questions this is handed to: esc at their first one rejects with a `WentBack`. */
+  askedBefore?: true;
 };
 
 /**
@@ -84,6 +91,10 @@ export type Io = {
   release: string | null;
   /** Where the command's telemetry facts go, the engine's and its own: its event folds them in. A host passes none; `run` sets it. */
   telemetry?: CommandSink;
+  /** What hides the Azure details in a Template's CI run (ci-hiding.ts), for text that goes elsewhere than stdout and stderr. A host passes none; `run` sets it. */
+  hiding?: CiHiding;
+  /** Has `print` print a fault nothing caught, in place of the runtime. Absent where the process isn't azine's own, as in a test. */
+  onCrash?: (print: (fault: string) => void) => void;
 };
 
 /**
@@ -95,7 +106,7 @@ export type HostClock = {
   /** Milliseconds since the epoch. */
   now(): number;
   sleep(milliseconds: number, signal?: AbortSignal): Promise<void>;
-  /** The IANA time zone of the person azine runs for (`Europe/Berlin`): the process's in the binary, the viewer's in a dashboard. */
+  /** The IANA time zone of the person azine runs for (`Europe/Berlin`): the process's in the binary. */
   timeZone: string;
 };
 
@@ -138,20 +149,24 @@ export type Processes = {
   signal: (pid: number, name: "SIGTERM" | "SIGKILL") => void;
   /** Calls `cancel` when this process is asked to stop (SIGTERM, SIGINT) and keeps it running when its terminal closes (SIGHUP); returns what undoes that. */
   onCancel: (cancel: () => void) => () => void;
+  /** Ends this process when it is asked to stop (SIGTERM, SIGINT), once `say` has said what is left to say; returns what undoes that. */
+  onStop: (say: () => void) => () => void;
 };
 
 /** What a host hands `run`: the `Io`, with its config folder as `configFolder` decided it, which may be the reason there is none. */
 export type Host = Omit<Io, "configFolder"> & { configFolder: string | AzineError };
 
 /** Runs one command line; returns the exit status. Every failure ends as an error envelope. */
-export async function run(argv: string[], host: Host): Promise<number> {
+export async function run(argv: string[], given: Host): Promise<number> {
   const [name, ...rest] = argv;
-  const folder = host.configFolder;
+  const folder = given.configFolder;
 
   // A deploy's background driver: not a command anyone types, so not in help.
   // Its parent checked the config folder before starting it.
-  if (name === driverCommand && rest.length === 1 && rest[0] !== undefined) return folder instanceof AzineError ? 1 : drive({ ...host, configFolder: folder }, rest[0]).catch(() => 1);
+  if (name === driverCommand && rest.length === 1 && rest[0] !== undefined) return folder instanceof AzineError ? 1 : drive({ ...given, configFolder: folder }, rest[0]).catch(() => 1);
 
+  // First of all, so that nothing is printed before it.
+  const host = await hidingHost(argv, given);
   const startedAt = host.clock.now();
   const found = commandOf(name, rest);
   const { command } = found;
@@ -217,7 +232,7 @@ export async function run(argv: string[], host: Host): Promise<number> {
 
     if (!isCommandName(command.name)) throw new AzineError("INTERNAL_ERROR", `azine has no handler for ${command.name}`);
 
-    const exitCode = await handlers[command.name](invocation);
+    const exitCode = await offeringLostFile(invocation, handlers[command.name]);
 
     forgetUnstartedLogs();
 
@@ -238,14 +253,21 @@ export async function run(argv: string[], host: Host): Promise<number> {
     if (error.code === "PERMISSION_DENIED" || error.code === "REMOTE_BUILD_FORBIDDEN") keepRefusedLogs();
     else forgetUnstartedLogs();
 
-    const given = envelopeFor(error, command);
-    // Off a terminal an agent reads the envelope; a person at one reads it as before.
-    const envelope = host.tty && !json ? given : offTerminal(given);
+    const described = envelopeFor(error, command);
+    // Off a terminal an agent reads the envelope; a person at one doesn't.
+    const envelope = host.tty && !json ? described : offTerminal(described);
 
     if (json) {
+      // Hidden here once already, to know whether the hint has to say so.
+      host.hiding?.text(JSON.stringify(envelope));
+
+      if (host.hiding?.hid === true) envelope.error.hint = `${asSentence(envelope.error.hint)} ${hiddenNote}`;
+
       host.stdout(`${JSON.stringify(envelope)}\n`);
     } else {
       host.stderr(describeEnvelope(envelope, host));
+
+      if (host.hiding?.hid === true) host.stderr(`  ${hiddenNote}\n`);
     }
 
     return end(exitCodeFor(error.code), error);

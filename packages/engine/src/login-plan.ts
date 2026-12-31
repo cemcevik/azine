@@ -6,18 +6,23 @@ import { z } from "zod";
 // shown, confirmed and handed to the driver as it is. A registration is no ARM resource: it lives beside the Plan's
 // items, not among them.
 
-/** Who may visit an App (`azine.json`'s `access`; `--access`): anyone with the URL, anyone in the tenant, or only people added. */
-export const accessValues = ["public", "tenant", "people"] as const;
+/** Who may visit an App (`azine.json`'s `access`; `--access`): anyone with the URL, anyone in the tenant, only people added, or nobody but the Project's other Apps (`internal`: no public address). */
+export const accessValues = ["public", "tenant", "people", "internal"] as const;
 
 export type Access = (typeof accessValues)[number];
 
+/** Who may open the Previews of an App public in production (`ci.previewAccess`; `--preview-access`). */
+export const previewAccessValues = ["public", "tenant", "people"] as const;
+
+export type PreviewAccess = (typeof previewAccessValues)[number];
+
 /**
- * Whether an App with this access has a login: every access but `public`.
+ * Whether an App with this access has a login: `tenant` and `people`.
  * Undefined is `azine.json`'s absent `access`, which reads as `public`.
- * The one rule for it, so the CLI and the dashboard ask the same.
+ * The one rule for it, for every caller.
  */
-export function needsLogin(access: Access | undefined): access is Exclude<Access, "public"> {
-  return access !== undefined && access !== "public";
+export function needsLogin(access: Access | undefined): access is Exclude<Access, "public" | "internal"> {
+  return access === "tenant" || access === "people";
 }
 
 /**
@@ -31,10 +36,10 @@ export const signInModes = ["wildcard", "production", "per-preview"] as const;
 export type SignIn = (typeof signInModes)[number];
 
 /**
- * Whether Previews sign in with production's app registration or one of
- * their own, once both production and Previews have a login (`azine.json`'s
+ * Whether the Previews CI deploys sign in with production's app
+ * registration or with ones of their own (`azine.json`'s
  * `ci.previewRegistration`, `--preview-registration`). Absent reads as
- * `shared`.
+ * `separate`.
  */
 export const previewRegistrationModes = ["shared", "separate"] as const;
 
@@ -113,6 +118,17 @@ export const registrationItemSchema = z.object({
   unread: z.literal(true).exactOptional(),
   /** The Project's `ci.signIn` the deploy follows; absent, `wildcard`. A Preview's deploy under `production` adds no callback and gives no notice. */
   signIn: z.enum(signInModes).exactOptional(),
+  /** The line asked of the registration's owner is the Environment's wildcard, as Previews sign in with it; absent, the App's own callback. */
+  wildcardLine: z.literal(true).exactOptional(),
+  /**
+   * A row whose people can't approve its sign-in themselves, and the tenant
+   * hasn't approved it: `grant`, the
+   * deploy approves it for everyone by the login's right, a person's or a
+   * service principal's (`as` null where azine can't read whether it may, and
+   * tries as the sign-in is set up); `needed`, an administrator has to. Absent when it
+   * is approved, or the login may not read it.
+   */
+  approval: z.discriminatedUnion("action", [z.object({ action: z.literal("grant"), as: z.enum(["user", "service-principal"]).nullable() }), z.object({ action: z.literal("needed") })]).exactOptional(),
 });
 
 export type RegistrationItem = z.infer<typeof registrationItemSchema>;
@@ -140,6 +156,8 @@ export const registrationDestroySchema = z.object({
   notOwned: z.literal(true).exactOptional(),
   /** With `notOwned`: Graph wouldn't let the login read the registration (a platform team's service principal), so its name is its client ID and nothing is written to it. */
   unread: z.literal(true).exactOptional(),
+  /** With `notOwned`: addresses named as the Project's Previews' that stay, as nothing in Azure shows any more that azine added them. */
+  unproven: z.array(z.string()).exactOptional(),
   /** A Preview's removal: a write Graph refuses keeps the URIs, ending in notice `redirect-uri-kept`, instead of stopping the removal. */
   keepIfRefused: z.literal(true).exactOptional(),
   /** Among `redirectUris`, those whose Preview is gone: left by a removal whose login couldn't change the registration. */

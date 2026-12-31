@@ -3,8 +3,8 @@
 // and the telemetry Worker parses it with. Every field is a boolean, a
 // bounded number or a value from a fixed list; no field takes free text,
 // so nothing a person typed, named or keeps secret fits in one. The lists
-// come from azine's own sources (`lists.ts`, generated and checked by
-// `bun run check`); the callers are fixed here.
+// come from azine's own sources (`lists.ts`, generated from them); the callers
+// are fixed here.
 
 import { z } from "zod";
 

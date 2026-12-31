@@ -1,6 +1,5 @@
 // A build in Azure once its source is packed: the ACR Tasks calls on the
-// registry the deploy pushes to, with nothing but the ARM client and fetch,
-// so the dashboard runs and follows a build in Azure as the CLI does.
+// registry the deploy pushes to, with nothing but the ARM client and fetch.
 // Uploading the packed source, scheduling an encoded task by the registry's
 // resource ID, following the run to its end with its log read live, and
 // cancelling a run nobody follows any more. Packing the source reads a

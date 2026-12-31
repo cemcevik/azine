@@ -1,8 +1,8 @@
 // A NETWORK_UNREACHABLE explained from what caused it: a certificate the machine doesn't trust names
 // NODE_EXTRA_CA_CERTS instead of the firewall, and an HTTPS proxy the
 // request went through is named by its host, never its credentials. Pure,
-// with the environment passed in, so the CLI and the dashboard each explain
-// their own failures at the edge where they report them.
+// with the environment passed in, so each caller explains its own failures
+// where it reports them.
 
 import { z } from "zod";
 

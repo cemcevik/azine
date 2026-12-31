@@ -2,7 +2,7 @@
 // azd, gh, a browser) on each OS.
 //
 // Linux and macOS: `Bun.which` on the environment's `PATH`, and the command
-// started by its name, as before 0.14.
+// started by its name.
 //
 // Windows differs in three ways:
 // - The variable is usually spelt `Path`. Windows looks names up without
@@ -19,6 +19,8 @@
 // sensitive; PATHEXT's default `.COM;.EXE;.BAT;.CMD`); read 2026-12-06.
 import { statSync } from "node:fs";
 import { extname, join } from "node:path";
+
+import { ciSecretNames } from "@azine/engine";
 
 /** An environment as azine passes it to the programs it starts. */
 export type Env = Record<string, string | undefined>;
@@ -109,6 +111,15 @@ export function windowsProgram(env: Env, program: string): string {
   return join(envValue(env, "SystemRoot", "win32") ?? "C:\\Windows", "System32", program);
 }
 
+/**
+ * The environment a program azine starts gets: azine's own, without the
+ * GitHub secret that holds a Template's local file. No other program needs
+ * it, and one that prints its environment would show it.
+ */
+export function childEnv(env: Env): Env {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => name !== ciSecretNames.localFile));
+}
+
 /** A process started by `spawnTree`, and how to end it with every process it started. */
 export type Tree<In extends Bun.Spawn.Writable, Out extends Bun.Spawn.Readable, Err extends Bun.Spawn.Readable> = { child: Bun.Subprocess<In, Out, Err>; stop: () => void };
 
@@ -122,7 +133,7 @@ export function spawnTree<const In extends Bun.Spawn.Writable, const Out extends
   started: Started,
   options: Omit<Bun.Spawn.SpawnOptions<In, Out, Err>, "detached" | "windowsHide" | "windowsVerbatimArguments">,
 ): Tree<In, Out, Err> {
-  const child = Bun.spawn(started.cmd, { ...options, detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: started.windowsVerbatimArguments });
+  const child = Bun.spawn(started.cmd, { ...options, env: childEnv(options.env ?? process.env), detached: process.platform !== "win32", windowsHide: true, windowsVerbatimArguments: started.windowsVerbatimArguments });
 
   return { child, stop: () => stopTree(child.pid, options.env ?? process.env) };
 }
@@ -145,7 +156,7 @@ export function stopTree(pid: number, env: Env, platform: NodeJS.Platform = proc
   }
 
   try {
-    Bun.spawn([windowsProgram(env, "taskkill.exe"), "/T", "/F", "/PID", String(pid)], { stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true });
+    Bun.spawn([windowsProgram(env, "taskkill.exe"), "/T", "/F", "/PID", String(pid)], { env: childEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true });
   } catch {
     // No taskkill: nothing more azine can do.
   }

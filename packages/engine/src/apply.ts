@@ -25,13 +25,16 @@ import { importBuildTools } from "./build-tools.ts";
 import { importImage, importModeFor, registryBody, stagingBody } from "./import.ts";
 import { pinnedDigest, pinnedReference } from "./image-sources.ts";
 import { applyNetwork, environmentSubnetName } from "./network.ts";
-import { inGroupTakenWords, infrastructureGroup } from "./environment-group.ts";
+import { inGroupRefusedWords, inGroupTakenWords, infrastructureGroup } from "./environment-group.ts";
 import { sendThroughUnseenSubnet } from "./environment-wait.ts";
 import { failedReason, itemBody, madeIdentityWrite, packedTagOnly, requiredItem } from "./plan.ts";
+import { tagChanges } from "./project-tags.ts";
 import { stageSettings } from "./stage.ts";
 import { isNotedReason, settingsWithDrift } from "./drift.ts";
 import { mergeTags } from "./shared-tags.ts";
+import { writeTags } from "./tag-writes.ts";
 import { conditionOf, grantPush, grantsLoginIn, putGrant, reusesImages, usesRegistryCache } from "./registry-access.ts";
+import { addressesToWrite, withAddresses } from "./planned-addresses.ts";
 import { applyHolder, previewValues, readHolder } from "./env-holder.ts";
 import { applyLogin, graphClient } from "./easy-auth.ts";
 import { deployTimed, trackSteps, withArm } from "./steps.ts";
@@ -65,11 +68,11 @@ export type Applied = {
   containerApp: {
     id: string;
     name: string;
-    /** Null for a job, which serves nothing. */
+    /** Null for a job, which serves nothing, and for an App only its Environment's other Apps reach. */
     url: string | null;
     /** Null for a job, which has no revisions. */
     revision: string | null;
-    /** What the URL answered with; null when it wasn't checked, as on a private Environment, which only its virtual network reaches. */
+    /** What the URL answered with; null when it wasn't checked, as on a private Environment, which only its virtual network reaches, or for an App with no public URL. */
     httpStatus: number | null;
     image: PushedImage;
   };
@@ -142,24 +145,31 @@ export type ApplyRun = {
    * deploy, whose new App takes its env from the holder as this login.
    */
   holder?: { set: HeldWrite[]; by: EnvWriter };
+  /** Who writes the App's keys that stand for another App's address, on its Plan item. */
+  addressesBy?: EnvWriter;
   /** The App's sizing as `azine.json` holds it: set when the App is written, every field absent kept as Azure has it. */
   settings?: AppSettings;
   /** Aborted when the person cancels: no further request goes out, and apply rejects with the abort's reason. */
   signal?: AbortSignal;
-  /** The progress IDs of the steps that are no Plan item, for one App of several (`image:web`); absent: `image`, `health`, `url`. */
+  /** The deploy goes on after one that stopped a moment ago: Azure may still be making the Environment that one sent, which is waited for before it is sent again. */
+  goesOn?: boolean;
+  /** The progress IDs of the steps that are no Plan item, for one App of several (`image:web`); absent: `image`, `approval`, `health`, `url`. */
   steps?: AppSteps;
 };
 
-/** The progress IDs of an App's build, health check and URL check. */
-export type AppSteps = { image: string; health: string; url: string };
+/** The progress IDs of an App's build, its sign-in's approval, health check and URL check. */
+export type AppSteps = { image: string; approval: string; health: string; url: string };
 
-/** The progress IDs of one App's steps in a deploy of several (`image:web`, `health:web`, `url:web`). */
+/** The progress IDs of one App's steps in a deploy of several (`image:web`, `approval:web`, `health:web`, `url:web`). */
 export function appSteps(app: string): AppSteps {
-  return { image: `${imageStepId}:${app}`, health: `${healthStepId}:${app}`, url: `${urlStepId}:${app}` };
+  return { image: `${imageStepId}:${app}`, approval: `${approvalStepId}:${app}`, health: `${healthStepId}:${app}`, url: `${urlStepId}:${app}` };
 }
 
 /** The progress step of the image's build and push. */
 const imageStepId = "image";
+
+/** The progress step of the approval a deploy gives an App's sign-in for the tenant. */
+export const approvalStepId = "approval";
 
 /** The progress steps after the Container App's: its new revision healthy, then its URL answering. */
 const healthStepId = "health";
@@ -197,7 +207,7 @@ export function apply(plan: Plan, deps: EngineDeps, run: ApplyRun): Promise<Appl
   return withArm(deps, run.cloud, run.signal, (arm) => deployTimed(deps, (timed) => applySteps(arm, plan, timed, run)));
 }
 
-async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun: ApplyRun): Promise<Applied> {
+async function applySteps(arm: ArmClient, whole: Plan, deps: EngineDeps, applyRun: ApplyRun): Promise<Applied> {
   // The Environment's step runs alongside the others, so their states are saved one at a time, in order.
   const { done, run } = await trackSteps(deps, applyRun.deployId, applyRun.signal);
 
@@ -205,6 +215,9 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
   const tracked = async (id: string, change: () => Promise<void>) => {
     if (!done(id)) await run(id, change, "deploy");
   };
+
+  // The tags of what is there, before anything is made or sent.
+  const plan = await writeTags(arm, whole, tracked);
 
   /**
    * Runs a step whose answer later steps need. Done earlier in this deploy,
@@ -359,7 +372,7 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
   }
 
   // What served before this deploy, read before the App changes: the URL check's failure names it, since azine has no rollback.
-  const previousImage = app.action === "create" ? null : await target.servedImage(arm, app);
+  const previousImage = app.action === "create" ? null : await target.servedImage(arm, { id: app.id, projectId: plan.projectId });
   // The image as the App runs it from now on: by the digest its reference pins, which azine prints and `--json` names.
   const running = { ...image, digest: pinnedDigest(image, [previousImage]) };
   // A Preview scales to zero whatever azine.json asks.
@@ -367,7 +380,19 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
   // A new Preview's env, from the holder as it is now; production's own come from its files.
   const held = plan.stage.kind === "preview" && app.action === "create" && holderItem !== undefined && applyRun.holder !== undefined ? await readHolder(arm, holderItem.id, plan.projectId) : null;
   const heldEnv = held === null || plan.stage.kind !== "preview" || applyRun.holder === undefined ? null : { keys: previewValues(held, plan.app, plan.stage.branch).values, by: applyRun.holder.by };
-  const env = heldEnv ?? applyRun.env;
+  const files = heldEnv ?? applyRun.env;
+  // The keys that stand for another App's address, over the values a new App is made with; on one that exists, alone.
+  const addressed = addressesToWrite(app.addresses);
+
+  if (addressed.length > 0 && applyRun.addressesBy === undefined) throw new AzineError("INTERNAL_ERROR", `The Plan sets another App's address on ${app.name}, and the deploy names no writer`);
+
+  const addresses = applyRun.addressesBy === undefined || addressed.length === 0 ? undefined : { keys: addressed, by: applyRun.addressesBy };
+  const env = addresses === undefined ? files : { keys: withAddresses(files?.keys ?? [], app.addresses), by: files?.by ?? addresses.by };
+
+  const signIn = () => applyLogin(arm, graphClient(deps, applyRun.cloud, applyRun.signal), deps, target, app, plan.app, plan.registrations ?? [], plan.stage, (give) => answered(applyRun.steps?.approval ?? approvalStepId, give, "deploy"));
+
+  // An App that had no public address gets its login before it gets one: a change of ingress reaches the running revision at once.
+  if (app.ingress === "opens") notices.push(...(await signIn()));
 
   await step(app, async () => {
     // Only h= learns a value both sides already share: its packed tag alone, by a tags-only write.
@@ -377,7 +402,7 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
       return;
     }
 
-    await target.deploy(
+    const told = await target.deploy(
       arm,
       deps,
       app,
@@ -390,12 +415,16 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
         image: pinnedReference(applyRun.cloud.registryImagePrefix(loginServer), image, [previousImage]),
         port: applyRun.port,
         ...(env !== undefined && { env }),
+        ...(addresses !== undefined && { addresses }),
         ...(settings !== undefined && { settings }),
+        ...(app.internal === true && { internal: true as const }),
       },
       // Azure's pull refusal is waited out only for a new pull right: the one this apply just granted, or one an earlier
       // deploy granted minutes before, as a deploy stopped for an endpoint's approval does.
       { pullJustGranted: acrPull.action === "create", grantedAt: () => assignmentMadeAt(arm, acrPull.id) },
     );
+
+    notices.push(...told);
 
     // Its App resource is made: the identity says so from now on, so a later 404 is a deletion, not a first deploy resuming.
     const made = madeIdentityWrite(identity, app, plan.app);
@@ -429,16 +458,17 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
   }
 
   // The App's login, before its health wait: a new App is never served without the login it was asked with.
-  notices.push(...(await applyLogin(arm, graphClient(deps, applyRun.cloud, applyRun.signal), deps, target, app, plan.app, plan.registrations ?? [], plan.stage)));
+  if (app.ingress !== "opens") notices.push(...(await signIn()));
 
   // Checked on every deploy, even when the App is kept as it was: deployed means healthy and answering.
-  const { revision, fqdn } = await answered(applyRun.steps?.health ?? healthStepId, healthy, "deploy");
+  const { revision, fqdn, internal } = await answered(applyRun.steps?.health ?? healthStepId, healthy, "deploy");
 
   deps.logger.log("info", "health.ready", { revision });
 
   if (fqdn === null) throw new AzineError("AZURE_OPERATION_FAILED", `${app.name} has no ingress address`, { retryable: true });
 
-  const url = `https://${fqdn}`;
+  // Null for an App only its Environment's other Apps reach: this machine can't ask it, so nothing says it answered.
+  const url = internal === true ? null : `https://${fqdn}`;
 
   const [settledEnvironment, settledRegistry] = await Promise.all([
     arm.get(environment.id, apiVersions.environment, managedEnvironment),
@@ -448,7 +478,7 @@ async function applySteps(arm: ArmClient, plan: Plan, deps: EngineDeps, applyRun
   // A private Environment's Apps answer only inside its virtual network, which this machine may not be in: the check is skipped, not failed.
   const reachable = settledEnvironment?.properties?.vnetConfiguration?.internal !== true;
 
-  const httpStatus = await answered(applyRun.steps?.url ?? urlStepId, async () => {
+  const httpStatus = url === null ? null : await answered(applyRun.steps?.url ?? urlStepId, async () => {
     if (!reachable) {
       deps.logger.log("info", "url.skipped", { url, environment: environment.name });
 
@@ -599,16 +629,20 @@ async function changeEnvironment(
   plan: Plan,
   environment: PlanItem,
   whole: Json,
-  sent: { deps: Pick<EngineDeps, "clock" | "logger">; run: Pick<ApplyRun, "cloud" | "signal">; vnetJustMade: boolean },
+  sent: { deps: Pick<EngineDeps, "clock" | "logger">; run: Pick<ApplyRun, "cloud" | "signal" | "goesOn">; vnetJustMade: boolean },
 ): Promise<void> {
   const { subscription } = plan;
 
   const send = () =>
     sendThroughUnseenSubnet(sent.deps, sent.run, environment, sent.vnetJustMade, () => arm.put(environment.id, apiVersions.environment, whole, managedEnvironment).then(() => undefined)).catch(async (error: Error) => {
-      throw await inGroupTakenWords(environment, environmentRegion(plan, environment), error);
+      throw await inGroupRefusedWords(arm, environment, environmentRegion(plan, environment), await inGroupTakenWords(environment, environmentRegion(plan, environment), error));
     });
 
-  if (environment.reason !== failedReason) {
+  const left = sent.run.goesOn === true ? await leftByStopped(arm, environment) : null;
+
+  if (left === "made") return;
+
+  if (environment.reason !== failedReason && left !== "failed") {
     await send();
 
     return;
@@ -639,6 +673,21 @@ async function changeEnvironment(
     await arm.delete(environment.id, apiVersions.environment);
     await send();
   });
+}
+
+/** What became of the Environment a stopped deploy sent, once Azure is done with it; one that was made gets the tags given since. Null when it isn't there. */
+async function leftByStopped(arm: ArmClient, environment: PlanItem): Promise<"made" | "failed" | null> {
+  const found = await arm.ended(environment.id, apiVersions.environment, managedEnvironment);
+
+  if (found === null) return null;
+
+  if (found.properties?.provisioningState?.toLowerCase() !== "succeeded") return "failed";
+
+  const added = tagChanges(found.tags ?? {}, environment.tags ?? {});
+
+  if (Object.keys(added).length > 0) await mergeTags(arm, environment.id, added);
+
+  return "made";
 }
 
 /**

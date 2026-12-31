@@ -2,8 +2,8 @@ import { AzineError } from "./errors.ts";
 import { isGuid } from "./names.ts";
 
 // The workflow `ci init` writes: a pure function of the Project's `ci`
-// settings and the CI identities' IDs, so `ci init`, `ci update` and the
-// dashboard's later setup write the same file.
+// settings and the CI identities' IDs, so `ci init` and `ci update` write the
+// same file.
 
 /** Where the workflow lives, from the repository's root. */
 export const ciWorkflowPath = ".github/workflows/azine.yml";
@@ -48,13 +48,28 @@ export const defaultRunner = "ubuntu-latest";
  * in a comment after it so a reader (and Dependabot, which updates the two
  * together) sees the version: actions/checkout v7.0.1, its tag's commit as
  * GitHub's API answered on 2026-11-28
- * (`GET /repos/actions/checkout/git/ref/tags/v7.0.1`); azine's action as
- * `scripts/publish-action.sh` published and tagged it.
+ * (`GET /repos/actions/checkout/git/ref/tags/v7.0.1`); azine's action at its
+ * own release tag.
  */
 export const workflowActions = {
   checkout: { uses: "actions/checkout", sha: "3d3c42e5aac5ba805825da76410c181273ba90b1", tag: "v7.0.1" },
-  azine: { uses: "cemcevik/azine-action", sha: "8d85001ae5311d7c2d611e36094d87697bddb5cb", tag: "v1.0.2" },
+  azine: { uses: "cemcevik/azine-action", sha: "404c7fd339ab3e334a98c7b6b5940250a71c7df5", tag: "v1.0.3" },
 } as const;
+
+/**
+ * The GitHub secrets a Template's workflow reads its deployment from, in
+ * the order they are saved. Each ID is a secret of its own: GitHub hides a
+ * secret's whole value in a log, not a field read out of one (observed
+ * 2026-12-31).
+ */
+export const ciSecretNames = {
+  tenantId: "AZINE_TENANT_ID",
+  production: "AZINE_CLIENT_ID",
+  preview: "AZINE_PREVIEW_CLIENT_ID",
+  localFile: "AZINE_LOCAL_FILE",
+} as const;
+
+export type CiSecretName = (typeof ciSecretNames)[keyof typeof ciSecretNames];
 
 /** What the workflow is written from. */
 export type CiWorkflowInput = {
@@ -62,17 +77,26 @@ export type CiWorkflowInput = {
   version: string;
   /** The repository's default branch: a push to it deploys production. */
   defaultBranch: string;
+  /** The repository's numeric GitHub ID: the jobs run in it alone. */
+  repositoryId: number;
   /** `ci.runner`: one runner label. */
   runner: string;
-  /** The Entra tenant the CI identities are in. */
-  tenantId: string;
-  /** Production's CI identity. */
-  production: { clientId: string };
-  /** The Previews' CI identity; null when pull requests get no Preview (`previews: off`). */
-  previews: { clientId: string } | null;
   /** The Project's folder from the repository's root, `""` at the root: azine runs there. */
   folder: string;
-};
+} & CiWorkflowDeployment;
+
+/** Where the workflow deploys: the IDs in the file, or for a Template the names of the GitHub secrets that hold them (`ciSecretNames`), so the file says nothing of the deployment. */
+type CiWorkflowDeployment =
+  | {
+      secrets?: false;
+      /** The Entra tenant the CI identities are in. */
+      tenantId: string;
+      /** Production's CI identity. */
+      production: { clientId: string };
+      /** The Previews' CI identity; null when pull requests get no Preview (`previews: off`). */
+      previews: { clientId: string } | null;
+    }
+  | { secrets: true; previews: boolean };
 
 /** A runner label as `--runner` takes it: one GitHub runner label, which the workflow holds as it is. */
 const runnerLabel = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -98,20 +122,39 @@ function folderValue(folder: string): string {
 }
 
 function checked(input: CiWorkflowInput): void {
+  const ids = input.secrets === true ? [] : [input.tenantId, input.production.clientId, ...(input.previews === null ? [] : [input.previews.clientId])];
+
   const wrong = [
-    ...[input.tenantId, input.production.clientId, ...(input.previews === null ? [] : [input.previews.clientId])].filter((id) => !isGuid(id)),
+    ...ids.filter((id) => !isGuid(id)),
     ...(exactVersion.test(input.version) ? [] : [input.version]),
+    ...(Number.isSafeInteger(input.repositoryId) && input.repositoryId > 0 ? [] : [String(input.repositoryId)]),
     ...(runnerLabelProblem(input.runner) === null ? [] : [input.runner]),
   ];
 
   if (wrong.length > 0) throw new AzineError("INTERNAL_ERROR", `azine's workflow can't hold ${wrong.join(", ")}`);
 }
 
+/** What the jobs' steps name of the deployment: the IDs the action signs in with, the Previews' null without any, and the variables azine itself needs. */
+type Deployment = { tenantId: string; production: string; preview: string | null; variables: string[] };
+
+function deploymentOf(input: CiWorkflowInput): Deployment {
+  if (input.secrets !== true) return { tenantId: input.tenantId, production: input.production.clientId, preview: input.previews?.clientId ?? null, variables: [] };
+
+  const secret = (name: CiSecretName) => `\${{ secrets.${name} }}`;
+  const { tenantId, production, preview, localFile } = ciSecretNames;
+
+  return { tenantId: secret(tenantId), production: secret(production), preview: input.previews ? secret(preview) : null, variables: [`          ${localFile}: ${secret(localFile)}`] };
+}
+
 /**
  * The workflow: production on a push to the default branch; with
  * Previews, a Preview for each pull request opened, synchronized or
  * reopened and its removal once closed, forks and Dependabot skipped
- * quietly (no OIDC token for them). Production queues; a pull request's
+ * quietly (no OIDC token for them). In a copy of the repository every job
+ * is skipped, as GitHub runs a copied workflow too: a repository made from
+ * a template starts with a push
+ * (https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows).
+ * Production queues; a pull request's
  * newer run cancels its older one. The run's token may read the code and
  * ask for an OIDC token; the jobs that run azine may also write the pull
  * request's comment; nothing else.
@@ -126,6 +169,7 @@ export function ciWorkflow(input: CiWorkflowInput): string {
 
   const { checkout, azine } = workflowActions;
   const runner = input.runner;
+  const { tenantId, production: productionId, preview: previewId, variables } = deploymentOf(input);
 
   const steps = (clientId: string) => [
     `      - uses: ${checkout.uses}@${checkout.sha} # ${checkout.tag}`,
@@ -135,9 +179,12 @@ export function ciWorkflow(input: CiWorkflowInput): string {
     "        with:",
     `          version: "${input.version}"`,
     `          client-id: ${clientId}`,
-    `          tenant-id: ${input.tenantId}`,
+    `          tenant-id: ${tenantId}`,
   ];
 
+  // The repository's ID stays through a rename and is never another's. The context has it as a string
+  // (https://docs.github.com/en/actions/reference/workflows-and-actions/contexts), and a skipped job leaves the run a success (observed 2026-12-31).
+  const here = `github.repository_id == '${String(input.repositoryId)}'`;
   const pullRequest = "github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'";
   // azine runs in the Project's folder; the "View deployment" job has no checkout, so the jobs that run azine name it each.
   const defaults = input.folder === "" ? [] : ["    defaults:", "      run:", `        working-directory: ${folderValue(input.folder)}`];
@@ -149,14 +196,15 @@ export function ciWorkflow(input: CiWorkflowInput): string {
 
   const header = [
     "# azine deploys this Project from here: production on a push to",
-    `# ${input.defaultBranch}${input.previews === null ? "." : ", a Preview for each pull request, removed once it closes."}`,
+    `# ${input.defaultBranch}${previewId === null ? "." : ", a Preview for each pull request, removed once it closes."}`,
     "# Written by azine ci init; run it again to write it anew.",
+    "# Its jobs run only in this repository: a copy gets its own with azine ci init.",
     "name: azine",
     "",
     "on:",
     "  push:",
     `    branches: [${branchPattern(input.defaultBranch)}]`,
-    ...(input.previews === null ? [] : ["  pull_request:", "    types: [opened, synchronize, reopened, closed]"]),
+    ...(previewId === null ? [] : ["  pull_request:", "    types: [opened, synchronize, reopened, closed]"]),
     "",
     "permissions:",
     "  contents: read",
@@ -167,7 +215,7 @@ export function ciWorkflow(input: CiWorkflowInput): string {
 
   const production = [
     "  production:",
-    "    if: github.event_name == 'push'",
+    `    if: ${here} && github.event_name == 'push'`,
     `    runs-on: ${runner}`,
     ...commenting,
     "    concurrency:",
@@ -175,17 +223,18 @@ export function ciWorkflow(input: CiWorkflowInput): string {
     "      cancel-in-progress: false",
     ...defaults,
     "    steps:",
-    ...steps(input.production.clientId),
-    "      - run: azine deploy --prod --confirm-prod --all --yes",
+    ...steps(productionId),
+    // The variables of a step reach that step alone, so nothing else of the job sees the local file.
+    ...(variables.length === 0 ? ["      - run: azine deploy --prod --confirm-prod --all --yes"] : ["      - env:", ...variables, "        run: azine deploy --prod --confirm-prod --all --yes"]),
   ];
 
   const previews =
-    input.previews === null
+    previewId === null
       ? []
       : [
           "",
           "  preview:",
-          `    if: github.event_name == 'pull_request' && github.event.action != 'closed' && ${pullRequest}`,
+          `    if: ${here} && github.event_name == 'pull_request' && github.event.action != 'closed' && ${pullRequest}`,
           `    runs-on: ${runner}`,
           ...commenting,
           ...prConcurrency,
@@ -193,14 +242,18 @@ export function ciWorkflow(input: CiWorkflowInput): string {
           "    outputs:",
           "      url: ${{ steps.deploy.outputs.url }}",
           "    steps:",
-          ...steps(input.previews.clientId),
+          ...steps(previewId),
           "      - id: deploy",
           "        env:",
+          ...variables,
           branchVariable,
           '        run: azine deploy --preview --branch "$BRANCH" --all --yes',
           "",
           "  preview-url:",
+          // Skipped with the Preview's job too: a condition that names no status function also needs the jobs before it to succeed
+          // (https://docs.github.com/en/actions/reference/workflows-and-actions/expressions, "Status check functions").
           "    needs: preview",
+          `    if: ${here}`,
           `    runs-on: ${runner}`,
           "    permissions: {}",
           "    environment:",
@@ -212,14 +265,15 @@ export function ciWorkflow(input: CiWorkflowInput): string {
           '        run: echo "Preview at $URL"',
           "",
           "  preview-remove:",
-          `    if: github.event_name == 'pull_request' && github.event.action == 'closed' && ${pullRequest}`,
+          `    if: ${here} && github.event_name == 'pull_request' && github.event.action == 'closed' && ${pullRequest}`,
           `    runs-on: ${runner}`,
           ...commenting,
           ...prConcurrency,
           ...defaults,
           "    steps:",
-          ...steps(input.previews.clientId),
+          ...steps(previewId),
           "      - env:",
+          ...variables,
           branchVariable,
           '        run: azine preview rm --branch "$BRANCH" --yes',
         ];

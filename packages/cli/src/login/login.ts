@@ -249,7 +249,7 @@ export async function findLogin(invocation: Invocation, options: FindOptions = {
   const { io } = invocation;
   const flagged = flaggedSource(invocation);
 
-  // azine login prints its own line, which names the login in use (it showed twice).
+  // azine login prints its own line, which names the login in use.
   if (flagged !== null) return options.explicit === true ? signIn(invocation, flagged) : announce(invocation, await signIn(invocation, flagged));
 
   const account = stringValue(invocation.values, "account");

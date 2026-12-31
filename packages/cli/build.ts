@@ -8,6 +8,10 @@
 // Ink imports react-devtools-core only when DEV=true and the package is
 // installed; the bundler follows that import regardless, so it gets an
 // empty module here instead of a binary that fails to start.
+//
+// React picks its development or production build by NODE_ENV as it is
+// bundled, and the development one prints its warnings on the person's
+// screen: every binary gets the production one.
 import { join } from "node:path";
 
 import { releaseTarget, releaseTargets } from "./targets.ts";
@@ -22,7 +26,7 @@ if (target !== undefined && target !== "native" && release === undefined) throw 
 const result = await Bun.build({
   entrypoints: [join(import.meta.dir, "src", "main.ts")],
   compile: release === undefined ? { outfile } : { outfile, target: release.bun },
-  define: version === undefined ? {} : { "globalThis.AZINE_RELEASE_VERSION": JSON.stringify(version) },
+  define: { "process.env.NODE_ENV": JSON.stringify("production"), ...(version !== undefined && { "globalThis.AZINE_RELEASE_VERSION": JSON.stringify(version) }) },
   minify: true,
   plugins: [
     {

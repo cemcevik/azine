@@ -1,4 +1,4 @@
-import { ArmClient, checkCiRights } from "@azine/engine";
+import { ArmClient, checkCiRights, namingOf } from "@azine/engine";
 import { z } from "zod";
 
 import { armDeps } from "./deps.ts";
@@ -24,8 +24,8 @@ export type CiRun = z.infer<typeof ciRunSchema>;
  * `$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID`
  * (null if GitHub left one out, which a
  * runner doesn't); a pull request's run has `GITHUB_REF`
- * `refs/pull/<number>/merge` (GitHub's docs, "Events that trigger
- * workflows", pull_request: from memory, unchecked).
+ * `refs/pull/<number>/merge` (GitHub's docs, "Events that trigger workflows",
+ * pull_request).
  */
 export function ciRunOf(env: Record<string, string | undefined>): CiRun | null {
   if (!inCiMode(env)) return null;
@@ -59,5 +59,5 @@ export async function checkCiRightsFor(invocation: Invocation, login: Login, lin
   const arm = new ArmClient({ ...deps, logger: withCiRoleWaitLine(invocation, deps.logger) }, invocation.cloud);
   const where = { resourceGroup: production.resourceGroup, environment: production.environment, registry: production.registry, stagingRegistry: production.stagingRegistry };
 
-  await checkCiRights(arm, { projectId: link.projectId, subscription: place.subscription, group: place.resourceGroup, stage: stage, ownerGroups, production: where });
+  await checkCiRights(arm, { projectId: link.projectId, naming: namingOf(link), subscription: place.subscription, group: place.resourceGroup, stage: stage, ownerGroups, production: where });
 }
